@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-11-22 |
+| Last Updated | 2026-12-03 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,28 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### Hybrid KEM decapsulation accepts the `bytes` key its signature promises — 2026-12-03
+
+**Fixed.**  `HybridKEMProvider.decapsulate`, and so
+`AmaCryptography(algorithm=HYBRID_KEM).decapsulate`, raised `TypeError` for
+every `bytes` secret key, a type its `Union[bytes, bytearray]` annotation
+accepts.  It cut the X25519 and ML-KEM parts as `memoryview` slices of the
+caller's key, and the ctypes boundary (`pqc_backends._borrow`) refuses a
+read-only view of part of a buffer rather than copy it.  A `bytearray` key
+worked, which is what `KeyPair.secret_key` holds, so every round trip in the
+suite passed.  Measured across the six providers and six facade algorithms
+that mint a keypair: this was the only path refusing `bytes`.  The secret
+parts are now cut by `_borrowed_part`, the rule hybrid signing already
+follows: a plain slice of `bytes`, a borrowed writable view of a `bytearray`.
+The wire format, the transcript and the `bytearray` path are unchanged.
+
+`tests/test_secret_wipeability.py`, both PIN by mutation.
+`test_hybrid_decapsulation_accepts_either_key_type` (provider and facade,
+`bytes` and `bytearray`): restoring the views fails its two `bytes` cases.
+`test_hybrid_decapsulation_lends_a_bytearray_key_without_copying_it`:
+cutting plain slices, which would hand both component calls unwiped copies
+(INVARIANT-6), fails it.  The zero-copy split had no test before.
 
 ### Every constant-time claim measured or withdrawn; declassification points and barriers that cannot move unseen — 2026-11-22
 

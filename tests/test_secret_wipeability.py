@@ -2335,6 +2335,72 @@ def test_a_successful_hybrid_encapsulation_zeroes_the_kyber_shared_secret(
     assert not any(encapsulated[0].shared_secret)
 
 
+@pytest.mark.parametrize("kind", [bytes, bytearray])
+@pytest.mark.parametrize("through", ["provider", "facade"])
+def test_hybrid_decapsulation_accepts_either_key_type(kind: type, through: str) -> None:
+    """PIN.  ``decapsulate`` is annotated ``Union[bytes, bytearray]`` and must
+    work for both.  The ctypes boundary refuses a read-only view of part of a
+    buffer, so a ``bytes`` key has to be cut as ``bytes``; viewing it raised
+    ``TypeError`` for every ``bytes`` hybrid KEM key.  Restoring the
+    ``memoryview`` slices of the secret parts fails the ``bytes`` cases."""
+    from ama_cryptography import crypto_api as ca
+
+    kem: Any = (
+        ca.HybridKEMProvider()
+        if through == "provider"
+        else ca.AmaCryptography(algorithm=ca.AlgorithmType.HYBRID_KEM)
+    )
+    keypair = kem.generate_keypair()
+    encapsulated = kem.encapsulate(keypair.public_key)
+    recovered = kem.decapsulate(encapsulated.ciphertext, kind(keypair.secret_key))
+    assert type(recovered) is bytearray
+    assert bytes(recovered) == bytes(encapsulated.shared_secret)
+
+
+def test_hybrid_decapsulation_lends_a_bytearray_key_without_copying_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PIN.  Both component calls receive writable ``memoryview`` slices of the
+    caller's own ``bytearray``, so wiping the key wipes what they were lent.
+    Cutting the key with plain slices instead hands them two independent
+    ``bytearray`` copies nothing zeroes, and fails this."""
+    from ama_cryptography import crypto_api as ca
+
+    provider = ca.HybridKEMProvider()
+    keypair = provider.generate_keypair()
+    secret_key = keypair.secret_key
+    encapsulated = provider.encapsulate(keypair.public_key)
+    # Read while the callee holds it: (is a view, length, borrows the caller's
+    # buffer, writable).
+    handed: list[tuple[bool, int, bool, bool]] = []
+    real_x25519 = pb.native_x25519_key_exchange
+    real_kyber = pb.kyber_decapsulate
+
+    def note(part: Any) -> None:
+        view = isinstance(part, memoryview)
+        handed.append(
+            (view, len(part), view and part.obj is secret_key, view and not part.readonly)
+        )
+
+    def x25519(our_secret_key: Any, their_public_key: Any) -> bytearray:
+        note(our_secret_key)
+        return real_x25519(our_secret_key, their_public_key)
+
+    def kyber(ciphertext: bytes, kyber_secret_key: Any) -> bytearray:
+        note(kyber_secret_key)
+        return real_kyber(ciphertext, kyber_secret_key)
+
+    monkeypatch.setattr(pb, "native_x25519_key_exchange", x25519)
+    monkeypatch.setattr(ca, "kyber_decapsulate", kyber)
+    recovered = provider.decapsulate(encapsulated.ciphertext, secret_key)
+    assert bytes(recovered) == bytes(encapsulated.shared_secret)
+    assert sorted(length for _view, length, _own, _rw in handed) == [
+        provider._X25519_KEY_BYTES,
+        pb.KYBER_SECRET_KEY_BYTES,
+    ]
+    assert all(view and own and writable for view, _length, own, writable in handed), handed
+
+
 def test_a_failed_wipe_of_the_old_rekey_keys_leaves_the_new_keys_installed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

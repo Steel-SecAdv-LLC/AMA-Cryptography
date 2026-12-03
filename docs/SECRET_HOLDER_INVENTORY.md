@@ -29,12 +29,12 @@ owns, or holds no secret despite its name.
 |---|---|---|
 | `ama_cryptography/_module_state.py:563` | `secure_token_bytearray` | `work` |
 | `ama_cryptography/_self_test.py:2410` | `native_ml_kem_decapsulate` | `ss` |
-| `ama_cryptography/crypto_api.py:2327` | `generate_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:2369` | `generate_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:2331` | `generate_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:2373` | `generate_keypair` | `keypair` |
 | `ama_cryptography/crypto_api.py:434` | `generate_dilithium_keypair` | `kp` |
 | `ama_cryptography/crypto_api.py:866` | `generate_kyber_keypair` | `keypair` |
 | `ama_cryptography/crypto_api.py:973` | `generate_sphincs_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:1741` | `native_x25519_key_exchange` | `x25519_ss` |
+| `ama_cryptography/crypto_api.py:1747` | `native_x25519_key_exchange` | `x25519_ss` |
 | `ama_cryptography/crypto_api.py:805` | `generate_keypair` | `kp` |
 | `ama_cryptography/crypto_api.py:1688` | `native_x25519_key_exchange` | `x25519_ss` |
 | `ama_cryptography/key_management.py:2267` | `secure_token_bytearray` | `test_key` |

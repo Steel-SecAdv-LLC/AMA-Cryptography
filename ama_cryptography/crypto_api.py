@@ -1729,20 +1729,24 @@ class HybridKEMProvider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._X25519_KEY_BYTES :]
 
         # Split secret key: x25519_sk (32) || x25519_pk (32) || kyber_sk || kyber_pub.
-        # memoryview slices borrow the caller's buffer; ``bytes(secret_key)``
-        # made an immutable copy of the whole key that nothing could wipe.
+        # The secret parts of a ``bytearray`` key are memoryview slices that
+        # borrow the caller's buffer; ``bytes(secret_key)`` made an immutable
+        # copy of the whole key that nothing could wipe.  A ``bytes`` key is
+        # sliced plainly (``_borrowed_part``): the ctypes boundary refuses a
+        # read-only view of part of a buffer, so a view of it raised
+        # ``TypeError`` for a key type this method's signature accepts.
         kyber_sk_end = 2 * self._X25519_KEY_BYTES + KYBER_SECRET_KEY_BYTES
-        # A plain view, not ``with``: if a callee raises, its traceback keeps
+        # Plain views, not ``with``: if a callee raises, its traceback keeps
         # the borrowed ctypes array alive, and release() would then raise
         # BufferError over the real exception.
         sk_view = memoryview(secret_key)
         x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
         kyber_pub = bytes(sk_view[kyber_sk_end:])
-        x25519_ss = native_x25519_key_exchange(sk_view[: self._X25519_KEY_BYTES], x25519_eph_pub)
+        x25519_sk = _borrowed_part(secret_key, 0, self._X25519_KEY_BYTES)
+        kyber_sk = _borrowed_part(secret_key, 2 * self._X25519_KEY_BYTES, kyber_sk_end)
+        x25519_ss = native_x25519_key_exchange(x25519_sk, x25519_eph_pub)
         try:
-            kyber_ss = kyber_decapsulate(
-                kyber_ct, sk_view[2 * self._X25519_KEY_BYTES : kyber_sk_end]
-            )
+            kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
             try:
                 # Combine with matching info binding (must match encapsulate)
                 return self._combiner.combine(
