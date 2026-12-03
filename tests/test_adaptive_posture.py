@@ -371,12 +371,22 @@ class TestCryptoPostureController:
         assert controller.current_algorithm == "SPHINCS_256F"
         controller._trigger_algorithm_switch()
         assert controller.current_algorithm == "HYBRID_SIG"
+        controller._trigger_algorithm_switch()
+        assert controller.current_algorithm == "HYBRID_SIG_PQ"
 
     def test_no_upgrade_at_max_strength(self) -> None:
-        """Already at strongest algorithm should not change."""
-        controller = CryptoPostureController(current_algorithm="HYBRID_SIG")
+        """Already at strongest algorithm should not change.
+
+        The ceiling is read from the ladder, so this stays a test of "no
+        upgrade past the top" when a rung is added above the current one --
+        which is how it came to name the wrong algorithm once already.
+        """
+        ladder = CryptoPostureController.ALGORITHM_FAMILIES["signature"]
+        ceiling = max(ladder, key=ladder.__getitem__)
+        assert ceiling == "HYBRID_SIG_PQ"
+        controller = CryptoPostureController(current_algorithm=ceiling)
         controller._trigger_algorithm_switch()
-        assert controller.current_algorithm == "HYBRID_SIG"
+        assert controller.current_algorithm == ceiling
         assert controller._switch_count == 0
 
     def test_cooldown_prevents_rapid_rotation(self) -> None:
@@ -1044,8 +1054,8 @@ class TestAlgorithmFamilies:
     """
 
     def test_every_kem_algorithm_type_is_rankable(self) -> None:
-        """The two KEM ``AlgorithmType`` names reach the controller and rank."""
-        for name in ("KYBER_1024", "HYBRID_KEM"):
+        """Every KEM ``AlgorithmType`` name reaches the controller and ranks."""
+        for name in ("KYBER_1024", "HYBRID_KEM", "HYBRID_KEM_P384"):
             controller = CryptoPostureController(current_algorithm=name)
             assert controller.family_of(name) == "kem"
             assert controller.current_algorithm == name
@@ -1055,9 +1065,45 @@ class TestAlgorithmFamilies:
         ladder = CryptoPostureController.ALGORITHM_FAMILIES["kem"]
         assert ladder["HYBRID_KEM"] > ladder["KYBER_1024"]
 
-    def test_signature_family_ordering_is_unchanged(self) -> None:
+    def test_p384_hybrid_kem_outranks_the_x25519_hybrid(self) -> None:
+        """Same ML-KEM-1024 component; the classical one is off a 256-bit curve."""
+        ladder = CryptoPostureController.ALGORITHM_FAMILIES["kem"]
+        assert ladder == {"KYBER_1024": 0, "HYBRID_KEM": 1, "HYBRID_KEM_P384": 2}
+
+    def test_signature_family_ordering(self) -> None:
+        """The four original rungs keep their strengths; the composite is on top."""
         ladder = CryptoPostureController.ALGORITHM_FAMILIES["signature"]
-        assert ladder == {"ED25519": 0, "ML_DSA_65": 1, "SPHINCS_256F": 2, "HYBRID_SIG": 3}
+        assert ladder == {
+            "ED25519": 0,
+            "ML_DSA_65": 1,
+            "SPHINCS_256F": 2,
+            "HYBRID_SIG": 3,
+            "HYBRID_SIG_PQ": 4,
+        }
+
+    def test_every_algorithm_type_ranks_in_exactly_one_family_or_is_the_aead(self) -> None:
+        """The ladders are derived against the enum, not against a literal.
+
+        An ``AlgorithmType`` member the ladders do not know is rejected by the
+        controller at construction, so a suite added to ``crypto_api`` without
+        a rung here would be unusable with the posture system and nothing
+        would say so until a caller tried.  AES_256_GCM is the one member that
+        ranks nowhere, by design: an AEAD has no stronger sibling to escalate
+        to.
+        """
+        from ama_cryptography.crypto_api import AlgorithmType
+
+        ranked = {
+            name: [
+                fam
+                for fam, ladder in CryptoPostureController.ALGORITHM_FAMILIES.items()
+                if name in ladder
+            ]
+            for name in (member.name for member in AlgorithmType)
+        }
+        assert ranked.pop("AES_256_GCM") == []
+        assert all(len(families) == 1 for families in ranked.values()), ranked
+        assert set(ranked) == set(CryptoPostureController.ALGORITHM_STRENGTH)
 
     def test_families_are_disjoint(self) -> None:
         seen: set[str] = set()
@@ -1092,6 +1138,14 @@ class TestAlgorithmFamilies:
         controller._trigger_algorithm_switch()
         assert controller.current_algorithm == "HYBRID_KEM"
         assert controller._switch_count == 1
+
+    def test_escalation_from_each_hybrid_reaches_the_suite_without_a_256_bit_curve(self) -> None:
+        kem = CryptoPostureController(current_algorithm="HYBRID_KEM")
+        kem._trigger_algorithm_switch()
+        assert kem.current_algorithm == "HYBRID_KEM_P384"
+        sig = CryptoPostureController(current_algorithm="HYBRID_SIG")
+        sig._trigger_algorithm_switch()
+        assert sig.current_algorithm == "HYBRID_SIG_PQ"
 
     def test_cross_family_assignment_trips_the_downgrade_alarm(self) -> None:
         """A name from another family scores below the weakest ranked rung.

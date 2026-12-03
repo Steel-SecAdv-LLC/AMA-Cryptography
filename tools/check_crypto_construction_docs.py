@@ -835,6 +835,25 @@ RETIRED_CLAIMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "140-3 security level is a different scale, and grades a module, not an "
         "algorithm.",
     ),
+    (
+        # The layered "proof" AMA_CRYPTOGRAPHY_ETHICAL_PILLARS.md carried until
+        # 2026-12: a product of per-layer failure bounds, in each notation it
+        # could be retyped in (``2^-512``, ``2**-512``, ``2^{-512}``, the
+        # superscript form, and the product it was derived from).
+        re.compile(
+            "\\b2\\s*(?:\\^|\\*\\*)\\s*\\{?\\s*[-\u2212]\\s*512(?![0-9])"
+            "|\\b2\u207b\u2075\u00b9\u00b2"
+            "|\\(\\s*2\\s*(?:\\^|\\*\\*)?\\s*\\{?\\s*[-\u2212\u207b]\\s*"
+            "(?:128|\u00b9\u00b2\u2078)\\s*\\}?\\s*\\)\\s*(?:\\^|\\*\\*)?\\s*(?:4|\u2074)"
+            "|\u220f\\s*P\\s*\\(\\s*fail"
+        ),
+        "defense layers are not independent trials and their failure bounds do "
+        "not multiply. A package's origin rests on its signature layer alone, "
+        "and only when the verifier pins the key (verify_crypto_package: "
+        "key_pinned); Layers 1, 2 and 4 are checked against material the "
+        "package itself carries. The work to forge a package is bounded below "
+        "by its strongest unavoidable layer, not by a product over layers.",
+    ),
 )
 
 #: A power of two in each notation the tree has published a work factor in:

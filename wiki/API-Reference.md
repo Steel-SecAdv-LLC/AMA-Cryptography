@@ -678,7 +678,7 @@ monitor_report = AmaCryptographyMonitor(enabled=True).get_security_report()
 evaluation: PostureEvaluation = evaluator.evaluate(monitor_report)
 
 # The composite score is FOUR signals, weighted 0.45 / 0.25 / 0.15 / 0.15
-# (adaptive_posture.py:265-268) — timing, pattern, resonance, Lyapunov:
+# (PostureEvaluator.evaluate in adaptive_posture.py) — timing, pattern, resonance, Lyapunov:
 print(sorted(k for k in evaluation.signals if k.endswith("_score")))
 # ['lyapunov_score', 'pattern_score', 'raw_score', 'resonance_score', 'timing_score']
 

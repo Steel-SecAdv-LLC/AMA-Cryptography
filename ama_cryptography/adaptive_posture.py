@@ -801,16 +801,26 @@ class CryptoPostureController:
     # HYBRID_KEM are ranked here — the open question this resolves — but on
     # their own ladder: the hybrid is stronger because it composes X25519 with
     # ML-KEM-1024 and survives the failure of either.
+    #
+    # The top rung of each ladder is the suite that depends on no 256-bit
+    # elliptic curve.  HYBRID_KEM_P384 is HYBRID_KEM with its classical
+    # component on P-384; its post-quantum component is the same ML-KEM-1024,
+    # so it outranks HYBRID_KEM on the classical axis only.  HYBRID_SIG_PQ
+    # composes ML-DSA-87 with SLH-DSA-SHA2-256f: two post-quantum schemes on
+    # unrelated assumptions (module lattices; hash functions), both category
+    # 5, where HYBRID_SIG's only post-quantum component is ML-DSA-65.
     ALGORITHM_FAMILIES: Dict[str, Dict[str, int]] = {
         "signature": {
             "ED25519": 0,
             "ML_DSA_65": 1,
             "SPHINCS_256F": 2,
             "HYBRID_SIG": 3,
+            "HYBRID_SIG_PQ": 4,
         },
         "kem": {
             "KYBER_1024": 0,
             "HYBRID_KEM": 1,
+            "HYBRID_KEM_P384": 2,
         },
     }
 

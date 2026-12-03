@@ -1101,6 +1101,17 @@ class TestCryptoConstructionDocs:
                 "GitHub-hosted runners",
             ),
             ("Long-term guarantee: 50+ years post-quantum security", "security lifetime"),
+            # The layered "proof" AMA_CRYPTOGRAPHY_ETHICAL_PILLARS.md carried: a
+            # product of per-layer bounds, verbatim and in the ASCII it could be
+            # retyped in.
+            (
+                "P(system_fail) \u2264 (2\u207b\u00b9\u00b2\u2078)\u2074 "
+                "= 2\u207b\u2075\u00b9\u00b2",
+                "do not multiply",
+            ),
+            ("P(system_fail) = \u220fP(fail\u1d62)", "do not multiply"),
+            ("so four layers bound the system at 2^-512.", "do not multiply"),
+            ("With four layers: (2^-128)^4.", "do not multiply"),
             (
                 "in a hybrid scheme, providing a 50+ year security horizon.",
                 "security lifetime",
@@ -1208,6 +1219,8 @@ class TestCryptoConstructionDocs:
             "Ed25519's AVX2 unit is `ama_ed25519_select_avx2.c`.\n\n"
             "ClusterFuzzLite runs them nightly on GitHub-hosted runners.\n\n"
             "No security lifetime is claimed; ML-DSA-65 is NIST category 3 (FIPS 204).\n\n"
+            "The work to forge a package is bounded below by its strongest layer, not by a "
+            "product over layers; SHA-512 has 2^512 outputs.\n\n"
             "| ML-KEM-1024 | NIST security category 5 | FIPS 203 |\n\n"
             "| T1.7 | AES-256-GCM (SP 800-38D) \u2014 128-bit quantum security |\n\n"
             "Category 3 is defined by a key search on AES-192.\n\n"

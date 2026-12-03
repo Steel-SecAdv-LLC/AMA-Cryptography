@@ -29,14 +29,16 @@ owns, or holds no secret despite its name.
 |---|---|---|
 | `ama_cryptography/_module_state.py:563` | `secure_token_bytearray` | `work` |
 | `ama_cryptography/_self_test.py:2410` | `native_ml_kem_decapsulate` | `ss` |
-| `ama_cryptography/crypto_api.py:2324` | `generate_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:2366` | `generate_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:434` | `generate_dilithium_keypair` | `kp` |
-| `ama_cryptography/crypto_api.py:866` | `generate_kyber_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:973` | `generate_sphincs_keypair` | `keypair` |
-| `ama_cryptography/crypto_api.py:1741` | `native_x25519_key_exchange` | `x25519_ss` |
-| `ama_cryptography/crypto_api.py:805` | `generate_keypair` | `kp` |
-| `ama_cryptography/crypto_api.py:1688` | `native_x25519_key_exchange` | `x25519_ss` |
+| `ama_cryptography/crypto_api.py:2732` | `generate_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:2774` | `generate_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:455` | `generate_dilithium_keypair` | `kp` |
+| `ama_cryptography/crypto_api.py:887` | `generate_kyber_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:994` | `generate_sphincs_keypair` | `keypair` |
+| `ama_cryptography/crypto_api.py:1762` | `native_x25519_key_exchange` | `x25519_ss` |
+| `ama_cryptography/crypto_api.py:2204` | `native_nistp_ecdh` | `p384_ss` |
+| `ama_cryptography/crypto_api.py:826` | `generate_keypair` | `kp` |
+| `ama_cryptography/crypto_api.py:1709` | `native_x25519_key_exchange` | `x25519_ss` |
+| `ama_cryptography/crypto_api.py:2146` | `native_nistp_ecdh` | `p384_ss` |
 | `ama_cryptography/key_management.py:2267` | `secure_token_bytearray` | `test_key` |
 | `ama_cryptography/pqc_backends.py:7241` | `generate_dilithium_keypair` | `kp` |
 | `ama_cryptography/pqc_backends.py:7317` | `generate_kyber_keypair` | `kp` |
@@ -46,4 +48,4 @@ owns, or holds no secret despite its name.
 ## Counts
 
 - Candidate holder classes: **6**
-- Bare-local producer bindings: **15**
+- Bare-local producer bindings: **17**

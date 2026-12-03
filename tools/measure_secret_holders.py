@@ -88,8 +88,15 @@ def _is_producer(func: ast.AST) -> bool:
         return False
     if name in PRODUCERS:
         return True
+    # "ecdh": ``native_nistp_ecdh`` returns a raw shared secret exactly as
+    # ``native_x25519_key_exchange`` does, and was invisible to this scan until
+    # a provider bound its result to a bare local.
     return name.startswith(_PRODUCER_PREFIXES) and (
-        "keypair" in name or "hkdf" in name or "ml_kem" in name or "x25519" in name
+        "keypair" in name
+        or "hkdf" in name
+        or "ml_kem" in name
+        or "x25519" in name
+        or "ecdh" in name
     )
 
 

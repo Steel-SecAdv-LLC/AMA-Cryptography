@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-11-07 |
+| Last Updated | 2026-12-03 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,58 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### Two suites without a 256-bit curve; package algorithm resolved exactly — 2026-12-03
+
+- **Added `AlgorithmType.HYBRID_SIG_PQ`** (`HybridPQSignatureProvider`):
+  ML-DSA-87 and SLH-DSA-SHA2-256f, both required to verify, each signed under
+  `HYBRID_SIG_PQ_DOMAIN` as its FIPS 204 / FIPS 205 context. ML-DSA signs
+  hedged. Public key 2,656 bytes, secret key 5,024, signature 54,483. Usable
+  as a package's `signature_algorithm`. Top rung of the posture controller's
+  signature ladder.
+- **Added `AlgorithmType.HYBRID_KEM_P384`** (`HybridKEMP384Provider`): ECDH
+  P-384 and ML-KEM-1024 through the INVARIANT-19 combiner unchanged, under its
+  own label `HYBRID_KEM_P384_LABEL`. Every length is checked. Top rung of the
+  KEM ladder. A fixed-input transcript vector and a transcript recomputed from
+  the component secrets pin the construction
+  (`tests/test_hybrid_kem_p384.py`).
+- **Defaults unchanged.** `HYBRID_SIG` and `HYBRID_KEM` remain the defaults
+  and their formats did not move. Both new members are appended to
+  `AlgorithmType`. Neither new suite has a C context-API (`ama_sign` /
+  `AMA_ALG_*`) counterpart.
+- **Not added, and why.** A post-quantum KEM on an assumption other than
+  module lattices: none has a published NIST or IETF standard, which
+  INVARIANT-1 requires. No three-component combiner was added either; without
+  such a KEM it would have no caller, and INVARIANT-19 keeps unreviewed
+  combiners out of the production path. `THREAT_MODEL.md` T1.9 records the
+  residual risk.
+- **Fixed: `verify_crypto_package` resolved an unknown algorithm name to
+  `HYBRID_SIG`** (INVARIANT-35) and raised `TypeError` for an unhashable one.
+  Measured before the change: `key_pinned` True for a package naming
+  `"NOT_AN_ALGORITHM"`, and an exception for a list. Both now fail Layer 3
+  with `key_pinned` False (`tests/test_package_algorithm_resolution.py`).
+- **Fixed: `verify_mathematical_foundations` checked sigma against 0.9**, not
+  the 0.96 the framework enforces (`tests/test_sigma_self_check_threshold.py`).
+- **Documentation corrected (section 6.6).** The pillars document's layered
+  "proof", which multiplied per-layer bounds into a single system figure, is
+  replaced and its wording added to the construction-docs gate's retired
+  claims. `THREAT_MODEL.md` gains T1.9 and T1.10 and no longer names an
+  unimplemented hash as the SHA3-256 fallback. `hybrid_combiner`'s docstring no
+  longer refers to a key-derivation construction that does not exist, and
+  states what the classical half of a hybrid does and does not hedge. Posture
+  ladders and three stale `file:line` citations are brought up to date. The
+  wiki's API reference and hybrid guide do not yet describe the two new
+  suites.
+- **Inventory instrument widened.** `tools/measure_secret_holders.py` did not
+  treat an ECDH result as a secret; it does now, and
+  `docs/SECRET_HOLDER_INVENTORY.md` gains the two P-384 shared-secret
+  bindings, both zeroed in a `finally`.
+- **Mutation results (section 6.4).** Seventeen mutations of the new and
+  changed guards were run; each was killed by at least one test. Two
+  redundancies were measured: with `HybridPQSignatureProvider.verify`'s
+  length guard removed, the wrong-length *signature* cases still return False
+  (the component verifiers reject them), so those two tests are SMOKE and the
+  wrong-length public-key tests are the PIN.
 
 ### Argon2id legacy verify: the verdict was a branch — 2026-11-07
 

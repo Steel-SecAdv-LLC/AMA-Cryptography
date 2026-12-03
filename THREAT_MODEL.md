@@ -2,7 +2,7 @@
 
 **Copyright (C) 2025-2026 Steel Security Advisors LLC**
 **Version:** 5.0.0
-**Date:** 2026-07-25
+**Date:** 2026-12-03
 **Classification:** Public
 
 ---
@@ -73,6 +73,8 @@ AMA Cryptography is a zero-dependency native C cryptographic library providing q
 | T1.6 | HKDF key recovery | Key derivation | Negligible (2^128 quantum) | CRITICAL | **LOW** |
 | T1.7 | AES-256-GCM key recovery | Encryption layer | Negligible (2^128 quantum) | HIGH | **LOW** |
 | T1.8 | ML-KEM-1024 decapsulation | KEM layer | Negligible (NIST category 5, FIPS 203) | HIGH | **LOW** |
+| T1.9 | Structural attack on module lattices — the one assumption family ML-KEM and ML-DSA share | KEM layer, PQC signature layer | Not practical at any standardized parameter set as published (§5); long-term trajectory unknown | CRITICAL | **MEDIUM** |
+| T1.10 | Classical weakness in 256-bit elliptic curves (X25519, Ed25519, P-256, secp256k1) | Classical component of the default hybrids; every standalone use of those curves | No public cryptanalytic result (§5); carried as a precaution | CRITICAL | **MEDIUM** |
 
 ### T2: Implementation Attacks
 
@@ -128,6 +130,9 @@ concrete instance of this pattern. See M3.5.
 | T1.6 | HKDF-SHA3-256 (RFC 5869) — one-way derivation | **IMPLEMENTED** | `ama_hkdf.c`, domain-separated contexts |
 | T1.7 | AES-256-GCM (SP 800-38D) — 128-bit quantum security | **IMPLEMENTED** | `ama_aes_gcm.c`, NIST test vectors |
 | T1.8 | ML-KEM-1024 (FIPS 203) — NIST security category 5 | **IMPLEMENTED** | `ama_kyber.c`; current self-attested vector scope in `docs/compliance/CSRC_ALIGN_REPORT.md` |
+| T1.9 | Signatures: `HYBRID_SIG_PQ` composes ML-DSA-87 (FIPS 204) with SLH-DSA-SHA2-256f (FIPS 205, hash-based: no lattice assumption); both must verify | **IMPLEMENTED** | `crypto_api.HybridPQSignatureProvider`; `tests/test_hybrid_pq_signature.py` |
+| T1.9 | Key establishment: a second post-quantum KEM on an unrelated assumption | **NOT IMPLEMENTED** | No such KEM has a published NIST or IETF standard, which INVARIANT-1 requires before a primitive may be added. Accepted as a residual risk (§5) |
+| T1.10 | `HYBRID_KEM_P384` (ECDH P-384 + ML-KEM-1024) and `HYBRID_SIG_PQ` (no elliptic curve at all) for deployments whose policy excludes 256-bit curves | **IMPLEMENTED** | `crypto_api.HybridKEMP384Provider`; `tests/test_hybrid_kem_p384.py`; the default suites are unchanged (§5) |
 
 ### M2: Side-Channel Mitigations
 
@@ -194,10 +199,39 @@ These risks are accepted or require external mitigation:
 | No third-party security audit | **MEDIUM** | Self-assessed. Recommended before high-value production deployment. |
 | PQC algorithm maturity | **LOW** | ML-DSA-65 and ML-KEM-1024 are NIST-standardized (FIPS 203/204) but have limited deployment history. |
 | Ed25519 quantum vulnerability | **LOW** | Mitigated by ML-DSA-65 quantum-resistant layer. Ed25519 provides classical defense only. |
+| One assumption family behind post-quantum key establishment (T1.9) | **MEDIUM** | ML-KEM is the only post-quantum KEM in the library, and ML-KEM and ML-DSA both rest on module lattices. Neither hybrid KEM changes that against a quantum adversary: an elliptic-curve component (X25519 or P-384) falls to the same adversary, so both hybrids then rest on ML-KEM-1024 alone. The classical component hedges a *classical* failure of ML-KEM and nothing else. A KEM on another assumption cannot be added until one has a published NIST or IETF standard (INVARIANT-1); NIST selected HQC for standardization in March 2025, and no FIPS for it was available to cite when this row was written (2026-12-03). Signatures are not exposed in the same way: `HYBRID_SIG_PQ` and the SLH-DSA add-on are hash-based. A deployment that must hedge key establishment today can only do so outside the KEM — for example with a pre-shared symmetric key mixed in at the protocol layer. |
+| 256-bit elliptic curves in the default suites (T1.10) | **MEDIUM** | `HYBRID_SIG` (Ed25519 + ML-DSA-65) and `HYBRID_KEM` (X25519 + ML-KEM-1024) remain the defaults, and each stays secure while its post-quantum component holds. A deployment whose policy excludes 256-bit curves selects `HYBRID_KEM_P384` and `HYBRID_SIG_PQ` explicitly. Standalone Ed25519, X25519, P-256, secp256k1 and FROST(Ed25519) uses have no second component to fall back on. This row records a precaution, not a finding: this project knows of no public result that breaks these curves. |
 | RFC 3161 attestation not implemented | **MEDIUM** | AMA verifies the §2.4.2 message-imprint binding only — no CMS `SignerInfo` signature verification, no X.509 path validation. A token is therefore not attributable to any authority and its `genTime` is attacker-chosen; forging one AMA accepts needs no key and no privileged position (T3.7). Multiple TSAs add availability redundancy, not trust redundancy. Deployments that rely on timestamps must establish token origin outside the library. Scoped for closure in [ARCHITECTURE.md § Scope: RFC 3161 attestation is not implemented](ARCHITECTURE.md#scope-rfc-3161-attestation-is-not-implemented); enforced meanwhile by INVARIANT-37. |
 | Compiler optimization of secure zeroing | **LOW** | Mitigated with `volatile` pointers and compiler barriers (`__asm__ __volatile__`). |
 | Agent-instance binding is opt-in per derivation | **MEDIUM** | The binding constrains material derived *through* it (INVARIANT-30); it is not a sandbox and does not restrain code that never calls the library. Deployments hosting autonomous agents should route persistence-material derivation through a binding and hold the authority key outside the agent's reach. |
 | Agentic-abuse detectors are heuristics | **LOW** | `NoteArtifactDetector` does not catch an agent that avoids the successor vocabulary, and `VolumeSpikeDetector` is deliberately calibrated to stay quiet under legitimate load. Both are advisory review aids, not enforcement. |
+
+**Context for T1.9 and T1.10 (recorded 2026-12-03).** Two public developments
+prompted these rows. This project has verified neither beyond the public
+reporting linked here, and neither says that an algorithm AMA ships is broken.
+
+- **Module lattices.** On 2026-11-30 Anthropic published "Galactic
+  quasi-polynomial quantum algorithms for integral and module lattices": a
+  quantum algorithm for module-lattice problems of polylogarithmic rank over
+  power-of-two cyclotomic rings, the family ML-KEM and ML-DSA are built on.
+  As reported, its authors describe it as strictly asymptotic and slower than
+  known attacks at every standardized parameter size, it needs a
+  fault-tolerant quantum computer, and unstructured lattices, code-based
+  schemes and hash-based signatures are outside it
+  ([Quantum Computing Report](https://quantumcomputingreport.com/anthropic-publishes-ai-discovered-quasi-polynomial-quantum-algorithm-for-structured-lattices/)).
+- **Elliptic curves.** The NSA advisory "Immediate Actions to Push Toward
+  Post-Quantum", dated 2026-12-01, is reported to flag elliptic curves other
+  than P-384 and P-521 in its inventory step. It does not state that any
+  curve is broken; that 256-bit curves are weakened is a commentator's
+  inference from what the advisory omits
+  ([Valsorda, "What to Make of the NSA Advisory"](https://words.filippo.io/nsa-advisory/)).
+
+What follows for this library is the same in both cases and does not depend
+on either reading being right: one assumption should not carry a long-lived
+key alone where a standardized second one exists (`HYBRID_SIG_PQ`), the
+classical component of a hybrid can be moved off 256-bit curves
+(`HYBRID_KEM_P384`), and where no standardized second assumption exists --
+post-quantum key establishment -- the gap is stated instead of papered over.
 
 ---
 
@@ -236,9 +270,11 @@ How each defense layer is verified:
 If a NIST-approved algorithm is broken:
 
 1. **Ed25519 broken (quantum):** ML-DSA-65 provides continued protection. Disable Ed25519 verification requirement.
-2. **ML-DSA-65 broken:** Upgrade to SLH-DSA-SHA2-256f (hash-based, conservative assumption). Switch via adaptive posture system.
-3. **SHA3-256 broken:** Switch to SHA-512 or BLAKE3. Update all hash-dependent layers.
-4. **AES-256-GCM broken:** Switch to ChaCha20-Poly1305 (already implemented as alternative).
+2. **ML-DSA broken:** Sign with `HYBRID_SIG_PQ`, whose SLH-DSA-SHA2-256f component is hash-based and shares no assumption with ML-DSA, or with SLH-DSA-SHA2-256f alone. Both are on the posture controller's signature ladder (`HYBRID_SIG_PQ` is its top rung).
+3. **A 256-bit elliptic curve broken (classical):** `HYBRID_SIG` and `HYBRID_KEM` remain secure while ML-DSA-65 and ML-KEM-1024 hold. Move key establishment to `HYBRID_KEM_P384` and signatures to `HYBRID_SIG_PQ`; retire standalone Ed25519, X25519, P-256, secp256k1 and FROST(Ed25519) keys, which have no second component.
+4. **ML-KEM broken:** There is no second post-quantum KEM to switch to (§5). `HYBRID_KEM` and `HYBRID_KEM_P384` then provide classical security only.
+5. **SHA3-256 broken:** Switch to SHA-512 (FIPS 180-4, already implemented). Update all hash-dependent layers.
+6. **AES-256-GCM broken:** Switch to ChaCha20-Poly1305 (already implemented as alternative).
 
 ### Vulnerability Disclosure
 

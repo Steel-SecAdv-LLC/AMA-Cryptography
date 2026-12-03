@@ -5198,7 +5198,7 @@ def generate_slhdsa_keypair_from_seed(
 
 def slhdsa_sign(
     message: bytes,
-    secret_key: Union[bytes, bytearray],
+    secret_key: _BufferInput,
     ctx: bytes = b"",
     param_set: str = "SHAKE-128s",
 ) -> bytes:
@@ -8274,7 +8274,7 @@ def _ml_dsa_check_sign_rc(rc: int, label: str) -> None:
 def native_ml_dsa_sign_hedged(
     ps: Union[int, str],
     message: bytes,
-    secret_key: Union[bytes, bytearray],
+    secret_key: _BufferInput,
     *,
     ctx: bytes = b"",
 ) -> bytes:

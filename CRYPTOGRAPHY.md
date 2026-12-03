@@ -379,9 +379,9 @@ The boundaries are `PostureEvaluator.DEFAULT_ELEVATED_THRESHOLD` /
 score space rather than as round fractions — which is why they are not
 0.3 / 0.6 / 0.8. The composite is four weighted signals, not three:
 timing 0.45, pattern 0.25, resonance 0.15, Lyapunov 0.15
-(`adaptive_posture.py:265-268`).
+(`PostureEvaluator.evaluate` in `adaptive_posture.py`).
 
-Algorithm strength ordering: ED25519 (0) → ML_DSA_65 (1) → SPHINCS_256F (2) → HYBRID_SIG (3)
+Algorithm strength ordering (signature ladder): ED25519 (0) → ML_DSA_65 (1) → SPHINCS_256F (2) → HYBRID_SIG (3) → HYBRID_SIG_PQ (4). KEM ladder: KYBER_1024 (0) → HYBRID_KEM (1) → HYBRID_KEM_P384 (2).
 
 ## Phase 2 Cryptographic Primitives
 
