@@ -1208,7 +1208,7 @@ jobs:
           /opt/python/cp311-cp311/bin/pip install \
             'build>=1.6.1' \
             'setuptools>=84.2.1' 'wheel>=0.48.0' \
-            'cmake>=4.4.4' 'Cython>=3.3.0' 'numpy>=1.24.0'
+            'cmake>=4.4.5' 'Cython>=3.3.2' 'numpy>=1.24.0'
           # Front-load the manylinux Python on PATH so subsequent
           # steps see `python` / `pip` as the pinned 3.11 from the
           # base image (and not a stray host Python that GitHub's
