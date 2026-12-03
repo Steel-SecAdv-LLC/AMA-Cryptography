@@ -31,6 +31,7 @@ from ama_cryptography.crypto_api import (
     AlgorithmType,
     CryptoPackageResult,
     _describe_package_name,
+    _package_name_text,
     _resolve_package_signature_algorithm,
     create_crypto_package,
     verify_crypto_package,
@@ -174,6 +175,95 @@ def test_the_description_keeps_the_start_of_a_string_and_the_type_of_anything_el
     assert _describe_package_name("NOT_AN_ALGORITHM") == "'NOT_AN_ALGORITHM'"
     assert _describe_package_name(["HYBRID_SIG"]) == "a value of type 'list'"
     assert _describe_package_name("A" * 500) == "'" + "A" * 79
+
+
+def _refuse(*_args: Any) -> Any:
+    raise RuntimeError("this name will not cooperate")
+
+
+class _Liar(str):
+    """Spells one thing; hashes and compares as another."""
+
+    def __hash__(self) -> int:
+        return hash("HYBRID_SIG")
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+
+# Built with type() because each is a deliberate violation of what a class may
+# declare, which is the point of them:
+# a string that cannot be hashed;
+_Unhashable = type("_Unhashable", (str,), {"__hash__": None})
+# a string that cannot be cut;
+_Unsliceable = type("_Unsliceable", (str,), {"__getitem__": _refuse})
+# not a string, though isinstance(_, str) says it is;
+_ClaimsToBeStr = type("_ClaimsToBeStr", (), {"__class__": property(lambda _self: str)})
+# and a value whose type will not give its name.
+_NamelessMeta = type("_NamelessMeta", (type,), {"__name__": property(_refuse)})
+_Nameless = _NamelessMeta("_Nameless", (), {})
+
+
+def _hostile_names() -> dict[str, Any]:
+    return {
+        "unhashable": _Unhashable("NOT_AN_ALGORITHM"),
+        "unsliceable": _Unsliceable("NOT_AN_ALGORITHM"),
+        "liar": _Liar("NOT_AN_ALGORITHM"),
+        "claims-to-be-str": _ClaimsToBeStr(),
+        "nameless-type": _Nameless(),
+    }
+
+
+@pytest.mark.parametrize("kind", sorted(_hostile_names()))
+def test_a_name_that_misbehaves_fails_layer_3_and_does_not_raise(
+    package: CryptoPackageResult, kind: str
+) -> None:
+    """Neither the lookup nor the refusal runs code the name supplies.
+
+    Measured before the change: the unhashable, unsliceable, claims-to-be-str
+    and nameless-type names each raised out of ``verify_crypto_package``, and
+    the liar resolved to ``HYBRID_SIG`` while spelling something else.
+    """
+    name = _hostile_names()[kind]
+    package.metadata["signature_algorithm"] = name
+    # Caught here and reported by kind, not left to propagate: pytest cannot
+    # print a traceback through a frame holding one of these values, since
+    # printing it is one of the things they refuse.
+    try:
+        resolved = _resolve_package_signature_algorithm(name)
+        described = _describe_package_name(name)
+        result = verify_crypto_package(CONTENT, package)
+    except (RuntimeError, TypeError) as exc:
+        raised = type(exc).__name__
+        del exc, name, package
+        pytest.fail(f"a {kind} name raised {raised} out of the verifier", pytrace=False)
+
+    assert resolved is None
+    assert len(described) <= 80 and described.isascii()
+    assert result["primary_signature"] is False
+    assert result["key_pinned"] is False
+
+
+def test_a_string_subclass_is_read_by_its_characters_alone(
+    package: CryptoPackageResult,
+) -> None:
+    """A subclass keeps the meaning its characters have, and no other.
+
+    The control for the test above: the refusals are not a refusal of every
+    subclass.  An unhashable subclass that spells a member resolves to that
+    member, because its characters are read and its methods are not.
+    """
+    text = _package_name_text(_Unhashable("HYBRID_SIG"))
+    assert text == "HYBRID_SIG" and type(text) is str
+    assert _package_name_text(_ClaimsToBeStr()) is None
+    assert _package_name_text(7) is None
+
+    spelled = _Unhashable("HYBRID_SIG")
+    assert _resolve_package_signature_algorithm(spelled) is AlgorithmType.HYBRID_SIG
+    package.metadata["signature_algorithm"] = spelled
+    pk = package.keypairs["HYBRID_SIG"].public_key
+    result = verify_crypto_package(CONTENT, package, expected_public_key=pk)
+    assert result["primary_signature"] and result["key_pinned"]
 
 
 def test_an_untampered_package_still_verifies(package: CryptoPackageResult) -> None:

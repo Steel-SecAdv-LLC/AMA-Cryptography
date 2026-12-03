@@ -3975,6 +3975,26 @@ def package_transcript(package: "CryptoPackageResult", content_digest: bytes) ->
     )
 
 
+def _package_name_text(name: object) -> Optional[str]:
+    """The characters of a string a package supplied, as an exact ``str``.
+
+    ``None`` for anything that is not a string.  The value is the package's,
+    not ours, and a ``str`` subclass can override every method a caller would
+    reach for, so the characters are read through ``str`` itself:
+
+    * ``issubclass(type(name), str)``, not ``isinstance``: ``isinstance`` also
+      believes an object whose ``__class__`` claims to be ``str``.
+    * ``str.__str__(name)``, which copies a subclass instance into an exact
+      ``str`` without calling anything the subclass defines.
+
+    A well-behaved subclass (an enum member that is also a ``str``, say) keeps
+    the meaning its characters have.
+    """
+    if not issubclass(type(name), str):
+        return None
+    return str.__str__(name)
+
+
 def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType]:
     """The ``AlgorithmType`` a package's metadata names, or ``None``.
 
@@ -3988,10 +4008,17 @@ def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType
     ``TypeError`` out of :func:`verify_crypto_package`, which documents that a
     malformed package fails a layer rather than raising.  Both now resolve to
     ``None``, and the caller records Layer 3 as failed.
+
+    The lookup is made with the name's own characters as an exact ``str``
+    (:func:`_package_name_text`), never with the value itself: a ``str``
+    subclass chooses its own ``__hash__`` and ``__eq__``, so one that was
+    unhashable raised here too, and one that hashed and compared as a member
+    it did not spell resolved to that member.
     """
-    if not isinstance(name, str):
+    text = _package_name_text(name)
+    if text is None:
         return None
-    return AlgorithmType.__members__.get(name)
+    return AlgorithmType.__members__.get(text)
 
 
 def _describe_package_name(name: object, limit: int = 80) -> str:
@@ -4008,10 +4035,18 @@ def _describe_package_name(name: object, limit: int = 80) -> str:
       which documents that a malformed package fails a layer rather than
       raising.  So a string is cut before it is escaped, and anything else is
       described by its type and never by its contents.
+
+    Nothing here runs code the value supplies.  A string is read through
+    :func:`_package_name_text`, and a type is named only when its metaclass is
+    ``type`` itself, where ``__name__`` is the interpreter's own slot.
     """
-    if isinstance(name, str):
-        return ascii(name[:limit])[:limit]
-    return ("a value of type " + ascii(type(name).__name__))[:limit]
+    text = _package_name_text(name)
+    if text is not None:
+        return ascii(text[:limit])[:limit]
+    kind = type(name)
+    if type(kind) is not type:
+        return "a value that is not a string"
+    return ("a value of type " + ascii(kind.__name__))[:limit]
 
 
 def _verify_package_signature(

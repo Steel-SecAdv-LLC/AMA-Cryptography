@@ -71,7 +71,14 @@ All notable changes to AMA Cryptography will be documented in this file. The for
   recursion limit raised `RecursionError` out of the verifier (measured;
   third Copilot review of #441). `_describe_package_name` cuts a string
   before escaping it and describes anything else by its type, never its
-  contents. Four tests, pinned by three mutations.
+  contents. Four tests, pinned by three mutations. Neither the lookup nor
+  the refusal now runs code the name supplies: a `str` subclass is read by
+  its characters as an exact `str` (`_package_name_text`). Measured before:
+  an unhashable or unsliceable subclass raised, as did an object whose
+  `__class__` claims `str` and a value whose type refuses its name, and a
+  subclass that hashed and compared as `HYBRID_SIG` resolved to it while
+  spelling something else (INVARIANT-35; fourth Copilot review). Six more
+  cases, pinned by five mutations.
 - **Fixed: `verify_mathematical_foundations` checked sigma against 0.9**, not
   the 0.96 the framework enforces (`tests/test_sigma_self_check_threshold.py`).
 - **Documentation corrected (section 6.6).** The pillars document's layered
