@@ -51,6 +51,20 @@ The wire format, the transcript and the `bytearray` path are unchanged.
 cutting plain slices, which would hand both component calls unwiped copies
 (INVARIANT-6), fails it.  The zero-copy split had no test before.
 
+**Fixed, same method.**  A decapsulation that raised left the caller's
+`bytearray` key pinned for as long as the caller held the exception:
+`secret_key.clear()` raised `BufferError`, because the traceback kept the
+frame, and the frame kept the views of the key (in-place zeroing still
+worked, so no secret outlived its wipe).  Reported by Copilot on #441's
+P-384 suite; measured on main's X25519 suite too.  The public halves are now
+copied out through a view released before either component call, and the
+secret parts are lent through `_Borrowed`, which ends the loan on every path
+and clears a failed callee's finished frames -- what hybrid signing already
+did.  `test_a_failed_hybrid_decapsulation_does_not_pin_the_callers_key`
+(the library's own low-order refusal, and a refusing ML-KEM half) is PIN:
+leaving either the public view or the plain secret views in the frame fails
+both cases.
+
 ### Every constant-time claim measured or withdrawn; declassification points and barriers that cannot move unseen — 2026-11-22
 
 Measured on an Intel Xeon @ 2.10 GHz (x86-64), gcc 13.3.0 and clang 18.1.3,

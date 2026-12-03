@@ -1729,38 +1729,45 @@ class HybridKEMProvider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._X25519_KEY_BYTES :]
 
         # Split secret key: x25519_sk (32) || x25519_pk (32) || kyber_sk || kyber_pub.
-        # The secret parts of a ``bytearray`` key are memoryview slices that
-        # borrow the caller's buffer; ``bytes(secret_key)`` made an immutable
-        # copy of the whole key that nothing could wipe.  A ``bytes`` key is
-        # sliced plainly (``_borrowed_part``): the ctypes boundary refuses a
-        # read-only view of part of a buffer, so a view of it raised
-        # ``TypeError`` for a key type this method's signature accepts.
         kyber_sk_end = 2 * self._X25519_KEY_BYTES + KYBER_SECRET_KEY_BYTES
-        # Plain views, not ``with``: if a callee raises, its traceback keeps
-        # the borrowed ctypes array alive, and release() would then raise
-        # BufferError over the real exception.
-        sk_view = memoryview(secret_key)
-        x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
-        kyber_pub = bytes(sk_view[kyber_sk_end:])
-        x25519_sk = _borrowed_part(secret_key, 0, self._X25519_KEY_BYTES)
-        kyber_sk = _borrowed_part(secret_key, 2 * self._X25519_KEY_BYTES, kyber_sk_end)
-        x25519_ss = native_x25519_key_exchange(x25519_sk, x25519_eph_pub)
-        try:
-            kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+        # The public halves are copied out through a view released before
+        # anything can raise: a view left in this frame would pin the caller's
+        # ``bytearray`` against ``clear()`` for as long as a failure's
+        # traceback kept the frame.
+        with memoryview(secret_key) as sk_view:
+            x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
+            kyber_pub = bytes(sk_view[kyber_sk_end:])
+        # The secret parts are lent, not sliced out of (:class:`_Borrowed`): a
+        # ``bytearray`` key as writable views of the caller's storage --
+        # ``bytes(secret_key)`` made an immutable copy of the whole key that
+        # nothing could wipe -- and a ``bytes`` key cut as ``bytes``, because
+        # the ctypes boundary refuses a read-only view of part of a buffer (a
+        # view of it raised ``TypeError`` for a key type this method's
+        # signature accepts).  The loan ends with the block on every path, and
+        # a callee that raised has its finished frames cleared, so the
+        # exception does not keep the caller's key pinned.
+        with _Borrowed(
+            secret_key,
+            (0, self._X25519_KEY_BYTES),
+            (2 * self._X25519_KEY_BYTES, kyber_sk_end),
+        ) as (x25519_sk, kyber_sk):
+            x25519_ss = native_x25519_key_exchange(x25519_sk, x25519_eph_pub)
             try:
-                # Combine with matching info binding (must match encapsulate)
-                return self._combiner.combine(
-                    classical_ss=x25519_ss,
-                    pqc_ss=kyber_ss,
-                    classical_ct=x25519_eph_pub,
-                    pqc_ct=kyber_ct,
-                    classical_pk=x25519_pub,
-                    pqc_pk=kyber_pub,
-                )
+                kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+                try:
+                    # Combine with matching info binding (must match encapsulate)
+                    return self._combiner.combine(
+                        classical_ss=x25519_ss,
+                        pqc_ss=kyber_ss,
+                        classical_ct=x25519_eph_pub,
+                        pqc_ct=kyber_ct,
+                        classical_pk=x25519_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                finally:
+                    _kc_secure_memzero(kyber_ss)
             finally:
-                _kc_secure_memzero(kyber_ss)
-        finally:
-            _kc_secure_memzero(x25519_ss)
+                _kc_secure_memzero(x25519_ss)
 
 
 #: Domain-separation label of the hybrid (Ed25519 + ML-DSA-65) signature

@@ -2401,6 +2401,43 @@ def test_hybrid_decapsulation_lends_a_bytearray_key_without_copying_it(
     assert all(view and own and writable for view, _length, own, writable in handed), handed
 
 
+@pytest.mark.parametrize("failing_half", ["x25519", "ml-kem"])
+def test_a_failed_hybrid_decapsulation_does_not_pin_the_callers_key(
+    monkeypatch: pytest.MonkeyPatch, failing_half: str
+) -> None:
+    """PIN.  A component that raises must not leave the caller's key pinned
+    against ``clear()`` by the exception's traceback: the public-key view is
+    released before either call, the loan of the secret parts ends with the
+    block, and the finished callee frames are cleared.  Leaving a plain view
+    in the frame, or lending plain views instead of ``_Borrowed``, raises
+    ``BufferError`` here for as long as the caller holds the exception."""
+    from ama_cryptography import crypto_api as ca
+
+    provider = ca.HybridKEMProvider()
+    keypair = provider.generate_keypair()
+    secret_key = keypair.secret_key
+    assert isinstance(secret_key, bytearray)
+    ciphertext = provider.encapsulate(keypair.public_key).ciphertext
+    if failing_half == "x25519":
+        # The library's own refusal: an all-zero ephemeral share is a
+        # low-order point, and its all-zero output is rejected (INVARIANT-21).
+        ciphertext = bytes(provider._X25519_KEY_BYTES) + ciphertext[provider._X25519_KEY_BYTES :]
+    else:
+
+        def refuse(kyber_ciphertext: bytes, kyber_secret_key: Any) -> bytearray:
+            array_over_the_loan = pb._borrow(kyber_secret_key)
+            # This local keeps the ctypes array alive in the raising frame:
+            # the traceback holding it is exactly what the test pins.
+            assert len(array_over_the_loan) == pb.KYBER_SECRET_KEY_BYTES
+            raise RuntimeError("decapsulation refused")
+
+        monkeypatch.setattr(ca, "kyber_decapsulate", refuse)
+    with pytest.raises(RuntimeError) as caught:
+        provider.decapsulate(ciphertext, secret_key)
+    secret_key.clear()
+    assert len(secret_key) == 0 and caught.value is not None
+
+
 def test_a_failed_wipe_of_the_old_rekey_keys_leaves_the_new_keys_installed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
