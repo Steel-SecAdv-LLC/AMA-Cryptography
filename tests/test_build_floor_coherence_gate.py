@@ -118,8 +118,8 @@ def test_build_system_requires_left_behind_is_caught(tmp_path: Path) -> None:
     _mutate(
         root,
         "pyproject.toml",
-        '    "setuptools>=84.2.1",\n    "wheel>=0.48.0",\n    "cmake>=4.4.4",',
-        '    "setuptools>=84.0.0",\n    "wheel>=0.48.0",\n    "cmake>=4.4.4",',
+        '    "setuptools>=84.2.1",\n    "wheel>=0.48.0",\n    "cmake>=4.4.5",',
+        '    "setuptools>=84.0.0",\n    "wheel>=0.48.0",\n    "cmake>=4.4.5",',
     )
     findings = _findings(root)
     assert any(
@@ -202,7 +202,7 @@ def test_workflow_cmake_below_the_floor_is_caught(tmp_path: Path) -> None:
     """``static-analysis.yml`` built the reproducibility wheel on ``cmake>=4.4.3``
     beneath a declared floor of 4.4.4, and nothing reported it."""
     root = _scratch_tree(tmp_path)
-    _mutate(root, ".github/workflows/static-analysis.yml", "'cmake>=4.4.4'", "'cmake>=4.4.3'")
+    _mutate(root, ".github/workflows/static-analysis.yml", "'cmake>=4.4.5'", "'cmake>=4.4.3'")
     findings = _findings(root)
     assert any(
         "static-analysis.yml" in f and "cmake" in f and "below" in f for f in findings
@@ -217,7 +217,7 @@ def test_workflow_cython_below_the_floor_is_caught(tmp_path: Path) -> None:
     _mutate(
         root,
         ".github/workflows/ci.yml",
-        'pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"',
+        'pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"',
         'pip install "Cython>=3.0.0" "numpy>=1.24.0,<3.0.0"',
         count=2,
     )
@@ -234,7 +234,7 @@ def test_a_lowercase_package_name_is_still_matched(tmp_path: Path) -> None:
     _mutate(
         root,
         ".github/workflows/integrity-anchor-check.yml",
-        "'cython>=3.3.0'",
+        "'cython>=3.3.2'",
         "'cython>=3.2.0'",
     )
     findings = _findings(root)
@@ -273,7 +273,7 @@ def test_an_inline_comment_does_not_hide_a_real_install(tmp_path: Path) -> None:
     _mutate(
         root,
         ".github/workflows/integrity-anchor-check.yml",
-        "'cython>=3.3.0' 'numpy>=1.24.0'",
+        "'cython>=3.3.2' 'numpy>=1.24.0'",
         "'cython>=3.2.0' 'numpy>=1.24.0'  # stale floor with a trailing note",
     )
     findings = _findings(root)
@@ -309,7 +309,7 @@ def test_a_floor_above_the_build_floor_is_permitted_in_a_workflow(tmp_path: Path
     is a defect.  Equality is demanded of the four sites that claim identity,
     and those are covered by the PIN cases above."""
     root = _scratch_tree(tmp_path)
-    _mutate(root, ".github/workflows/static-analysis.yml", "'cmake>=4.4.4'", "'cmake>=4.5.0'")
+    _mutate(root, ".github/workflows/static-analysis.yml", "'cmake>=4.4.5'", "'cmake>=4.5.0'")
     assert _findings(root) == []
 
 

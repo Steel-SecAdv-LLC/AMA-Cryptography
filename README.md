@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10--3.14-blue.svg)](https://www.python.org)
 [![C](https://img.shields.io/badge/C-C11-blue.svg)](https://en.wikipedia.org/wiki/C11_(C_standard_revision))
-[![Cython](https://img.shields.io/badge/Cython-3.3.0+-yellow.svg)](https://cython.org)
+[![Cython](https://img.shields.io/badge/Cython-3.3.2+-yellow.svg)](https://cython.org)
 [![PQC](https://img.shields.io/badge/PQC-ML--DSA%20%7C%20ML--KEM%20%7C%20SLH--DSA%20%7C%20LMS-purple.svg)](CRYPTOGRAPHY.md)
 [![ACVP](https://img.shields.io/badge/NIST%20ACVP-1215%2F1215-brightgreen.svg)](docs/compliance/ACVP_SELF_ATTESTATION.md)
 [![3R Monitoring](https://img.shields.io/badge/3R-Runtime%20Security-orange.svg)](MONITORING.md)
@@ -465,7 +465,7 @@ pip install "git+https://github.com/Steel-SecAdv-LLC/AMA-Cryptography.git@v5.0.0
 
 This clones at the tag and builds the native C library and Cython extensions
 locally, so it needs a build toolchain (see *Platform-Specific Notes* below):
-a C11 compiler, `cmake >= 4.4.3`, `Cython >= 3.3.0`, and `numpy >= 1.24.0`.
+a C11 compiler, `cmake >= 4.4.5`, `Cython >= 3.3.2`, and `numpy >= 1.24.0`.
 
 To verify the tag is the one you expect before installing:
 
@@ -1428,7 +1428,7 @@ AMA Cryptography v5.0.0 has **zero core cryptographic dependencies** — all cry
 - **Ed25519**: in-house (RFC 8032), not ref10. Its constant-time field inversion (`src/c/internal/ama_fe25519_safegcd.h`) is **adapted** from libsecp256k1's safegcd `modinv64` reference implementation, **MIT licence** — the notice is in [`NOTICE`](NOTICE) and must accompany redistributed binaries; the C-library SBOM records it as the `ama_ed25519` pedigree (`Apache-2.0 AND MIT`)
 
 **Optional dependency groups:**
-- `[math]`: numpy (≥ 1.24), Cython (≥ 3.3.0) — required only for the optional `math_engine` Cython extension
+- `[math]`: numpy (≥ 1.24), Cython (≥ 3.3.2) — required only for the optional `math_engine` Cython extension
 - `[monitoring]`: numpy (3R engine)
 - `[legacy]`: cryptography — used only by interoperability-oracle tests (`@pytest.mark.requires_interop_oracle`) and comparative benchmarks, never as an answer key (INVARIANT-36) and never as a runtime fallback (INVARIANT-1)
 - `[hsm]`: PyKCS11 ≥ 1.5.18 (HSM support)

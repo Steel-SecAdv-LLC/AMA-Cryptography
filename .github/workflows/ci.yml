@@ -402,7 +402,7 @@ jobs:
       # -e -o pipefail fails the step at the pip error itself.
       shell: bash
       run: |
-        pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"
+        pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"
         # [legacy] + [benchmark] supply PyCA cryptography / PyNaCl, and
         # pycryptodome backs the AES-GCM differential harness.  Without them the
         # cross-implementation validation tests (tests/test_differential.py,
@@ -727,9 +727,9 @@ jobs:
         #
         # Collection needs no native library and no editable install — verified
         # against a pristine checkout — so this stays a fast, tool-only job.
-        pip install "black==26.10.1" "ruff==0.17.3" "mypy==2.4.1" \
-                    "PyYAML==6.0.3" "types-PyYAML==6.0.12.20261030" \
-                    "types-setuptools==84.0.0.20261006" \
+        pip install "black==26.10.1" "ruff==0.17.6" "mypy==2.4.1" \
+                    "PyYAML==6.0.4" "types-PyYAML==6.0.12.20261122" \
+                    "types-setuptools==84.2.0.20261122" \
                     "pytest==9.2.0"
 
     - name: Lint with ruff
@@ -1046,7 +1046,7 @@ jobs:
         # check in an unpinned release changes what the gate can catch with no
         # diff in this repository to review.  bandit matches
         # requirements-lock.txt.
-        pip install "pip-audit==2.10.1" "bandit==1.9.4" "PyYAML==6.0.3" "pytest==9.2.0"
+        pip install "pip-audit==2.10.1" "bandit==1.9.4" "PyYAML==6.0.4" "pytest==9.2.0"
 
     - name: Audit dependencies (strict, lock-file scoped)
       # Scope the audit to requirements-lock.txt — this project's pinned
@@ -1874,7 +1874,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip setuptools wheel
-        pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"
+        pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"
         pip install -e ".[dev]"
 
     - name: Re-sign the integrity artefact for this build's native library
