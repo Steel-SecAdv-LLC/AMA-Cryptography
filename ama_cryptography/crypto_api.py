@@ -2194,37 +2194,43 @@ class HybridKEMP384Provider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._P384_POINT_BYTES :]
 
         # p384_priv (48) || p384_pub (96) || mlkem_sk (3168) || mlkem_pub (1568).
-        # Plain views, not ``with``: see HybridKEMProvider.decapsulate.  The
-        # two secret parts go through ``_borrowed_part``: a ``bytearray`` key
-        # is lent as writable views of the caller's storage, and a ``bytes``
-        # key is cut as ``bytes``, because the ctypes boundary refuses a
-        # read-only view of part of a buffer (a view of it raised
-        # ``TypeError`` for every ``bytes`` key).
         scalar_end = self._P384_SCALAR_BYTES
         point_end = scalar_end + self._P384_POINT_BYTES
         kyber_sk_end = point_end + KYBER_SECRET_KEY_BYTES
-        sk_view = memoryview(secret_key)
-        p384_pub = bytes(sk_view[scalar_end:point_end])
-        kyber_pub = bytes(sk_view[kyber_sk_end:])
-        p384_sk = _borrowed_part(secret_key, 0, scalar_end)
-        kyber_sk = _borrowed_part(secret_key, point_end, kyber_sk_end)
-        p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, p384_sk, p384_eph_pub)
-        try:
-            kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+        # The public halves are copied out through a view released before
+        # anything can raise: a view left in this frame would pin the caller's
+        # ``bytearray`` against ``clear()`` for as long as a failure's
+        # traceback kept the frame.
+        with memoryview(secret_key) as sk_view:
+            p384_pub = bytes(sk_view[scalar_end:point_end])
+            kyber_pub = bytes(sk_view[kyber_sk_end:])
+        # The secret parts are lent, not sliced out of (:class:`_Borrowed`): a
+        # ``bytearray`` key as writable views of the caller's storage, a
+        # ``bytes`` key cut as ``bytes`` because the ctypes boundary refuses a
+        # read-only view of part of a buffer.  The loan ends with the block on
+        # every path, and a callee that raised has its finished frames
+        # cleared, so the exception does not keep the caller's key pinned.
+        with _Borrowed(secret_key, (0, scalar_end), (point_end, kyber_sk_end)) as (
+            p384_sk,
+            kyber_sk,
+        ):
+            p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, p384_sk, p384_eph_pub)
             try:
-                # Combine with matching info binding (must match encapsulate)
-                return self._combiner.combine(
-                    classical_ss=p384_ss,
-                    pqc_ss=kyber_ss,
-                    classical_ct=p384_eph_pub,
-                    pqc_ct=kyber_ct,
-                    classical_pk=p384_pub,
-                    pqc_pk=kyber_pub,
-                )
+                kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+                try:
+                    # Combine with matching info binding (must match encapsulate)
+                    return self._combiner.combine(
+                        classical_ss=p384_ss,
+                        pqc_ss=kyber_ss,
+                        classical_ct=p384_eph_pub,
+                        pqc_ct=kyber_ct,
+                        classical_pk=p384_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                finally:
+                    _kc_secure_memzero(kyber_ss)
             finally:
-                _kc_secure_memzero(kyber_ss)
-        finally:
-            _kc_secure_memzero(p384_ss)
+                _kc_secure_memzero(p384_ss)
 
 
 #: Domain-separation label of the post-quantum composite signature scheme

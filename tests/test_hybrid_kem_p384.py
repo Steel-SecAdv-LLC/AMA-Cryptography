@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 
-from ama_cryptography import crypto_api
+from ama_cryptography import crypto_api, pqc_backends
 from ama_cryptography.crypto_api import (
     HYBRID_KEM_P384_LABEL,
     AlgorithmType,
@@ -313,6 +313,42 @@ def test_an_invalid_ephemeral_point_is_refused_on_decapsulation(
     off_curve = bytes(POINT) + enc.ciphertext[POINT:]
     with pytest.raises(ValueError, match="not a valid point"):
         provider.decapsulate(off_curve, keys.secret_key)
+
+
+@pytest.mark.parametrize("failing_half", ["ecdh", "ml-kem"])
+def test_a_failed_decapsulation_does_not_pin_the_callers_key(
+    provider: HybridKEMP384Provider, monkeypatch: pytest.MonkeyPatch, failing_half: str
+) -> None:
+    """PIN.  A component that raises must not leave the caller's key pinned
+    against ``clear()`` by the exception's traceback: the public-key view is
+    released before either call, the loan of the secret parts ends with the
+    block, and the finished callee frames are cleared.  Leaving a plain view
+    in the frame, or lending plain views instead of ``_Borrowed``, raises
+    ``BufferError`` here for as long as the caller holds the exception."""
+    own = provider.generate_keypair()
+    secret_key = own.secret_key
+    assert isinstance(secret_key, bytearray)
+    ciphertext = provider.encapsulate(own.public_key).ciphertext
+    expected: type[Exception]
+    if failing_half == "ecdh":
+        # The library's own refusal: an ephemeral share that is not a point.
+        ciphertext = bytes(POINT) + ciphertext[POINT:]
+        expected = ValueError
+    else:
+
+        def refuse(kyber_ciphertext: bytes, mlkem_secret_key: Any) -> bytearray:
+            array_over_the_loan = pqc_backends._borrow(mlkem_secret_key)
+            # This local keeps the ctypes array alive in the raising frame:
+            # the traceback holding it is exactly what the test pins.
+            assert len(array_over_the_loan) == KYBER_SECRET_KEY_BYTES
+            raise RuntimeError("decapsulation refused")
+
+        monkeypatch.setattr(crypto_api, "kyber_decapsulate", refuse)
+        expected = RuntimeError
+    with pytest.raises(expected) as caught:
+        provider.decapsulate(ciphertext, secret_key)
+    secret_key.clear()
+    assert len(secret_key) == 0 and caught.value is not None
 
 
 @pytest.mark.parametrize("delta", [-1, 1])

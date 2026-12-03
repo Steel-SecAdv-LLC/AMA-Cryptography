@@ -22,6 +22,7 @@ modules: pqc_backends.py and crypto_api.py.
 Complete implementation of 5 proven mathematical frameworks with machine-precision verification.
 
 Frameworks:
+
 1. Helical Geometric Invariants - κ² + τ² = 1/(r² + c²) verified to 10⁻¹⁰
 2. Lyapunov Stability Theory - exponential convergence of the modelled
    system: ||x - x*|| = O(e^{-0.18t}), V = ||x - x*||^2 = O(e^{-0.36t})

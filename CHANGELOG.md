@@ -46,6 +46,11 @@ All notable changes to AMA Cryptography will be documented in this file. The for
   `bytearray` secret key; a `bytearray` is lent to both component calls as
   writable views, never copied. Two tests pin that, both by mutation: as
   first written, a `bytes` key raised `TypeError` (Copilot review of #441).
+  A failed decapsulation ends the loan as well: the public halves are copied
+  out through a view released first, and the secret parts go through
+  `_Borrowed`, so a caller holding the exception can still `clear()` its key.
+  As first written that raised `BufferError`; a third test pins it by two
+  independent mutations (second Copilot review of #441).
 - **Defaults unchanged.** `HYBRID_SIG` and `HYBRID_KEM` remain the defaults
   and their formats did not move. Both new members are appended to
   `AlgorithmType`. Neither new suite has a C context-API (`ama_sign` /
