@@ -3994,6 +3994,26 @@ def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType
     return AlgorithmType.__members__.get(name)
 
 
+def _describe_package_name(name: object, limit: int = 80) -> str:
+    """A bounded ASCII description of a name a package supplied, for a log line.
+
+    The value is the package's, not ours.  Two properties follow from that:
+
+    * ASCII only, so a log handler on a legacy code page can still encode the
+      line (INVARIANT-43).
+    * Bounded work as well as bounded output.  ``ascii(name)[:limit]`` built
+      the whole representation before cutting it: linear in a value of any
+      size, and for a container nested deeper than the interpreter's recursion
+      limit it raised ``RecursionError`` out of :func:`verify_crypto_package`,
+      which documents that a malformed package fails a layer rather than
+      raising.  So a string is cut before it is escaped, and anything else is
+      described by its type and never by its contents.
+    """
+    if isinstance(name, str):
+        return ascii(name[:limit])[:limit]
+    return ("a value of type " + ascii(type(name).__name__))[:limit]
+
+
 def _verify_package_signature(
     content: bytes,
     package: CryptoPackageResult,
@@ -4026,13 +4046,10 @@ def _verify_package_signature(
     """
     sig_alg = _resolve_package_signature_algorithm(sig_alg_name)
     if sig_alg is None:
-        # ascii(), bounded: the value is the package's, not ours, and a log
-        # handler on a legacy code page must still be able to encode the line
-        # (INVARIANT-43).
         logger.error(
             "Layer 3: the package names a signature algorithm this library does "
             "not have (%s) - refusing to verify it as any other.",
-            ascii(sig_alg_name)[:80],
+            _describe_package_name(sig_alg_name),
         )
         return False, False
     if sig_alg.name not in package.keypairs:

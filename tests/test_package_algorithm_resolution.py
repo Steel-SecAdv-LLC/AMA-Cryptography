@@ -30,6 +30,7 @@ import pytest
 from ama_cryptography.crypto_api import (
     AlgorithmType,
     CryptoPackageResult,
+    _describe_package_name,
     _resolve_package_signature_algorithm,
     create_crypto_package,
     verify_crypto_package,
@@ -91,6 +92,88 @@ def test_a_package_naming_no_algorithm_fails_layer_3_and_pins_nothing(
     assert result["key_pinned"] is False
     assert result["core_valid"] is False
     assert result["all_valid"] is False
+
+
+def _nested(depth: int) -> list[Any]:
+    outer: list[Any] = []
+    inner = outer
+    for _ in range(depth):
+        deeper: list[Any] = []
+        inner.append(deeper)
+        inner = deeper
+    return outer
+
+
+def test_a_name_too_deep_to_print_fails_layer_3_and_does_not_raise(
+    package: CryptoPackageResult,
+) -> None:
+    """A malformed package fails a layer; it does not raise out of the verifier.
+
+    The refusal used to log ``ascii(name)[:80]``, which builds the whole
+    representation first.  For a list nested past the recursion limit that
+    raised ``RecursionError`` out of ``verify_crypto_package``.
+    """
+    package.metadata["signature_algorithm"] = _nested(100_000)
+
+    result = verify_crypto_package(CONTENT, package)
+
+    assert result["primary_signature"] is False
+    assert result["key_pinned"] is False
+    assert result["all_valid"] is False
+
+
+class _Recording:
+    """Counts how often something asks for its representation."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def __repr__(self) -> str:
+        self.asked += 1
+        return "recorded"
+
+
+class _RecordingStr(str):
+    asked = 0
+
+    def __repr__(self) -> str:
+        type(self).asked += 1
+        return "recorded"
+
+
+def test_the_refusal_never_asks_a_package_value_for_its_representation(
+    package: CryptoPackageResult,
+) -> None:
+    """Bounded work, not only bounded output: nothing the package supplied is
+    formatted whole, whether or not it is a string."""
+    not_a_string = _Recording()
+    package.metadata["signature_algorithm"] = not_a_string
+    assert verify_crypto_package(CONTENT, package)["primary_signature"] is False
+    assert not_a_string.asked == 0
+
+    _RecordingStr.asked = 0
+    package.metadata["signature_algorithm"] = _RecordingStr("NOT_AN_ALGORITHM")
+    assert verify_crypto_package(CONTENT, package)["primary_signature"] is False
+    assert _RecordingStr.asked == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["NOT_AN_ALGORITHM", "\u03a9" * 10_000, "\U0001f512" * 10_000, 7, None, ["HYBRID_SIG"], {}],
+    ids=["ascii", "greek", "astral", "int", "none", "list", "dict"],
+)
+def test_the_description_of_a_package_name_is_short_and_ascii(name: Any) -> None:
+    """INVARIANT-43: the line must survive a cp1252 handler, at any input size."""
+    described = _describe_package_name(name)
+    assert len(described) <= 80
+    assert described.isascii()
+    described.encode("cp1252")
+
+
+def test_the_description_keeps_the_start_of_a_string_and_the_type_of_anything_else() -> None:
+    assert _describe_package_name("NOT_AN_ALGORITHM") == "'NOT_AN_ALGORITHM'"
+    assert _describe_package_name(["HYBRID_SIG"]) == "a value of type 'list'"
+    assert _describe_package_name("A" * 500) == "'" + "A" * 79
 
 
 def test_an_untampered_package_still_verifies(package: CryptoPackageResult) -> None:

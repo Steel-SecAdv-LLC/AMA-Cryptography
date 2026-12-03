@@ -66,6 +66,12 @@ All notable changes to AMA Cryptography will be documented in this file. The for
   Measured before the change: `key_pinned` True for a package naming
   `"NOT_AN_ALGORITHM"`, and an exception for a list. Both now fail Layer 3
   with `key_pinned` False (`tests/test_package_algorithm_resolution.py`).
+  The refusal's own log line had the second defect again: it formatted the
+  whole name before cutting it to 80 characters, so a list nested past the
+  recursion limit raised `RecursionError` out of the verifier (measured;
+  third Copilot review of #441). `_describe_package_name` cuts a string
+  before escaping it and describes anything else by its type, never its
+  contents. Four tests, pinned by three mutations.
 - **Fixed: `verify_mathematical_foundations` checked sigma against 0.9**, not
   the 0.96 the framework enforces (`tests/test_sigma_self_check_threshold.py`).
 - **Documentation corrected (section 6.6).** The pillars document's layered
