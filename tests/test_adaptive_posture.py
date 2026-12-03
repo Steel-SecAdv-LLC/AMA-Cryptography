@@ -1101,7 +1101,8 @@ class TestAlgorithmFamilies:
             ]
             for name in (member.name for member in AlgorithmType)
         }
-        assert ranked.pop("AES_256_GCM") == []
+        aead_families = ranked.pop("AES_256_GCM")
+        assert aead_families == []
         assert all(len(families) == 1 for families in ranked.values()), ranked
         assert set(ranked) == set(CryptoPostureController.ALGORITHM_STRENGTH)
 

@@ -42,7 +42,10 @@ All notable changes to AMA Cryptography will be documented in this file. The for
   own label `HYBRID_KEM_P384_LABEL`. Every length is checked. Top rung of the
   KEM ladder. A fixed-input transcript vector and a transcript recomputed from
   the component secrets pin the construction
-  (`tests/test_hybrid_kem_p384.py`).
+  (`tests/test_hybrid_kem_p384.py`). `decapsulate` takes a `bytes` or a
+  `bytearray` secret key; a `bytearray` is lent to both component calls as
+  writable views, never copied. Two tests pin that, both by mutation: as
+  first written, a `bytes` key raised `TypeError` (Copilot review of #441).
 - **Defaults unchanged.** `HYBRID_SIG` and `HYBRID_KEM` remain the defaults
   and their formats did not move. Both new members are appended to
   `AlgorithmType`. Neither new suite has a C context-API (`ama_sign` /

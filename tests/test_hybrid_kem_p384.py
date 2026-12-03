@@ -26,6 +26,7 @@ that added this file, from the mutations run against it.
 from __future__ import annotations
 
 import struct
+from typing import Any
 
 import pytest
 
@@ -154,6 +155,64 @@ def test_round_trip(provider: HybridKEMP384Provider, keys: KeyPair) -> None:
     assert provider.decapsulate(enc.ciphertext, keys.secret_key) == enc.shared_secret
     # Fresh ephemeral, fresh ML-KEM randomness: no two encapsulations agree.
     assert provider.encapsulate(keys.public_key).shared_secret != enc.shared_secret
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray])
+@pytest.mark.parametrize("through", ["provider", "facade"])
+def test_decapsulation_accepts_either_key_type(keys: KeyPair, kind: type, through: str) -> None:
+    """PIN.  ``decapsulate`` is annotated ``Union[bytes, bytearray]`` and must
+    work for both.  The ctypes boundary refuses a read-only view of part of a
+    buffer, so a ``bytes`` key has to be cut as ``bytes``; viewing it raised
+    ``TypeError`` for every ``bytes`` key.  Restoring the ``memoryview``
+    slices of the secret parts fails the ``bytes`` cases."""
+    kem: Any = (
+        HybridKEMP384Provider()
+        if through == "provider"
+        else AmaCryptography(algorithm=AlgorithmType.HYBRID_KEM_P384)
+    )
+    enc = kem.encapsulate(keys.public_key)
+    recovered = kem.decapsulate(enc.ciphertext, kind(keys.secret_key))
+    assert type(recovered) is bytearray
+    assert bytes(recovered) == bytes(enc.shared_secret)
+
+
+def test_decapsulation_lends_a_bytearray_key_without_copying_it(
+    provider: HybridKEMP384Provider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PIN.  Both component calls receive writable ``memoryview`` slices of the
+    caller's own ``bytearray``, so wiping the key wipes what they were lent.
+    Cutting the key with plain slices instead hands them two independent
+    ``bytearray`` copies nothing zeroes (INVARIANT-6), and fails this."""
+    own = provider.generate_keypair()
+    secret_key = own.secret_key
+    enc = provider.encapsulate(own.public_key)
+    # Read while the callee holds it: (is a view, length, borrows the caller's
+    # buffer, writable).
+    handed: list[tuple[bool, int, bool, bool]] = []
+
+    def note(part: Any) -> None:
+        view = isinstance(part, memoryview)
+        handed.append(
+            (view, len(part), view and part.obj is secret_key, view and not part.readonly)
+        )
+
+    def ecdh(curve: Any, privkey: Any, peer_pubkey: bytes) -> bytearray:
+        note(privkey)
+        return native_nistp_ecdh(curve, privkey, peer_pubkey)
+
+    def mlkem(ciphertext: bytes, mlkem_secret_key: Any) -> bytearray:
+        note(mlkem_secret_key)
+        return kyber_decapsulate(ciphertext, mlkem_secret_key)
+
+    monkeypatch.setattr(crypto_api, "native_nistp_ecdh", ecdh)
+    monkeypatch.setattr(crypto_api, "kyber_decapsulate", mlkem)
+    recovered = provider.decapsulate(enc.ciphertext, secret_key)
+    assert bytes(recovered) == bytes(enc.shared_secret)
+    assert sorted(length for _view, length, _own, _rw in handed) == [
+        SCALAR,
+        KYBER_SECRET_KEY_BYTES,
+    ]
+    assert all(view and own_buffer and rw for view, _length, own_buffer, rw in handed), handed
 
 
 def test_the_secret_is_the_invariant_19_transcript_under_the_suite_label(

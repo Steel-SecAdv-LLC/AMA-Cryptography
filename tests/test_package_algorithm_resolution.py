@@ -22,6 +22,7 @@ or not something else happens to catch it.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import pytest
@@ -76,12 +77,12 @@ def test_a_package_naming_no_algorithm_fails_layer_3_and_pins_nothing(
 ) -> None:
     signing = package.keypairs["HYBRID_SIG"]
     package.metadata["signature_algorithm"] = name
-    try:
-        # Give the old fallback everything it needed: the hybrid key, stored
-        # under the unrecognised name.  Unhashable names cannot be dict keys.
+    # Give the old fallback everything it needed: the hybrid key, stored under
+    # the unrecognised name.  An unhashable name cannot be a dict key, so for
+    # those the store is refused with TypeError and the lookup has nothing to
+    # find either way.
+    with contextlib.suppress(TypeError):
         package.keypairs[name] = signing
-    except TypeError:
-        pass
 
     result = verify_crypto_package(CONTENT, package, expected_public_key=signing.public_key)
 

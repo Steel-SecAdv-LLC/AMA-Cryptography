@@ -2194,16 +2194,23 @@ class HybridKEMP384Provider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._P384_POINT_BYTES :]
 
         # p384_priv (48) || p384_pub (96) || mlkem_sk (3168) || mlkem_pub (1568).
-        # A plain view, not ``with``: see HybridKEMProvider.decapsulate.
+        # Plain views, not ``with``: see HybridKEMProvider.decapsulate.  The
+        # two secret parts go through ``_borrowed_part``: a ``bytearray`` key
+        # is lent as writable views of the caller's storage, and a ``bytes``
+        # key is cut as ``bytes``, because the ctypes boundary refuses a
+        # read-only view of part of a buffer (a view of it raised
+        # ``TypeError`` for every ``bytes`` key).
         scalar_end = self._P384_SCALAR_BYTES
         point_end = scalar_end + self._P384_POINT_BYTES
         kyber_sk_end = point_end + KYBER_SECRET_KEY_BYTES
         sk_view = memoryview(secret_key)
         p384_pub = bytes(sk_view[scalar_end:point_end])
         kyber_pub = bytes(sk_view[kyber_sk_end:])
-        p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, sk_view[:scalar_end], p384_eph_pub)
+        p384_sk = _borrowed_part(secret_key, 0, scalar_end)
+        kyber_sk = _borrowed_part(secret_key, point_end, kyber_sk_end)
+        p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, p384_sk, p384_eph_pub)
         try:
-            kyber_ss = kyber_decapsulate(kyber_ct, sk_view[point_end:kyber_sk_end])
+            kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
             try:
                 # Combine with matching info binding (must match encapsulate)
                 return self._combiner.combine(
