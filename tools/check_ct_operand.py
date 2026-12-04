@@ -1258,8 +1258,19 @@ _ELF_MACHINE = re.compile(r"^\s*Machine:\s+(.+?)\s*$", re.MULTILINE)
 
 
 def object_isa(obj: Path) -> Optional[str]:
-    """The ISA an ELF object was compiled for, as the allowlists spell it."""
-    proc = subprocess.run(["readelf", "-h", str(obj)], capture_output=True, text=True, check=False)
+    """The ISA an ELF object was compiled for, as the allowlists spell it.
+
+    ``None`` for everything else: an object of another format (PE-COFF from a
+    Windows assembler, Mach-O from a macOS one), an LTO object, and a host
+    with no ``readelf`` to ask.  The caller reports each as INCONCLUSIVE; a
+    missing tool used to be a traceback instead.
+    """
+    try:
+        proc = subprocess.run(
+            ["readelf", "-h", str(obj)], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
     found = _ELF_MACHINE.search(proc.stdout)
     if proc.returncode != 0 or not found:
         return None

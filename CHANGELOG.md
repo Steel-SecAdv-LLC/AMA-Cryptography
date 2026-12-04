@@ -177,6 +177,20 @@ only when it governs it.  The test that "every registered lane runs" was one
 substring assertion; it now reads `dudect.yml` and requires every registry
 target to run, on the test archive, in a job the gate both needs and checks.
 
+**Corrected after the first push (section 6.6): three red lanes, two causes,
+both in what this entry added.**  The `--static` cases above were assembled
+with the host's `as` and ran wherever one exists, but the lane judges ELF
+members: on Windows the objects are PE-COFF, and both Windows pytest lanes
+failed five cases with the tool's own INCONCLUSIVE.  Those cases now run
+where the assembler writes ELF; what a non-ELF member gets is held on every
+host by a case of its own; and `object_isa` answers "not ELF" on a host with
+no `readelf` (stock macOS), where it raised.  PIN by mutation, both.  And
+CodeQL read `"ubuntu.com" in line`, in the test that the apt helper names no
+mirror host, as a URL check that a prefix could defeat.  It is a search of
+script text and is now written as one, a pattern that also covers the
+escaped spellings; PIN against three spellings of a host planted in the
+helper.
+
 **Not changed, recorded.**  The register-clearing scan's three controls
 still skip on AArch64 (the compiler there emits neither the cold partition
 nor the tail call they plant), so the scan runs there without them.
