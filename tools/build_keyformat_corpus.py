@@ -57,6 +57,7 @@ import json
 from typing import Any
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 # Executed directly as a script, so `tools/` lands on sys.path but the repo root
@@ -400,9 +401,25 @@ def build_rfc9500_ec() -> dict[str, Any]:
 #: skip the record entirely" left *two whole files* — the RFC 8554 corpus and
 #: the JOSE/COSE corpus — with their contents unexamined by the per-PR gate,
 #: while the tool's own docstring advertised shape checking.
-EXPECTED_JSON = {
-    "rfc9881_ml_dsa.json": {"needs_negative": True, "payload": "pem_b64", "records": 15},
-    "lamps_ml_kem.json": {"needs_negative": True, "payload": "pem_b64", "records": 16},
+#: ``classes`` is the composition of a corpus that has both a positive and a
+#: negative half: how many records Appendix C publishes as valid and how many
+#: as deliberately inconsistent.  Counted from the documents at the revisions
+#: the corpora record (three parameter sets by seed, expanded and both forms
+#: plus a public key each; C.4 holds three bad ML-DSA keys and four bad ML-KEM
+#: ones).  A corpus is held to it exactly, in both classes.
+EXPECTED_JSON: dict[str, dict[str, Any]] = {
+    "rfc9881_ml_dsa.json": {
+        "needs_negative": True,
+        "payload": "pem_b64",
+        "records": 15,
+        "classes": {"valid": 12, "inconsistent": 3},
+    },
+    "lamps_ml_kem.json": {
+        "needs_negative": True,
+        "payload": "pem_b64",
+        "records": 16,
+        "classes": {"valid": 12, "inconsistent": 4},
+    },
     "rfc8410_okp.json": {"needs_negative": False, "payload": "pem_b64", "records": 3},
     "rfc9500_ec.json": {"needs_negative": False, "payload": "pem_b64", "records": 3},
     "rfc8554_hss_lms.json": {"needs_negative": False, "payload": "hex", "records": 6},
@@ -491,7 +508,13 @@ def verify_offline(corpus: Path = CORPUS) -> list[str]:
        octet opens a DER SEQUENCE, and every record carrying PEM bytes must name
        its label.
     4. **Non-vacuity.** The two PQ corpora must retain both valid and
-       deliberately-inconsistent records.
+       deliberately-inconsistent records, and each record must be in the class
+       its own section heading puts it in.  Presence of the negative class
+       alone was what this checked (issue #440): every valid record relabelled
+       ``inconsistent`` passed, with the positive half of the corpus gone.
+       ``kind`` and ``arm`` are a function of ``section`` and ``label``
+       (:func:`classify_pq`), so they are re-derived here and compared, and
+       the number in each class is pinned in ``EXPECTED_JSON``.
     """
     problems: list[str] = []
 
@@ -534,10 +557,12 @@ def verify_offline(corpus: Path = CORPUS) -> list[str]:
             )
 
         payload = spec.get("payload", "pem_b64")
-        kinds: set[str] = set()
+        kinds: Counter[str] = Counter()
         for index, record in enumerate(records):
             where = f"{filename}: record {index} ({record.get('section', '?')})"
-            kinds.add(str(record.get("kind", "")))
+            kinds[str(record.get("kind", ""))] += 1
+            if spec["needs_negative"]:
+                problems.extend(_verify_pq_class(where, record))
 
             if payload == "hex":
                 problems.extend(_verify_hex_record(where, filename, record))
@@ -571,13 +596,51 @@ def verify_offline(corpus: Path = CORPUS) -> list[str]:
                     f"octet is 0x{der[0]:02X}"
                 )
 
-        if spec["needs_negative"] and "inconsistent" not in kinds:
-            problems.append(
-                f"{filename}: carries no 'inconsistent' records. The negative half "
-                "of this corpus is what proves the consistency checks fire at all; "
-                "without it every gate over it passes vacuously."
-            )
+        if spec["needs_negative"]:
+            if "inconsistent" not in kinds:
+                problems.append(
+                    f"{filename}: carries no 'inconsistent' records. The negative half "
+                    "of this corpus is what proves the consistency checks fire at all; "
+                    "without it every gate over it passes vacuously."
+                )
+            if "valid" not in kinds:
+                problems.append(
+                    f"{filename}: carries no 'valid' records. The positive half of "
+                    "this corpus is what proves a good key still imports; without "
+                    "it a parser that refuses everything passes every gate over it."
+                )
+            expected_classes = spec["classes"]
+            if dict(kinds) != expected_classes:
+                problems.append(
+                    f"{filename}: class composition is {dict(sorted(kinds.items()))}, "
+                    f"expected {dict(sorted(expected_classes.items()))}. Records "
+                    "moved between the valid and inconsistent halves leave the "
+                    "record count unchanged."
+                )
 
+    return problems
+
+
+def _verify_pq_class(where: str, record: dict[str, Any]) -> list[str]:
+    """Hold a PQ record's ``kind`` and ``arm`` to its own section and label.
+
+    Both fields are derived, by :func:`classify_pq`, from the section heading
+    and the PEM label the record was extracted under, which the record also
+    carries.  Re-deriving them needs no network, and a record whose stored
+    class disagrees with its heading is one a consumer will test as the wrong
+    kind of key.
+    """
+    try:
+        kind, arm = classify_pq(str(record.get("section", "")), str(record.get("label", "")))
+    except ValueError as exc:
+        return [f"{where}: {exc}"]
+    problems: list[str] = []
+    for field, derived in (("kind", kind), ("arm", arm)):
+        if record.get(field) != derived:
+            problems.append(
+                f"{where}: {field} is {record.get(field)!r}, but its section and "
+                f"label make it {derived!r}"
+            )
     return problems
 
 
@@ -709,6 +772,65 @@ def build_rfc8554_hss_lms() -> dict[str, Any]:
     return {"source": meta, "records": records}
 
 
+def _payload(record: dict[str, Any]) -> tuple[Any, Any]:
+    """Where a record came from and the bytes it carries: its identity."""
+    return (record.get("section"), record.get("pem_b64", record.get("hex", "")))
+
+
+def compare_records(
+    filename: str, vendored: list[dict[str, Any]], fresh: list[dict[str, Any]]
+) -> list[str]:
+    """Problems in ``vendored`` against the records just re-derived upstream.
+
+    Whole records are compared, every field, with multiplicity.  The key this
+    replaces was ``(section, label, payload)``: ``kind`` stood in for ``label``
+    only where a record had none, so on the two PQ corpora -- the only ones
+    with a valid and an inconsistent class -- ``kind`` and ``arm`` were never
+    compared, and a relabelled corpus matched upstream (issue #440).  It was
+    also a set, so a record carried twice matched a document publishing it
+    once.
+
+    A vendored record that differs from an upstream one only in fields other
+    than its section and payload is reported as that difference, field by
+    field; the rest are reported as present on one side only.
+    """
+
+    def canonical(record: dict[str, Any]) -> str:
+        return json.dumps(record, sort_keys=True, separators=(",", ":"))
+
+    old = Counter(canonical(r) for r in vendored)
+    new = Counter(canonical(r) for r in fresh)
+    only_old = [json.loads(text) for text in sorted((old - new).elements())]
+    only_new = [json.loads(text) for text in sorted((new - old).elements())]
+
+    problems: list[str] = []
+    unmatched_new = list(only_new)
+    for record in only_old:
+        twin = next((r for r in unmatched_new if _payload(r) == _payload(record)), None)
+        name = f"{record.get('section')!r} ({record.get('label', record.get('kind', ''))})"
+        if twin is None:
+            problems.append(
+                f"{filename}: vendored record {name} is not in the upstream document "
+                "at this revision, or is carried more often than it is published"
+            )
+            continue
+        unmatched_new.remove(twin)
+        for field in sorted(set(record) | set(twin)):
+            if record.get(field) != twin.get(field):
+                problems.append(
+                    f"{filename}: vendored record {name} has {field}="
+                    f"{record.get(field)!r}; the upstream document makes it "
+                    f"{twin.get(field)!r}"
+                )
+    for record in unmatched_new:
+        name = f"{record.get('section')!r} ({record.get('label', record.get('kind', ''))})"
+        problems.append(
+            f"{filename}: upstream publishes {name} and the vendored corpus does "
+            "not carry it, or carries it less often"
+        )
+    return problems
+
+
 def verify_upstream(corpus: Path = CORPUS) -> list[str]:
     """Provenance: the vendored records are still what the documents publish.
 
@@ -748,29 +870,7 @@ def verify_upstream(corpus: Path = CORPUS) -> list[str]:
                 f"{vendored.get('source', {}).get('revision')!r} != "
                 f"{fresh['source']['revision']!r}"
             )
-
-        def _key(record: dict[str, Any]) -> tuple[Any, ...]:
-            # RFC 8554's appendix publishes labelled hexadecimal rather than
-            # PEM, so its records carry `hex`/`kind` where the others carry
-            # `pem_b64`/`label`. One comparison covers both.
-            return (
-                record["section"],
-                record.get("label", record.get("kind", "")),
-                record.get("pem_b64", record.get("hex", "")),
-            )
-
-        old = {_key(r) for r in vendored["records"]}
-        new = {_key(r) for r in fresh["records"]}
-        for section, label, _ in sorted(old - new):
-            problems.append(
-                f"{filename}: vendored record {section!r} ({label}) is not in the "
-                "upstream document at this revision"
-            )
-        for section, label, _ in sorted(new - old):
-            problems.append(
-                f"{filename}: upstream publishes {section!r} ({label}) and the "
-                "vendored corpus does not carry it"
-            )
+        problems.extend(compare_records(filename, vendored["records"], fresh["records"]))
     return problems
 
 
