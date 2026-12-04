@@ -29,6 +29,58 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### Two scheduled lanes red on main, each for a reason in this tree — 2026-12-04
+
+Neither was a product defect and neither was "a flake".  Both were CI code
+that had stopped describing the runner it ran on.
+
+**Fixed: `apt-install.sh` moved off a mirror by name.**  After a stalled
+attempt the helper retries on "the other mirrors" of the image's list, and
+it knew which mirror had stalled by a constant, `azure.archive.ubuntu.com`.
+The Ubuntu 26.04 image lists a regional host at priority 1 instead.
+Measured on main, `MemorySanitizer (fast KAT lane, per-PR)`, scheduled runs
+44234913640 (2026-11-18, `us-east-2.ec2.archive.ubuntu.com`) and 46807617714
+(2026-12-02, `us-west-2.ec2.archive.ubuntu.com`): the first attempt stalled
+on the priority-1 host, the copy dropped a host that was not on the list,
+the log said "the retries use the other mirrors on it", and both retries
+fetched from the host that had stalled until the job's 360 s budget was
+spent.  The stalled mirror is now read from the list: apt fetches from the
+lowest `priority:` number (apt-transport-mirror(1)), so the best-ranked
+entry is the one left out, whatever its name.  A list that ranks no mirror
+above another cannot say which stalled; the helper says so and retries
+through it rather than guess.  `tests/test_apt_retry_gate.py`: the exact
+list of run 46807617714, a list whose preferred entry is not its first line,
+and the unranked cases, PIN by mutation (the constant fails four of them,
+"drop the first line" fails three), and a test that the script's code names
+no mirror host.
+
+**Fixed: the weekly ClusterFuzzLite prune could not finish.**  `Prune the
+corpus` failed on six of the last ten Sundays, the last three in a row
+(runs 37184225385, 38114116069, 39099727615, 43679771436, 44988104475,
+46227872449), each time with `TimeoutError: Merging new testcases timed
+out` on `fuzz_sphincs`.  `fuzz-seconds: 600` is the whole run's budget;
+cifuzz gives each of the 17 targets an equal share, 35 s, as the timeout of
+its corpus merge.  `fuzz_sphincs` signs with SLH-DSA on every input and
+merges about 10 a second under ASan (116 inputs in 12 s, run 42449562917),
+and its corpus was 521 to 649 inputs.  A merge that times out raises and
+ends the run, so the corpus is not replaced and is larger the next week:
+the failure sustains itself.  The budget is now 5100 s, 300 s a target, 4.6
+times the largest merge on record, and the job's timeout 120 minutes; a
+share is a ceiling, and the run that pruned all 17 spent 83 s there.
+`tests/test_fuzz_corpus_persistence_gate.py` holds the share to the number
+of targets `oss-fuzz/build.sh` builds and the timeout to the budget (PIN:
+restoring 600 fails it).
+
+**Corrected (section 6.6): `hybrid_combiner.py` named a construction that
+does not exist.**  Its docstring said the module used HKDF-SHA3-256 "rather
+than the experimental Double-Helix KDF", which "may be evaluated in a
+dedicated research module".  There is no such KDF:
+`double_helix_engine.py` is the non-cryptographic module its own heading
+says it is, and derives no key.  The sentence is gone and
+`tools/check_crypto_construction_docs.py` refuses the name (two cases in
+`tests/test_documentation_integrity_gates.py`; the gate fails on the old
+docstring).
+
 ### Hybrid KEM decapsulation accepts the `bytes` key its signature promises — 2026-12-03
 
 **Fixed.**  `HybridKEMProvider.decapsulate`, and so

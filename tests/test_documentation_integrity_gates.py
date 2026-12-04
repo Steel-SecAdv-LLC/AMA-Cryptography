@@ -1111,6 +1111,16 @@ class TestCryptoConstructionDocs:
                 "ClusterFuzzLite runs them nightly on OSS-Fuzz's infrastructure with a",
                 "GitHub-hosted runners",
             ),
+            # hybrid_combiner.py's docstring, in both of the sentences that
+            # named the construction.
+            (
+                "rather than the experimental Double-Helix KDF. The standard",
+                "no Double-Helix KDF",
+            ),
+            (
+                "encoding (docs/DESIGN_NOTES.md section 5.2).  Double-Helix KDF may be",
+                "no Double-Helix KDF",
+            ),
             ("Long-term guarantee: 50+ years post-quantum security", "security lifetime"),
             (
                 "in a hybrid scheme, providing a 50+ year security horizon.",

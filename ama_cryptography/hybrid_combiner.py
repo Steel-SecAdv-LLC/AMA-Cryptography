@@ -33,13 +33,12 @@ Construction (length-prefixed encoding for domain separation)::
 The length-prefixed ciphertext binding in the salt prevents
 mix-and-match and component stripping attacks.
 
-Design decision: This module uses an HKDF-SHA3-256 (RFC 5869) combiner
-rather than the experimental Double-Helix KDF, because its security argument
-is a published one (Bindel et al.) and it is auditable against published
-specifications.  That argument is not a proof of this module's exact
-encoding (docs/DESIGN_NOTES.md section 5.2).  Double-Helix KDF may be
-evaluated in a dedicated research module once peer-reviewed analysis is
-available.
+Design decision: This module uses an HKDF-SHA3-256 (RFC 5869) combiner and
+nothing else.  Its security argument is a published one (Bindel et al.) and
+it is auditable against published specifications; that argument is not a
+proof of this module's exact encoding (docs/DESIGN_NOTES.md section 5.2).
+The package has no other KEM combiner, and INVARIANT-19 keeps one out of the
+production path unless a cryptographic review approves it.
 
 Organization: Steel Security Advisors LLC
 Author/Inventor: Andrew E. A.

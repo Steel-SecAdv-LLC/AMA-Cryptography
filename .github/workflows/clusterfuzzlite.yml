@@ -74,7 +74,9 @@ jobs:
     name: Prune the corpus
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 5 * * 0'
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    # 120, not 60: the prune budget below is 85 minutes if every target
+    # spends its whole share, and the build comes first.
+    timeout-minutes: 120
     steps:
       - name: Build the fuzzers (address)
         uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
@@ -87,7 +89,22 @@ jobs:
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 600
+          # 5100 = 17 targets x 300 s.  `fuzz-seconds` is the WHOLE run's
+          # budget: cifuzz gives each target at least an equal share
+          # (run_fuzzers.py, `fuzz_seconds // fuzzers_left_to_run`), that
+          # share is the merge's timeout, and a merge that times out raises
+          # and ends the run -- so the target's corpus is never replaced,
+          # is larger the next week, and the job stays red.  Measured on
+          # main: at 600 the share was 35 s, fuzz_sphincs merges about 10
+          # inputs a second under ASan (116 in 12 s, run 42449562917), and
+          # its corpus of 521 to 649 inputs timed out on six of ten Sundays
+          # (runs 37184225385, 38114116069, 39099727615, 43679771436,
+          # 44988104475, 46227872449).  300 s is 4.6 times what the largest
+          # of those needs.  A share is a ceiling, not a duration: a merge
+          # ends when its corpus is read, and the run that pruned all 17
+          # spent 83 s in this step.  tests/test_fuzz_corpus_persistence_gate.py
+          # holds the share and the job timeout to these numbers.
+          fuzz-seconds: 5100
           mode: 'prune'
           output-sarif: false
 
