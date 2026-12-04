@@ -1133,6 +1133,14 @@ def test_an_unranked_list_is_not_guessed_at(tmp_path: Path, mirror_list: str) ->
     )
 
 
+# The domain every Ubuntu mirror is under, as it can be spelled in a shell
+# script: plainly, or with the dot escaped, which is how the constant this
+# test replaced spelled it (`azure\\.archive\\.ubuntu\\.com`, a regular
+# expression).  A pattern and not a substring test, because what is asked is
+# whether a line of text mentions the domain, not whether a URL is under it.
+_MIRROR_DOMAIN = re.compile(r"ubuntu\\*\.com")
+
+
 def test_the_helper_names_no_mirror_host_in_its_code() -> None:
     """The script decides nothing by a mirror's hostname.
 
@@ -1145,10 +1153,7 @@ def test_the_helper_names_no_mirror_host_in_its_code() -> None:
         for ln in HELPER_PATH.read_text(encoding="utf-8").splitlines()
         if not ln.lstrip().startswith("#")
     ]
-    # Backslashes removed first: the constant this replaces was a regular
-    # expression, `azure\\.archive\\.ubuntu\\.com`, which a plain search for
-    # the hostname does not see.
-    named = [ln for ln in code if "ubuntu.com" in ln.replace("\\", "")]
+    named = [ln for ln in code if _MIRROR_DOMAIN.search(ln)]
     assert named == [], named
 
 

@@ -346,6 +346,19 @@ ama_aes256_gcm_decrypt_vaes_avx2:
 """
 
 
+#: `--static` judges ELF members: `object_isa` asks readelf, and the lane that
+#: runs it is a Linux one.  GNU as writes PE-COFF on Windows and the macOS
+#: assembler writes Mach-O, so on those hosts the tool answers INCONCLUSIVE
+#: before it reaches the per-member rule -- its contract, which
+#: `test_a_member_that_is_not_elf_is_inconclusive` holds on every host, and
+#: not what the cases under this mark measure.  (They ran unguarded on the
+#: first push, and failed on both Windows lanes for exactly that reason.)
+_ELF_ASSEMBLER = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="--static reads ELF members; this host's assembler writes another object format",
+)
+
+
 @pytest.mark.skipif(
     platform.machine().lower() not in ("x86_64", "amd64") or not shutil.which("as"),
     reason="assembles an x86-64 probe with GNU as",
@@ -394,6 +407,30 @@ class TestStaticListing:
         subprocess.run(["ar", "rcs", str(archive), *members], cwd=tmp_path, check=True)
         return archive
 
+    def test_a_member_that_is_not_elf_is_inconclusive(
+        self, gate: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A member that is not an ELF object is neither passed nor judged.
+
+        What a Windows or macOS host hands the tool, made here from text so
+        that every host runs it: the answer is INCONCLUSIVE and says why, and
+        the per-member rule is never reached.  `ar rc`, with no symbol index,
+        because there are no symbols to index.
+        """
+        archive = tmp_path / "lib.a"
+        (tmp_path / "ama_sha3_x4_avx512.c.o").write_text("not an object\n", encoding="utf-8")
+        subprocess.run(
+            ["ar", "rc", str(archive), "ama_sha3_x4_avx512.c.o"], cwd=tmp_path, check=True
+        )
+        status = gate.main(
+            ["--static", "--lib", str(archive), "--member", "ama_sha3_x4_avx512.c.o"]
+        )
+        captured = capsys.readouterr()
+        assert status == 2, captured
+        assert "not ELF objects of one listed ISA" in captured.err
+        assert "holds" not in captured.out
+
+    @_ELF_ASSEMBLER
     @pytest.mark.parametrize(
         ("keccak", "expected", "said"),
         [
@@ -440,6 +477,7 @@ class TestStaticListing:
         assert said in captured.out + captured.err
         assert "holds ama_aes256_gcm_encrypt_vaes_avx2" in captured.out
 
+    @_ELF_ASSEMBLER
     def test_a_member_with_no_row_is_inconclusive(
         self, gate: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -450,6 +488,20 @@ class TestStaticListing:
 
 class TestStaticMembers:
     """The per-member rule itself, and the table against the tree."""
+
+    def test_a_host_without_readelf_has_no_isa_to_report(
+        self, gate: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No `readelf` (stock macOS) is "not an ELF object", not a traceback."""
+        real = subprocess.run
+
+        def run(argv: list[str], *args: Any, **kwargs: Any) -> Any:
+            if argv[0] == "readelf":
+                raise FileNotFoundError(2, "No such file or directory", "readelf")
+            return real(argv, *args, **kwargs)
+
+        monkeypatch.setattr(gate.subprocess, "run", run)
+        assert gate.object_isa(tmp_path / "absent.o") is None
 
     def test_the_refusals(self, gate: ModuleType) -> None:
         refusal = gate.static_refusal
