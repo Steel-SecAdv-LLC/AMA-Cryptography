@@ -40,10 +40,13 @@ A site whose only tainted use flows into a conditional exit or indirect
 target (BRANCH without OTHER, :func:`is_branch_only`) is a class (a)
 question, and this tool's byte-granular shadow over-approximates it.  When
 the run has any such site, the same driver is run under Memcheck, whose
-definedness tracking is bit-exact, and the gate fails if Memcheck reports a
-conditional jump, move or address on the secret.  So a branch is never
-waved through on the strength of a label: it is cleared by the bit-exact
-instrument in the same run, or the run fails.
+definedness tracking is bit-exact, and the gate fails on ANY report Memcheck
+makes, counted the way the taint lane counts them (:func:`adjudicate`): a
+conditional jump or move on the secret, or a secret used as an address or as
+the target of an indirect call or jump, which Memcheck words "Use of
+uninitialised value".  So a branch is never waved through on the strength of
+a label: it is cleared by the bit-exact instrument in the same run, or the
+run fails (:func:`memcheck_is_due`).
 
 ``--inventory`` reports unlisted sites without failing on them.  It is a
 measurement mode for working on the code generation of a new target, not a
@@ -156,13 +159,27 @@ def _load_sibling(name: str) -> ModuleType:
 
 #: Drivers for targets the Memcheck taint lane does not run.  Argon2id's
 #: second half indexes memory by password-derived words BY SPECIFICATION
-#: (RFC 9106 sec. 3.4.1.2, data-dependent addressing), so Memcheck reports the
-#: algorithm itself as a class (b) address on the secret, and the target cannot
-#: sit in check_ghash_constant_time._TAINT_DRIVERS, whose lane fails on every
-#: such report.  Class (c) has no such exception: how the index is COMPUTED is
-#: implementation, and this gate found it computed with two divisions on the
-#: password-derived words (src/c/ama_argon2.c argon2_index_alpha), now removed.
+#: (RFC 9106 sec. 3.4.1.2, data-dependent addressing).  Class (c) has no such
+#: exception: how the index is COMPUTED is implementation, and this gate found
+#: it computed with two divisions on the password-derived words
+#: (src/c/ama_argon2.c argon2_index_alpha), now removed.
 #: The same TAINT/UNTAINT prelude as every taint driver.
+#:
+#: Corrected per AGENTS.md section 6.6 (2026-12-04): this comment said Memcheck
+#: "reports the algorithm itself as a class (b) address on the secret", so the
+#: target "cannot sit in" the taint lane.  Measured, that is no longer so:
+#: argon2_index_alpha declassifies the reference index it has computed
+#: (AMA_CT_DECLASSIFY, the one address the specification makes
+#: data-dependent), and Memcheck reports NOTHING on this driver (x86-64,
+#: Valgrind 3.22: the gcc 13.3 test archive, and the same archive with
+#: src/c/ama_argon2.c rebuilt by clang 18.1).  The target is operand-only because the
+#: taint lane's target list does not name it, not because it could not pass
+#: there.  That Memcheck run is not made here on every invocation, though it
+#: was tried: this gate also runs the target on the shipped shared object,
+#: where AMA_CT_DECLASSIFY is a no-op, and there Memcheck reports the
+#: reference index as RFC 9106 defines it (4 reports, measured 2026-12-04),
+#: which is the algorithm and not a defect.  Memcheck is asked when the
+#: operand tool labels a branch-only site, as for every target.
 _OPERAND_ONLY_DRIVERS: dict[str, str] = {
     "argon2id": r"""
 #include <stdint.h>
@@ -189,11 +206,31 @@ int main(void) {
 """,
 }
 
-#: The Memcheck report that settles a branch-only site: a conditional jump or
-#: move on the secret.  The adjudication asks exactly that question; an
-#: address on the secret is class (b), which the Memcheck taint lane decides
-#: for every target it runs (and which Argon2id is by specification).
-_CONDITIONAL_REPORT = "Conditional jump or move depends on uninitialised value"
+
+def memcheck_is_due(branch_only_sites: int) -> bool:
+    """Whether this run needs the bit-exact Memcheck run of its driver.
+
+    It does when the operand tool labelled a site branch-only: that label is
+    a question, and Memcheck is the instrument that answers it.
+    """
+    return branch_only_sites > 0
+
+
+def adjudicate(ghash: ModuleType, driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
+    """Memcheck's verdict on ``driver``: (report count, log), None if it did not run.
+
+    The count is the taint lane's own (``_TAINT_REPORT_RE``), not a recount of
+    one report shape.  This function used to count only "Conditional jump or
+    move depends on uninitialised value" lines, and Memcheck words a secret
+    used as an indirect call target, a jump target or an address "Use of
+    uninitialised value of size 8": a ``call rax`` through a table indexed by
+    a password-derived bit was labelled branch-only, adjudicated at "0
+    report(s)" over a log that held the report, and passed (measured
+    2026-12-04 on a planted ``ama_argon2id_core``, where the taint lane's
+    count of the same log was 1).
+    """
+    ran: Optional[tuple[int, str]] = ghash._run_taint(driver, workdir)
+    return ran
 
 
 def driver_source(ghash: ModuleType, target: str) -> str:
@@ -981,16 +1018,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verdict = classify(report, isa, allowed, spellings, deny)
         branch_only = [v for v in verdict.unlisted if is_branch_only(v[0].classes)]
         memcheck: Optional[tuple[int, str]] = None
-        if branch_only:
-            ran = ghash._run_taint(driver, workdir)
-            memcheck = (
-                None
-                if ran is None
-                else (
-                    sum(1 for line in ran[1].splitlines() if _CONDITIONAL_REPORT in line),
-                    ran[1],
-                )
-            )
+        if memcheck_is_due(len(branch_only)):
+            memcheck = adjudicate(ghash, driver, workdir)
             if memcheck is None:
                 print(
                     "CT-OPERAND CHECK INCONCLUSIVE — the Memcheck run that adjudicates "
@@ -1083,9 +1112,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         for site, name, text in sorted(branch_only, key=lambda v: (v[0].obj, v[0].svma)):
             print(f"  - {name}: `{text}`  [{_where(site)}]")
-        if reports and memcheck is not None:
-            for line in memcheck[1].splitlines()[:40]:
-                print(f"    {line}")
+    elif memcheck is not None:
+        print(
+            "\n  no branch-only site; the taint lane does not run this target, so the "
+            f"bit-exact Memcheck run of the same driver is made here: {reports} report(s)."
+        )
+    if reports and memcheck is not None:
+        for line in memcheck[1].splitlines()[:40]:
+            print(f"    {line}")
     if latency:
         print(
             f"\n  {len(latency)} consuming instruction(s) whose mnemonic the vendor list "
@@ -1126,11 +1160,12 @@ def outcome(verdict: Verdict, memcheck_reports: Optional[int], inventory: bool) 
     """The exit status and its reason, from the verdict alone.
 
     ``memcheck_reports`` is the report count of the bit-exact Memcheck run of
-    the same driver, which is made exactly when the verdict has a branch-only
-    site, and None when it was not made.  In order: a DIV/FP/SQRT site fails;
-    a branch-only site with no Memcheck run is inconclusive, and one with
-    Memcheck reports fails; an unlisted non-branch site fails unless
-    ``inventory``; otherwise the run passes.
+    the same driver (:func:`adjudicate`), made when :func:`memcheck_is_due`
+    says so, and None when it was not made.  In order: a DIV/FP/SQRT site
+    fails; a branch-only site with no Memcheck run is inconclusive; a Memcheck
+    run that reported anything fails, whether or not the operand tool labelled
+    a site for it; an unlisted non-branch site fails unless ``inventory``;
+    otherwise the run passes.
     """
     if verdict.unresolved:
         return 2, f"{len(verdict.unresolved)} recorded instruction(s) could not be disassembled."
@@ -1143,10 +1178,10 @@ def outcome(verdict: Verdict, memcheck_reports: Optional[int], inventory: bool) 
     latency = [v for v in verdict.unlisted if not is_branch_only(v[0].classes)]
     if branch_only and memcheck_reports is None:
         return 2, f"{len(branch_only)} branch-only site(s) and no Memcheck run to adjudicate them."
-    if branch_only and memcheck_reports:
+    if memcheck_reports:
         return 1, (
             f"Memcheck reports {memcheck_reports} use(s) of secret data in a branch, "
-            "move or address."
+            "move, address or indirect target."
         )
     if latency and not inventory:
         return 1, f"{len(latency)} consuming instruction(s) are not on the vendor list."
@@ -1159,7 +1194,15 @@ def outcome(verdict: Verdict, memcheck_reports: Optional[int], inventory: bool) 
     return 0, (
         "no secret-derived operand reaches a division, floating-point or square-root "
         "operation; every other consuming instruction is on the vendor list"
-        + (", and every branch-only site is clear under Memcheck." if branch_only else ".")
+        + (
+            ", and every branch-only site is clear under Memcheck."
+            if branch_only
+            else (
+                ", and Memcheck reports nothing on the same driver."
+                if memcheck_reports is not None
+                else "."
+            )
+        )
     )
 
 
@@ -1325,6 +1368,143 @@ def static_listing(
     return counts, bad
 
 
+@dataclass(frozen=True)
+class StaticMember:
+    """What one archive member must hold for its static listing to mean anything.
+
+    ``kernels`` are the entry points it must DEFINE, each with machine code.
+    ``witness`` is a pattern at least one of its instructions must match: an
+    instruction of the extension the kernel is written in, which the same
+    source compiled without its per-file ISA flags does not contain.  A member
+    with no kernels and no witness is a placeholder translation unit, and must
+    hold no instruction at all.
+    """
+
+    kernels: tuple[str, ...] = ()
+    witness: str = ""
+
+
+#: An SVE Z register: what makes an AArch64 function an SVE2 kernel.
+_SVE_Z_REGISTER = r"\bz(?:[12]?\d|3[01])\b"
+
+#: Every member the static listing is run on, and what it must hold.
+#:
+#: A listing judges the instructions that are THERE, so one taken over nothing
+#: is a pass that says nothing.  Until 2026-12-04 the only floor was the total
+#: across all members: an archive whose ``ama_sha3_x4_avx512.c.o`` was empty,
+#: or held the abort stub that file compiles to without ``-mavx512f
+#: -mavx512vl`` (10 instructions, every one listed), passed on the strength of
+#: the VAES member beside it.  Now each member is held to this table, and a
+#: run is INCONCLUSIVE when a member has no row, when a kernel it names is not
+#: defined with code, or when no instruction matches the witness (:func:`static_refusal`).
+#:
+#: The witnesses, measured 2026-12-04 on the objects the two jobs build (gcc
+#: 13.3 and clang 18.1): the AVX-512 Keccak holds 35 VPTERNLOGQ (chi), and
+#: its stub none; the VAES kernel encrypts with VAESENC on YMM, which AES-NI
+#: cannot encode; an SVE2 kernel names Z registers.
+#:
+#: Five SVE2 files are placeholder translation units: each is one typedef, the
+#: kernel it is named for does not exist yet, and its object holds no
+#: instruction (measured with both compilers).  That is stated here as a
+#: property and CHECKED as one: a placeholder that gains an instruction makes
+#: the run inconclusive until its kernels are named in its row, so the listing
+#: of a new kernel cannot start out unheld.
+#: ``tests/test_ct_operand_gate.py`` holds each row to the functions its
+#: source file defines, and every ``--member`` the workflow names to a row.
+STATIC_MEMBERS: dict[str, StaticMember] = {
+    "ama_sha3_x4_avx512.c.o": StaticMember(("ama_keccak_f1600_x4_avx512",), r"^vpternlog[dq]\b"),
+    "ama_aes_gcm_vaes_avx2.c.o": StaticMember(
+        ("ama_aes256_gcm_encrypt_vaes_avx2", "ama_aes256_gcm_decrypt_vaes_avx2"),
+        r"^vaesenc(?:last)?\s+ymm",
+    ),
+    "ama_sha3_sve2.c.o": StaticMember(("ama_keccak_f1600_sve2",), _SVE_Z_REGISTER),
+    "ama_kyber_sve2.c.o": StaticMember(
+        (
+            "ama_kyber_poly_add_sve2",
+            "ama_kyber_poly_sub_sve2",
+            "ama_kyber_ntt_sve2",
+            "ama_kyber_invntt_sve2",
+            "ama_kyber_poly_reduce_sve2",
+        ),
+        _SVE_Z_REGISTER,
+    ),
+    "ama_dilithium_sve2.c.o": StaticMember(
+        (
+            "ama_dilithium_ntt_sve2",
+            "ama_dilithium_invntt_sve2",
+            "ama_dilithium_poly_pointwise_sve2",
+        ),
+        _SVE_Z_REGISTER,
+    ),
+    "ama_sphincs_sve2.c.o": StaticMember(),
+    "ama_aes_gcm_sve2.c.o": StaticMember(),
+    "ama_ed25519_sve2.c.o": StaticMember(),
+    "ama_chacha20poly1305_sve2.c.o": StaticMember(),
+    "ama_argon2_sve2.c.o": StaticMember(),
+}
+
+
+def member_evidence(obj: Path, isa: str, objdump: str) -> tuple[dict[str, int], list[str]]:
+    """What ``obj`` holds: {function: instruction count} and every instruction's text."""
+    options = ["-M", "intel"] if isa == "x86_64" else ["-M", "no-aliases"]
+    comment = "#" if isa == "x86_64" else "//"
+    out = subprocess.run(
+        [objdump, "-d", "--no-show-raw-insn", *options, str(obj)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    functions: dict[str, int] = {}
+    texts: list[str] = []
+    current: Optional[str] = None
+    for line in out.splitlines():
+        symbol = _DISASM_SYMBOL.match(line)
+        if symbol:
+            current = symbol.group(2)
+            functions.setdefault(current, 0)
+            continue
+        m = re.match(r"\s+[0-9a-f]+:\s+(\S.*)$", line)
+        if m and current is not None:
+            functions[current] += 1
+            texts.append(m.group(1).split(comment)[0].strip())
+    return functions, texts
+
+
+def static_refusal(member: str, functions: dict[str, int], texts: Sequence[str]) -> Optional[str]:
+    """Why a listing of ``member`` would mean nothing, or None when it holds its kernels."""
+    row = STATIC_MEMBERS.get(member)
+    if row is None:
+        return (
+            f"{member}: STATIC_MEMBERS has no row for it, so nothing says which kernel a "
+            "listing of it is meant to hold. Add the row: the entry points it defines and "
+            "an instruction only the kernel contains, or that it is a placeholder."
+        )
+    if not row.kernels:
+        if texts:
+            defined = ", ".join(sorted(name for name, count in functions.items() if count))
+            return (
+                f"{member}: recorded as a placeholder that holds no instruction, and it "
+                f"holds {len(texts)} (in {defined}). Name its kernels in its STATIC_MEMBERS "
+                "row, so that the listing is held to them."
+            )
+        return None
+    missing = [kernel for kernel in row.kernels if not functions.get(kernel)]
+    if missing:
+        return (
+            f"{member}: the kernel(s) it is listed for are not defined in it with code: "
+            f"{', '.join(missing)}. The object was built without them, so the listing "
+            "judged whatever was there in their place."
+        )
+    witness = re.compile(row.witness)
+    if not any(witness.search(text) for text in texts):
+        return (
+            f"{member}: it defines {', '.join(row.kernels)} and no instruction matches "
+            f"/{row.witness}/, which the kernel is written with: this is the stub the "
+            "source compiles to without its per-file ISA flags, not the kernel."
+        )
+    return None
+
+
 def static_main(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="ama-ctoperand-static-") as tmp:
         workdir = Path(tmp)
@@ -1362,9 +1542,32 @@ def static_main(args: argparse.Namespace) -> int:
         allowed, _ = load_allowlist(isa)
         spellings = derive_x86_spellings(allowed, workdir) if isa == "x86_64" else {}
         counts, bad = static_listing(objects, allowed, spellings, isa, objdump)
+        held: list[str] = []
+        refusals: list[str] = []
+        for member, obj in zip(args.member, objects):
+            functions, texts = member_evidence(obj, isa, objdump)
+            refusal = static_refusal(member, functions, texts)
+            if refusal is not None:
+                refusals.append(refusal)
+            elif texts:
+                held.append(
+                    f"{member}: {len(texts):,} instruction(s), holds "
+                    + ", ".join(STATIC_MEMBERS[member].kernels)
+                )
+            else:
+                held.append(f"{member}: placeholder, no instruction")
     total = sum(counts.values())
     print(f"static listing of {', '.join(args.member)} ({isa}): {total:,} instruction(s)")
     print("  mnemonics: " + ", ".join(f"{k} x{v}" for k, v in sorted(counts.items())))
+    for line in held:
+        print(f"  {line}")
+    if refusals:
+        print(
+            "CT-OPERAND STATIC CHECK INCONCLUSIVE — a member does not hold what its "
+            "listing is for:\n  " + "\n  ".join(refusals),
+            file=sys.stderr,
+        )
+        return 2
     if total == 0:
         print(
             "CT-OPERAND STATIC CHECK INCONCLUSIVE — no instruction was disassembled.",

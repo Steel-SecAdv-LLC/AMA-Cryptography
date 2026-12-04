@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-12-03 |
+| Last Updated | 2026-12-04 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -80,6 +80,106 @@ says it is, and derives no key.  The sentence is gone and
 `tools/check_crypto_construction_docs.py` refuses the name (two cases in
 `tests/test_documentation_integrity_gates.py`; the gate fails on the old
 docstring).
+
+### An opt-in kernel left its stack uncleared; the gates that could not see it — 2026-12-04
+
+A review of this branch's own changes, each finding reproduced before it
+was touched.  Host for every figure: x86-64 with BMI2, ADX, AVX2 and VAES,
+gcc 13.3.0 and clang 18.1.3; AArch64 figures are gcc 13.3 cross-built and
+run under qemu-user 8.2.
+
+**Fixed (High, INVARIANT-6): `ama_x25519_scalarmult_batch` returned with
+3,457 bytes of scalar-dependent stack uncleared under
+`AMA_DISPATCH_USE_X25519_AVX2=1`.**  The entry point shared the X25519
+family's 4,096-byte wipe, measured under the default selection; the opt-in
+four-way AVX2 ladder writes 11,280 bytes (`-O3`, LTO; 10,032 at `-O2`,
+10,424 at `-Os`, 8,512 with clang `-O3`; 25,424 and 26,352 unoptimised).
+`test_stack_scrub` with the variable set says so in one line; no lane ran it
+that way.  The entry point now has a depth of its own, `X25519_BATCH`
+(16,384 optimised, 196,608 unoptimised), and the public header's stack
+requirement names it.
+
+**The gate that missed it.**  `tests/c/test_stack_scrub.c` ran once, under
+the default kernels.  It now runs once more under every `AMA_DISPATCH_ONLY`
+slot (`stack_sweep__<slot>`, 18 cells, behind the known-answer sweep's
+guard so a pin the host did not honour is not a second scalar run):
+eight x86-64 cells pass here, six NEON cells pass under QEMU, the SVE2 and
+AVX-512 cells skip on hosts without the silicon.  PIN: restoring the old
+depth fails `stack_sweep__x25519-avx2`; removing a cell fails
+`tests/test_stack_scrub_surface.py`.
+
+**Fixed (Medium): on a stack too small for it, the stack wipe zeroed the
+neighbouring mapping before it faulted.**  The wipe's frame is the whole
+depth and its wide store starts at the lowest byte, which on a short stack
+is past the guard page.  A compiler that probes large frames
+(`-fstack-clash-protection`, Ubuntu's gcc default) faults first; clang and a
+stock gcc do not, and there 8,384 bytes of the mapping below a 16 KiB stack
+were zeroed before SIGSEGV.  Both assembly forms now write one word per
+4,096 bytes from the top of the frame down before the wide store, so the
+first write to leave the stack lands on its guard.
+`tests/c/test_stack_wipe_guard.c` (Linux, x86-64 and AArch64) measures it:
+PIN with clang, with `gcc -fno-stack-clash-protection` and with the AArch64
+cross gcc under the same flag; SMOKE with Ubuntu's gcc, where the compiler's
+probe is a second guard (AGENTS.md 6.3).  Not changed, and stated here
+rather than implied: the library's own large frames (ML-DSA signing,
+154 KiB) are probed only where the compiler does it, and an argument error
+now needs the family's depth of stack as a successful call does.
+
+**Measurement gap closed: the secret-taint lane ran one P-curve and one
+ML-DSA parameter set.**  `nistp-ecdsa` ran P-256 while
+`CONSTANT_TIME_VERIFICATION.md` credited it with P-384 and P-521; `ml-dsa-sign`
+ran ML-DSA-65's deterministic signer, which never enters the eta = 2 arms
+of ML-DSA-44 and -87.  Both drivers now run every curve (key derivation,
+two raw signatures, ECDH) and every parameter set (deterministic and hedged
+signer).  First runs: no report.  PIN, by planting a key-dependent branch
+in `nistp_mont_mul` for six limbs only and for nine only, and a
+secret-coefficient branch in `dil_polyeta_pack` for k = 4 only and k = 8
+only: the old drivers pass all four libraries, the new ones fail all four.
+
+**Fixed (High): the operand gate passed a secret-selected indirect call.**
+A branch-only site is adjudicated by a Memcheck run of the same driver, and
+the gate recounted that run's log for "Conditional jump or move" lines only.
+Memcheck words a secret used as a call target, a jump target or an address
+"Use of uninitialised value": a `call rax` through a table indexed by a
+password-derived bit, planted in `ama_argon2id_core`, was adjudicated at
+"0 report(s)" over a log holding the report, and passed.  The gate now keeps
+the taint lane's own count.  PIN (the planted archive fails; restoring the
+recount passes it).  An unconditional Memcheck run for the operand-only
+`argon2id` target was tried and withdrawn in the same pass: on the shipped
+shared object, where the declassification points are no-ops, it reports
+RFC 9106's reference index (4 reports), which is the algorithm.  On the
+testing archive that run reports nothing (gcc 13.3; `ama_argon2.c` rebuilt
+with clang 18.1); it is a measurement of this date, not a standing lane.
+
+**Fixed (Medium): four gates that could pass with their property broken.**
+`check_ct_markers.py` pinned how many declassification points a file has,
+not what each declassifies, and looked for a later write only inside the
+enclosing block: re-pointing ML-KEM's verdict marker at the shared secret
+passed.  It now pins the argument of all 54 points in source order and
+scans to the end of the function, through member, index and dereference
+forms (writes through an alias are still not seen, and its docstring says
+so).  `check_ct_operand.py --static`, the only lane over AVX-512, VAES and
+SVE2 code no runner executes, required one instruction in total: an empty
+or stub member passed.  Each member now names the kernels it must define
+and an instruction that proves they were compiled as such; the five SVE2
+placeholders must be empty.  `check_workflow_commands.py` dropped every
+`runs-on` it could not resolve (a conditional expression, `fromJSON`, a
+group with string `labels`, a dotted matrix key); each is now resolved or a
+finding.  `check_ghash_constant_time.py --assume-adx` passed on the wiring
+line alone; the count and taint lanes now require the MULX kernels to have
+executed, as the operand lane already did.  Each PIN by mutation, in the
+gate's own test module.
+
+**Fixed (Low): a negation anywhere in the 40 characters before it exempted
+a constant-time claim from the registry.**  "Never branches on its input and
+is constant-time" counted as a non-claim.  A negator now exempts the phrase
+only when it governs it.  The test that "every registered lane runs" was one
+substring assertion; it now reads `dudect.yml` and requires every registry
+target to run, on the test archive, in a job the gate both needs and checks.
+
+**Not changed, recorded.**  The register-clearing scan's three controls
+still skip on AArch64 (the compiler there emits neither the cold partition
+nor the tail call they plant), so the scan runs there without them.
 
 ### Hybrid KEM decapsulation accepts the `bytes` key its signature promises — 2026-12-03
 

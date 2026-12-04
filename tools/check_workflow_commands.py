@@ -409,8 +409,16 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
     label the workflow will really ask for.  ``exclude`` is not consulted —
     removing combinations can only shrink the set, never introduce a label.
 
-    Returns ``None`` when no literal value can be recovered, so the caller can
-    report the reference as unresolved instead of assuming it is fine.
+    ``key`` may be dotted (``cfg.os`` for ``${{ matrix.cfg.os }}``): the first
+    part names the dimension and the rest is followed through each entry's
+    mappings.
+
+    Returns ``None`` when no literal value can be recovered, or when an entry
+    that sets the key does not hold a literal there (a nested mapping, a
+    list, an expression's output), so the caller reports the reference as
+    unresolved instead of assuming it is fine.  A partial answer would be
+    worse than none: the labels it left out would go unchecked under a count
+    that says they were read.
     """
     strategy = job.get("strategy")
     if not isinstance(strategy, dict):
@@ -419,16 +427,36 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
     if not isinstance(matrix, dict):
         return None
 
-    values: list[str] = []
-    dimension = matrix.get(key)
-    if isinstance(dimension, list):
-        values.extend(str(v) for v in dimension if isinstance(v, (str, int, float)))
+    head, *rest = key.split(".")
 
+    def literal(value: Any) -> Optional[str]:
+        for part in rest:
+            if not isinstance(value, dict):
+                return None
+            value = value.get(part)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return None
+        return str(value)
+
+    values: list[str] = []
+    dimension = matrix.get(head)
+    entries: list[Any] = []
+    if isinstance(dimension, list):
+        entries.extend(dimension)
+    elif dimension is not None:
+        return None  # `os: ${{ fromJSON(...) }}`: decided on the runner
     include = matrix.get("include")
     if isinstance(include, list):
-        for entry in include:
-            if isinstance(entry, dict) and isinstance(entry.get(key), (str, int, float)):
-                values.append(str(entry[key]))
+        entries.extend(
+            entry[head] for entry in include if isinstance(entry, dict) and head in entry
+        )
+    elif include is not None:
+        return None
+    for entry in entries:
+        value = literal(entry)
+        if value is None:
+            return None
+        values.append(value)
 
     if not values:
         return None
@@ -439,22 +467,37 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
 def _resolve_runs_on(raw: Any, job: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Expand a ``runs-on:`` value into concrete labels.
 
-    Returns ``(resolved, unresolved)``.  ``unresolved`` holds expressions this
-    checker could not evaluate; the caller reports them rather than treating
-    them as verified.
+    Returns ``(resolved, unresolved)``.  ``unresolved`` holds every value this
+    checker could not turn into literal labels -- an expression it cannot
+    evaluate, or a form it does not read -- and :func:`check_runner_labels`
+    makes each a finding.  Nothing is dropped: until 2026-12-04 a mapping
+    whose ``labels`` was a string (``{group: g, labels: ubuntu-latest}``, which
+    GitHub accepts) landed in neither list, so its label was checked by
+    nothing and reported by nothing.
+
+    A job with no ``runs-on`` at all (a reusable-workflow call) asks for no
+    runner and resolves to nothing.
     """
     candidates: list[str] = []
+    resolved: list[str] = []
+    unresolved: list[str] = []
     if isinstance(raw, str):
         candidates = [raw]
     elif isinstance(raw, list):
         candidates = [str(v) for v in raw]
     elif isinstance(raw, dict):
-        # `runs-on: {group: ..., labels: [...]}` — self-hosted runner groups.
+        # `runs-on: {group: ..., labels: ...}` — runner groups.  `labels` is a
+        # label or a list of them; a group with none names no image at all.
         labels = raw.get("labels")
-        candidates = [str(v) for v in labels] if isinstance(labels, list) else []
+        if isinstance(labels, str):
+            candidates = [labels]
+        elif isinstance(labels, list) and labels:
+            candidates = [str(v) for v in labels]
+        else:
+            unresolved.append(str(raw))
+    elif raw is not None:
+        unresolved.append(str(raw))
 
-    resolved: list[str] = []
-    unresolved: list[str] = []
     for candidate in candidates:
         match = _EXPRESSION.fullmatch(candidate.strip())
         if match is None:
@@ -481,7 +524,29 @@ def check_runner_labels(path: Path, document: Any, report: Report) -> None:
         resolved, unresolved = _resolve_runs_on(job.get("runs-on"), job)
 
         for label in unresolved:
+            # Fail closed.  This was printed with a "?" and passed, so the
+            # two rules that read a label -- that the image exists, and
+            # (check_floating_labels) that it does not float -- held only the
+            # jobs whose `runs-on` this checker happened to understand.
             report.labels_unresolved.append(f"{path.name}:{job_id}: {label}")
+            report.findings.append(
+                Finding(
+                    workflow=path.name,
+                    location=f"job '{job_id}'",
+                    message=(
+                        f"runs-on value {label!r} cannot be resolved to literal runner "
+                        "labels, so nothing checks that the image exists or that the "
+                        "label does not float"
+                    ),
+                    remedy=(
+                        "write the label itself, or `${{ matrix.<key> }}` over values the "
+                        "matrix lists literally (a dimension list or `include` entries). "
+                        "A conditional expression, a `fromJSON(...)` matrix and a runner "
+                        "group with no `labels` are decided on the runner, where this "
+                        "check cannot read them."
+                    ),
+                )
+            )
 
         for label in resolved:
             report.labels_checked += 1
@@ -540,7 +605,10 @@ def check_floating_labels(
     render holds nothing: a job whose contexts cannot be read fails closed.
     """
     for job_id, job in _iter_jobs(document):
-        resolved, _unresolved = _resolve_runs_on(job.get("runs-on"), job)
+        # What cannot be resolved cannot be shown not to float.  It is not
+        # passed over: check_runner_labels, which the sweep runs on the same
+        # job, makes every unresolved value a finding.
+        resolved, _reported_by_check_runner_labels = _resolve_runs_on(job.get("runs-on"), job)
         floating = [label for label in dict.fromkeys(resolved) if _is_floating(label)]
         if not floating:
             continue
@@ -1896,8 +1964,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"{report.job_timeouts_checked} job timeout(s)."
     )
     if report.labels_unresolved:
-        # Reported, never counted as verified.  Silence here would read as
-        # "all labels checked" when some were not.
+        # Never counted as verified, and each is a finding below.
         print("\nRunner labels this checker could not resolve statically:")
         for entry in report.labels_unresolved:
             print(f"  ?  {entry}")

@@ -88,11 +88,27 @@
  *   ED25519          6,711     16,384    25,695     49,152
  *   NISTP            8,376     16,384     9,343     24,576
  *   ARGON2           9,772     16,384    10,111     24,576
+ *   X25519_BATCH    11,280     16,384   109,087    196,608
  *   SLH_DSA         11,991     24,576    10,463     24,576
  *   ML_DSA_CHECK    30,847     45,056    28,788     45,056
  *   ML_KEM          37,727     45,056    34,692     45,056
  *   ML_DSA_KEYGEN   65,471     77,824    63,988     77,824
  *   ML_DSA_SIGN    154,479    176,128   151,092    176,128
+ *
+ * X25519_BATCH is ama_x25519_scalarmult_batch() alone, and is the one row
+ * not measured over those builds.  Until 2026-12-04 the entry point shared
+ * X25519's depth, which was measured under the default selection; the
+ * four-way AVX2 ladder it runs under AMA_DISPATCH_USE_X25519_AVX2=1 was
+ * never under the measurement, wrote 11,280 bytes and left 3,457 of them
+ * uncleared.  Its optimised figure is that kernel's, on x86-64 only (gcc
+ * 13.3: 11,280 at -O3 with LTO, 10,032 at -O2, 10,424 at -Os; clang 18.1
+ * -O3: 8,512).  Unoptimised, the kernel wrote 25,424 (gcc 13.3) and 26,352
+ * (clang 18.1); the 109,087 is this entry point's scalar path, from the row
+ * it left, and still the deeper of the two.  The X25519 row keeps its
+ * figures, now a bound on the two entry points left in it.
+ * tests/c/CMakeLists.txt runs test_stack_scrub.c once more under every
+ * dispatch pin (ama_stack_sweep_cell) so that a kernel the default
+ * selection does not pick is held to its depth as well.
  *
  * The figures are of this shape of the code (2026-11-10, after the library's
  * own calls were moved to the inner functions): the first measurement, on
@@ -196,6 +212,7 @@
 #define AMA_SCRUB_SHA512_BYTES 4096
 #define AMA_SCRUB_HMAC_BYTES 4096
 #define AMA_SCRUB_X25519_BYTES 4096
+#define AMA_SCRUB_X25519_BATCH_BYTES 16384
 #define AMA_SCRUB_KDF_BYTES 8192
 #define AMA_SCRUB_SECP256K1_BYTES 8192
 #define AMA_SCRUB_FROST_BYTES 8192
@@ -219,6 +236,7 @@
 #define AMA_SCRUB_SHA512_BYTES 8192
 #define AMA_SCRUB_HMAC_BYTES 8192
 #define AMA_SCRUB_X25519_BYTES 196608
+#define AMA_SCRUB_X25519_BATCH_BYTES 196608
 #define AMA_SCRUB_KDF_BYTES 16384
 #define AMA_SCRUB_SECP256K1_BYTES 16384
 #define AMA_SCRUB_FROST_BYTES 196608

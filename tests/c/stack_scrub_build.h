@@ -12,10 +12,10 @@
 
 /* Every family src/c/internal/ama_stack_wipe.h gives a depth
  * (tests/test_stack_scrub_surface.py holds the two lists equal). */
-#define SCRUB_FAMILIES(X)                                                           \
-    X(BASE64) X(ASCON) X(HYBRID) X(SHA256) X(AES) X(HMAC_SHA256) X(SHA3) X(AEAD) X(SHA512)    \
-    X(HMAC) X(X25519) X(KDF) X(SECP256K1) X(FROST) X(ED25519) X(NISTP) X(ARGON2)    \
-    X(SLH_DSA) X(ML_DSA_CHECK) X(ML_KEM) X(ML_DSA_KEYGEN) X(ML_DSA_SIGN)
+#define SCRUB_FAMILIES(X)                                                               \
+    X(BASE64) X(ASCON) X(HYBRID) X(SHA256) X(AES) X(HMAC_SHA256) X(SHA3) X(AEAD) X(SHA512) \
+    X(HMAC) X(X25519) X(X25519_BATCH) X(KDF) X(SECP256K1) X(FROST) X(ED25519) X(NISTP)     \
+    X(ARGON2) X(SLH_DSA) X(ML_DSA_CHECK) X(ML_KEM) X(ML_DSA_KEYGEN) X(ML_DSA_SIGN)
 
 /* 1 when the library's flags optimise, 0 when they do not. */
 extern const int scrub_library_is_optimised;

@@ -26,27 +26,43 @@ check:
 
 This gate enforces, over the comment-stripped sources:
 
-1. **Inventory.**  The number of declassification points and of barrier uses
-   in each file equals :data:`DECLASSIFY_SITES` / :data:`BARRIER_SITES`.  A new
-   point is a review item (the header says so); a removed barrier is a
-   weakening.  Either changes a count here, in the same diff, where a reviewer
-   sees it.  This is an inventory pin, like the per-file reference counts of
+1. **Inventory.**  The declassification points of each file are, in source
+   order, the argument expressions :data:`DECLASSIFY_SITES` lists for it, and
+   its barrier uses number what :data:`BARRIER_SITES` says.  A new point is a
+   review item (the header says so); a point re-aimed at another object
+   publishes something nobody reviewed; a removed barrier is a weakening.
+   Each changes an entry here, in the same diff, where a reviewer sees it.
+   This is an inventory pin, like the per-file reference counts of
    ``tools/check_stdlib_hash_boundary.py``, not an exemption list: nothing in
    it excuses a site from rule 2.
 2. **Order.**  After a declassification point, nothing writes the declassified
-   object before the end of the block that contains the point: no
-   assignment, increment or compound assignment, and no call that receives
-   the object (bare, by address or at an offset) in a parameter the callee
-   may write.  The callee's own declarations decide that: a parameter
-   declared ``const T *``, ``const T x[]`` or by value is a read; anything
-   else, and any callee with no declaration in ``src/c`` or ``include``, is a
-   write unless it is in :data:`READ_ONLY_CALLS`.  ``memcpy``, ``memmove``
-   and ``memset`` write their first argument only.  A write followed, in the
-   same block, by a fresh declassification of the same object is the next
-   published value (SLH-DSA reuses one buffer for each layer's root) and is
-   not a violation.  So a point moved above the computation of its value --
-   or a variable reused for a later secret after being declassified -- fails
-   here.
+   object before the end of the FUNCTION that contains the point (the next
+   ``}`` in column 0): no assignment, increment or compound assignment to the
+   object, to an element or member of it (``x[i] =``, ``x.f =``, ``x->f ^=``,
+   ``*x =``), and no call that receives the object (bare, by address or at an
+   offset) in a parameter the callee may write.  The callee's own
+   declarations decide that: a parameter declared ``const T *``,
+   ``const T x[]`` or by value is a read; anything else, and any callee with
+   no declaration in ``src/c`` or ``include``, is a write unless it is in
+   :data:`READ_ONLY_CALLS` or its whole body is ``ama_secure_memzero`` calls
+   (:func:`scrub_only_functions`: zeroing publishes nothing).  ``memcpy``,
+   ``memmove`` and ``memset`` write their first argument only.  Two writes
+   are not violations.  One followed by a fresh declassification of the same
+   object is the next published value (SLH-DSA reuses one buffer for each
+   layer's root).  One whose destination is ``x + LEN + ...``, where ``LEN``
+   is the point's own length argument, lands past the bytes the point
+   declassified (ML-DSA publishes c~ at the head of the signature buffer and
+   packs z and the hints behind it).  So a point moved above the computation
+   of its value -- or a variable reused for a later secret after being
+   declassified -- fails here.
+
+   The scan ran to the end of the enclosing BLOCK until 2026-12-04, so a
+   point inside ``if (ok) { ... }`` or a bare ``{ }`` was followed by nothing
+   the gate read, and a write on the next line passed.  What it still cannot
+   see is a write through another name for the same object (an alias taken
+   before the point, or a pointer the callee kept): that is a property of
+   data flow, not of the text, and the secret-taint lane is what reports it
+   when the written value is secret and later decides a branch.
 3. **Argument.**  Every point has, within the sixteen lines above it, a
    comment that says why the value is public: it names ``public``,
    ``publish``, a ``verdict``, the signature or the declassify header.
@@ -69,23 +85,84 @@ from typing import Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-#: Declassification points per file (comment-stripped), reviewed 2026-11-22.
-DECLASSIFY_SITES: dict[str, int] = {
-    "src/c/ama_aes_gcm.c": 1,
-    "src/c/ama_agent_binding.c": 2,
-    "src/c/ama_argon2.c": 1,
-    "src/c/ama_ascon.c": 1,
-    "src/c/ama_base64.c": 2,
-    "src/c/ama_chacha20poly1305.c": 1,
-    "src/c/ama_dilithium.c": 8,
-    "src/c/ama_frost.c": 6,
-    "src/c/ama_kyber.c": 2,
-    "src/c/ama_nistp.c": 11,
-    "src/c/ama_secp256k1.c": 12,
-    "src/c/ama_slhdsa.c": 4,
-    "src/c/avx2/ama_aes_gcm_avx2.c": 1,
-    "src/c/avx2/ama_aes_gcm_vaes_avx2.c": 1,
-    "src/c/neon/ama_aes_gcm_neon.c": 1,
+#: What every declassification point declassifies: per file, the argument
+#: text of each ``AMA_CT_DECLASSIFY`` in source order (comment-stripped,
+#: whitespace-collapsed).  Reviewed 2026-11-22 as per-file counts; pinned by
+#: expression since 2026-12-04, because a count holds how many points a file
+#: has and not what they publish: ``AMA_CT_DECLASSIFY(&mismatch, ...)`` in
+#: ML-KEM decapsulation re-pointed at ``ss_dec``, the shared secret, left the
+#: count at 2 and this gate green.
+DECLASSIFY_SITES: dict[str, tuple[str, ...]] = {
+    "src/c/ama_aes_gcm.c": ("&tag_match, sizeof(tag_match)",),
+    "src/c/ama_agent_binding.c": (
+        "&verdict, sizeof(verdict)",
+        "&verdict, sizeof(verdict)",
+    ),
+    "src/c/ama_argon2.c": ("&ref_index, sizeof(ref_index)",),
+    "src/c/ama_ascon.c": ("&mismatch, sizeof(mismatch)",),
+    "src/c/ama_base64.c": (
+        "&npad, sizeof npad",
+        "&bad, sizeof bad",
+    ),
+    "src/c/ama_chacha20poly1305.c": ("&tag_match, sizeof(tag_match)",),
+    "src/c/ama_dilithium.c": (
+        "&ok, sizeof(ok)",
+        "&v, sizeof(v)",
+        "rho, DIL_SEEDBYTES",
+        "&verdict, sizeof(verdict)",
+        "&sk_bad, sizeof(sk_bad)",
+        "signature, P->ctildebytes",
+        "hbits, sizeof(hbits)",
+        "&z, sizeof(z)",
+    ),
+    "src/c/ama_frost.c": (
+        "&is_zero, sizeof(is_zero)",
+        "&nonzero, sizeof(nonzero)",
+        "&claimed, sizeof(claimed)",
+        "&pt_rc, sizeof(pt_rc)",
+        "&pt_rc2, sizeof(pt_rc2)",
+        "own_commitment, AMA_FROST_COMMITMENT_BYTES",
+    ),
+    "src/c/ama_kyber.c": (
+        "rho, 32",
+        "&mismatch, sizeof(mismatch)",
+    ),
+    "src/c/ama_nistp.c": (
+        "&cand_ok, sizeof cand_ok",
+        "&bad, sizeof bad",
+        "&ok, sizeof ok",
+        "&bad, sizeof bad",
+        "&ok, sizeof ok",
+        "&bad_d, sizeof bad_d",
+        "&ok, sizeof ok",
+        "&r_zero, sizeof r_zero",
+        "&s_zero, sizeof s_zero",
+        "r, c->nbytes",
+        "s, c->nbytes",
+    ),
+    "src/c/ama_secp256k1.c": (
+        "&bad, sizeof bad",
+        "&at_infinity, sizeof at_infinity",
+        "&cand_ok, sizeof cand_ok",
+        "&bad_d, sizeof bad_d",
+        "&bad_k, sizeof bad_k",
+        "&at_infinity, sizeof at_infinity",
+        "&r_zero, sizeof r_zero",
+        "&s_zero, sizeof s_zero",
+        "r_bytes, sizeof(r_bytes)",
+        "s_bytes, sizeof(s_bytes)",
+        "&ok, sizeof ok",
+        "&ok, sizeof ok",
+    ),
+    "src/c/ama_slhdsa.c": (
+        "root, p->n",
+        "root, p->n",
+        "R, p->n",
+        "fors_pk, p->n",
+    ),
+    "src/c/avx2/ama_aes_gcm_avx2.c": ("&tag_match, sizeof(tag_match)",),
+    "src/c/avx2/ama_aes_gcm_vaes_avx2.c": ("&tag_match, sizeof(tag_match)",),
+    "src/c/neon/ama_aes_gcm_neon.c": ("&tag_match, sizeof(tag_match)",),
 }
 
 #: Optimizer-barrier uses per file (helper calls plus the two raw register
@@ -201,6 +278,18 @@ def _block_end(code: str, pos: int) -> int:
     return len(code)
 
 
+def _function_end(code: str, pos: int) -> int:
+    """The end of the function that contains ``pos``.
+
+    A function body in this tree closes with ``}`` in column 0 and nothing
+    inside one does, so the next such brace is the function's.  Never short
+    of the enclosing block; where there is no such brace the scan runs to the
+    end of the file, which reads too much rather than too little.
+    """
+    closing = code.find("\n}", pos)
+    return max(_block_end(code, pos), len(code) if closing < 0 else closing + 1)
+
+
 def declassify_sites(path: Path, root: Path) -> list[Site]:
     raw = path.read_text(encoding="utf-8", errors="replace")
     code = blank_comments(raw)
@@ -274,12 +363,60 @@ def param_writability(sources: Sequence[Path]) -> dict[str, list[bool]]:
     return table
 
 
+_SCRUB_CALL = re.compile(r"ama_secure_memzero\s*\(.*\)", re.DOTALL)
+_DEFINITION_WITH_BODY = re.compile(r"\b([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*\{([^{}]*)\}")
+
+
+def scrub_only_functions(sources: Sequence[Path]) -> frozenset[str]:
+    """Functions whose whole body is ``ama_secure_memzero`` calls.
+
+    Passing a declassified buffer to one zeroes it, which publishes nothing;
+    it is the same statement :data:`READ_ONLY_CALLS` makes of
+    ``ama_secure_memzero`` itself, derived from the definition instead of
+    listed by name, so a helper that starts doing anything else stops
+    qualifying.
+    """
+    found = set()
+    for path in sources:
+        code = blank_comments(path.read_text(encoding="utf-8", errors="replace"))
+        for m in _DEFINITION_WITH_BODY.finditer(code):
+            # Every statement of the body, and the empty text after the last `;`.
+            *statements, rest = (part.strip() for part in m.group(3).split(";"))
+            if (
+                m.group(1) not in _NOT_A_TYPE
+                and statements
+                and not rest
+                and all(_SCRUB_CALL.fullmatch(statement) for statement in statements)
+            ):
+                found.add(m.group(1))
+    return frozenset(found)
+
+
+def _past_declassified_bytes(arg: str, obj: str, length: Optional[str]) -> bool:
+    """``arg`` is ``obj + LEN`` or ``obj + LEN + ...`` for the point's own LEN."""
+    if not length:
+        return False
+    text = " ".join(arg.split())
+    head = f"{obj} + {' '.join(length.split())}"
+    return text == head or text.startswith(head + " + ")
+
+
 def writes_after(
-    code: str, start: int, obj: str, writable: Optional[dict[str, list[bool]]] = None
+    code: str,
+    start: int,
+    obj: str,
+    writable: Optional[dict[str, list[bool]]] = None,
+    length: Optional[str] = None,
+    scrubbers: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Writes to ``obj`` from ``start`` to the end of the enclosing block that
-    no later declassification of ``obj`` in the same block re-publishes."""
-    tail = code[start : _block_end(code, start)]
+    """Writes to ``obj`` from ``start`` to the end of the enclosing function
+    that no later declassification of ``obj`` there re-publishes.
+
+    ``length`` is the point's length argument: a call that writes at
+    ``obj + length + ...`` writes past the declassified bytes.  ``scrubbers``
+    are callees that only zero what they are given.
+    """
+    tail = code[start : _function_end(code, start)]
     redeclassified = [
         m.start()
         for m in _DECLASSIFY.finditer(tail)
@@ -291,8 +428,13 @@ def writes_after(
 
     name = re.escape(obj)
     found = []
+    # The object, then any chain of `[i]`, `.f` and `->f`, then an assignment
+    # operator: `x =`, `x[i] |=`, `x.f =`, `x->f ^=`, `x[0].f <<=`.  And the
+    # two dereferences, `*x =` and `*(x + k) =`.
+    operator = r"(?:[-+*/%&|^]|<<|>>)?=(?!=)"
     assign = re.compile(
-        rf"(?<![\w.>]){name}\s*(?:\[[^\]]*\]\s*)*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
+        rf"(?<![\w.>]){name}\s*(?:(?:\[[^\]]*\]|\.\s*\w+|->\s*\w+)\s*)*{operator}"
+        rf"|\*\s*{name}\s*{operator}|\*\s*\(\s*{name}\b[^;()]*\)\s*{operator}"
         rf"|(?:\+\+|--)\s*{name}\b|(?<![\w.>]){name}\s*(?:\+\+|--)"
     )
     for m in assign.finditer(tail):
@@ -300,7 +442,7 @@ def writes_after(
             found.append(" ".join(tail[m.start() : m.start() + 48].split()))
     for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", tail):
         callee = m.group(1)
-        if callee in READ_ONLY_CALLS or republished(m.start()):
+        if callee in READ_ONLY_CALLS or callee in scrubbers or republished(m.start()):
             continue
         args, _ = _split_args(tail, m.end() - 1)
         if callee in _FIRST_ARG_WRITERS:
@@ -310,7 +452,9 @@ def writes_after(
         else:
             flags = [True] * len(args)
         if any(
-            i < len(args) and (flags[i] if i < len(flags) else True) and base_object(args[i]) == obj
+            (flags[i] if i < len(flags) else True)
+            and base_object(args[i]) == obj
+            and not _past_declassified_bytes(args[i], obj, length)
             for i in range(len(args))
         ):
             found.append(" ".join(tail[m.start() : m.start() + 48].split()))
@@ -338,13 +482,14 @@ def _sources(root: Path) -> list[Path]:
 
 def check(
     root: Path,
-    declassify: dict[str, int],
+    declassify: dict[str, tuple[str, ...]],
     barriers: dict[str, int],
 ) -> list[str]:
     errors: list[str] = []
-    seen_decl: dict[str, int] = {}
+    seen_decl: dict[str, list[tuple[int, str]]] = {}
     seen_barrier: dict[str, int] = {}
     writable = param_writability(_sources(root) + sorted((root / "include").glob("*.h")))
+    scrubbers = scrub_only_functions(_sources(root))
     for path in _sources(root):
         rel = path.relative_to(root).as_posix()
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -356,18 +501,21 @@ def check(
         if path.name == _DEFINITION:
             continue
         for match in _DECLASSIFY.finditer(code):
-            seen_decl[rel] = seen_decl.get(rel, 0) + 1
             line = code.count("\n", 0, match.start()) + 1
             args, close = _split_args(code, match.end() - 1)
+            seen_decl.setdefault(rel, []).append(
+                (line, ", ".join(" ".join(a.split()) for a in args))
+            )
             obj = base_object(args[0]) if args else None
             if obj is None:
                 errors.append(f"{rel}:{line}: AMA_CT_DECLASSIFY argument names no object.")
                 continue
             semi = code.find(";", close)
-            for write in writes_after(code, semi + 1, obj, writable):
+            length = args[1] if len(args) > 1 else None
+            for write in writes_after(code, semi + 1, obj, writable, length, scrubbers):
                 errors.append(
                     f"{rel}:{line}: `{obj}` is declassified and then written "
-                    f"(`{write}`) in the same block. Declassify the final value, "
+                    f"(`{write}`) in the same function. Declassify the final value, "
                     f"after its last secret-dependent write."
                 )
             if not has_argument_comment(raw, line):
@@ -375,8 +523,24 @@ def check(
                     f"{rel}:{line}: AMA_CT_DECLASSIFY with no comment stating why "
                     f"`{obj}` is public (internal/ama_ct_declassify.h requires one)."
                 )
+    for rel in sorted(set(seen_decl) | set(declassify)):
+        found, pinned_exprs = seen_decl.get(rel, []), declassify.get(rel, ())
+        if len(found) != len(pinned_exprs):
+            continue  # reported as a count below
+        for (line, expr), pinned_expr in zip(found, pinned_exprs):
+            if expr != pinned_expr:
+                errors.append(
+                    f"{rel}:{line}: this point declassifies `{expr}`, and the inventory in "
+                    f"tools/check_ct_markers.py pins `{pinned_expr}` here. A point aimed at "
+                    f"another object publishes something else: review it and update the "
+                    f"pin in the same commit."
+                )
     for kind, seen, pinned in (
-        ("declassification point", seen_decl, declassify),
+        (
+            "declassification point",
+            {rel: len(found) for rel, found in seen_decl.items()},
+            {rel: len(exprs) for rel, exprs in declassify.items()},
+        ),
         ("optimizer barrier", seen_barrier, barriers),
     ):
         for rel in sorted(set(seen) | set(pinned)):
@@ -404,8 +568,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  - {error}")
         return 1
     print(
-        f"constant-time markers: {sum(DECLASSIFY_SITES.values())} declassification "
-        f"points in {len(DECLASSIFY_SITES)} files, each after its value's last write "
+        f"constant-time markers: {sum(map(len, DECLASSIFY_SITES.values()))} declassification "
+        f"points in {len(DECLASSIFY_SITES)} files, each the pinned expression, after its "
+        f"value's last write "
         f"and argued; {sum(BARRIER_SITES.values())} optimizer barriers in "
         f"{len(BARRIER_SITES)} files."
     )

@@ -598,7 +598,8 @@ AMA_API ama_error_t ama_base64_decode(uint8_t *out, size_t out_cap,
  * not a given call wrote that far, so that depth is the stack the entry
  * point needs below it.  In an optimised build it runs from 1 KiB (Base64,
  * Ascon-Hash256) through 4 KiB (the AEADs, SHA-512, X25519) and 16 KiB
- * (Ed25519, the NIST curves, Argon2id's own frames) to 44 KiB for ML-KEM,
+ * (Ed25519, the NIST curves, Argon2id's own frames, the X25519 batch entry
+ * point, whose opt-in four-way kernel is deeper) to 44 KiB for ML-KEM,
  * 76 KiB for ML-DSA key generation and 172 KiB for ML-DSA signing.  A
  * thread that calls ML-DSA signing needs a stack larger than the 128 KiB
  * some C libraries give a thread by default; it needed more than that

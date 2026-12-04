@@ -1094,6 +1094,58 @@ class TestTheSlhDsaTaintTarget:
         assert "ama_nistp_ecdh" in _calls(driver)
         assert driver.index("TAINT(sk") < driver.index("ama_nistp_ecdh(")
 
+    def test_the_nistp_taint_driver_runs_all_three_curves(self, tool: ModuleType) -> None:
+        """Each curve has its own limb count, reduction and MULX kernels.
+
+        The driver ran P-256 alone while CONSTANT_TIME_VERIFICATION.md
+        credited it with P-384 and P-521.  Measured 2026-12-04 with a
+        key-dependent branch planted in nistp_mont_mul for six limbs only,
+        then nine only: the P-256 driver passed both libraries, this one
+        fails both.
+        """
+        driver = _strip_c_comments(tool._TAINT_DRIVERS["nistp-ecdsa"])
+        runs = re.findall(r"run_curve\((AMA_NIST_CURVE_P\d+), (\d+), (\d+)\)", driver)
+        assert runs == [
+            ("AMA_NIST_CURVE_P256", "32", "32"),
+            ("AMA_NIST_CURVE_P384", "48", "48"),
+            ("AMA_NIST_CURVE_P521", "66", "64"),
+        ]
+        body = driver[driver.index("static int run_curve(") : driver.index("int main(void)")]
+        assert "TAINT(sk, n);" in body
+        for call in (
+            "ama_nistp_pubkey_from_privkey(curve, sk, pk)",
+            "ama_nistp_ecdsa_sign_raw(curve, digest, digest_len, sk, sig)",
+            "ama_nistp_ecdh(curve, sk, peer_pk, shared)",
+        ):
+            assert body.index("TAINT(sk, n);") < body.index(call), call
+        # The shared secret and the private key stay tainted to the end.
+        assert set(re.findall(r"UNTAINT\(([^,]+),", body)) == {"&rc", "sig"}
+
+    def test_the_ml_dsa_taint_driver_runs_every_parameter_set_and_both_signers(
+        self, tool: ModuleType
+    ) -> None:
+        """eta, gamma1, gamma2 and (k, l) select different code per set.
+
+        The driver ran ML-DSA-65's deterministic signer alone.  Measured
+        2026-12-04 with a branch on a secret coefficient planted in
+        dil_polyeta_pack's eta = 2 arm for k = 4 only, then k = 8 only: the
+        ML-DSA-65 driver passed both libraries, this one fails both.  The
+        hedged signer (FIPS 204 sec. 3.4) is what the approved-mode API calls.
+        """
+        driver = _strip_c_comments(tool._TAINT_DRIVERS["ml-dsa-sign"])
+        sets = re.findall(r"run_set\((AMA_ML_DSA_\d+),", driver)
+        assert sets == ["AMA_ML_DSA_44", "AMA_ML_DSA_65", "AMA_ML_DSA_87"]
+        body = driver[driver.index("static int run_set(") : driver.index("int main(void)")]
+        order = [
+            body.index("TAINT(xi, sizeof xi);"),
+            body.index("ama_ml_dsa_keypair_from_seed(ps, xi, pk, sk)"),
+            body.index("ama_ml_dsa_sign_ctx(ps, sig, &len"),
+            body.index("ama_ml_dsa_sign_hedged(ps, sig, &len"),
+        ]
+        assert order == sorted(order)
+        # The secret key is never untainted: only what FIPS 204 publishes.
+        assert set(re.findall(r"UNTAINT\(([^,]+),", body)) == {"&rc", "pk", "sig"}
+
 
 #: A spelled-out or numeric count, as prose states one ("the other thirteen").
 _PROFILE = """\
@@ -1265,6 +1317,127 @@ class TestTheKernelATargetNamesMustHaveRun:
         replays.clear()
         argv[argv.index("aead-bulk")] = "x25519"
         assert tool.main(argv) == 0 and not replays
+
+    @pytest.mark.parametrize(
+        ("target", "executed", "refused"),
+        [
+            ("x25519", {"main", "ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"}, None),
+            # The portable ladder: what ran before the flag existed.
+            ("x25519", {"main", "fe64_mul_purec_wrapper"}, "did not execute"),
+            ("x25519", {"main", "ama_x25519_fe64_mul_mulx"}, "ama_x25519_fe64_sq_mulx"),
+            ("x25519", None, "could not be read"),
+            ("nistp-ecdsa", {"main", "ama_nistp_mont_mul4_mulx"}, None),
+            ("nistp-ecdsa", {"main", "nistp_mont_mul"}, "ama_nistp_mont_mul4_mulx"),
+            # A target with no MULX kernel cannot be "measured under ADX".
+            ("kyber-decaps", {"main"}, "names none in _ASSUME_ADX_KERNELS"),
+        ],
+    )
+    def test_assume_adx_is_held_to_the_mulx_kernels(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        target: str,
+        executed: Optional[set[str]],
+        refused: Optional[str],
+    ) -> None:
+        """The library confirming AMA_TESTING_ASSUME_ADX=1 says what CPUID
+        reported, not which code ran.  Under the flag a run must have executed
+        the MULX+ADX kernels its target names, or it measured the portable
+        path it was meant to replace."""
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        monkeypatch.setattr(tool, "_DISPATCH_ONLY", None)
+        monkeypatch.setattr(tool, "_ASSUME_ADX", True)
+        assert tool.needs_function_record(target)
+        verdict = tool._kernels_refusal(target, executed)
+        if refused is None:
+            assert verdict is None
+        else:
+            assert verdict is not None and refused in verdict
+        # Without the flag none of these targets is asked which kernel ran.
+        monkeypatch.setattr(tool, "_ASSUME_ADX", False)
+        assert not tool.needs_function_record(target)
+        assert tool._kernels_refusal(target, executed) is None
+
+    def test_every_assume_adx_row_names_a_target_and_functions_of_the_tree(
+        self, tool: ModuleType
+    ) -> None:
+        sources = "\n".join(
+            path.read_text(encoding="utf-8") for path in (REPO_ROOT / "src" / "c").rglob("*.c")
+        )
+        for target, kernels in tool._ASSUME_ADX_KERNELS.items():
+            assert target in tool._DRIVERS and target in tool._TAINT_DRIVERS, target
+            assert kernels, target
+            for kernel in kernels:
+                assert re.search(rf"^void {kernel}\(", sources, re.M), kernel
+        # Every --assume-adx run of this tool the workflow makes has a row:
+        # one without would be INCONCLUSIVE in CI.
+        workflow = (REPO_ROOT / ".github" / "workflows" / "dudect.yml").read_text(encoding="utf-8")
+        flagged: set[str] = set()
+        for loop in re.finditer(r"for target in ([^;]*); do\n(.*?)\n\s*done\b", workflow, re.S):
+            body = loop.group(2).replace("\\\n", " ")
+            if "check_ghash_constant_time.py" in body and "--assume-adx" in body:
+                flagged.update(loop.group(1).split())
+        for line in workflow.replace("\\\n", " ").splitlines():
+            if "check_ghash_constant_time.py" in line and "--assume-adx" in line:
+                named = re.search(r"--target ([a-z0-9-]+)", line)
+                if named:
+                    flagged.add(named.group(1))
+        assert flagged == set(tool._ASSUME_ADX_KERNELS), flagged
+
+    @pytest.mark.parametrize("taint", [False, True], ids=["count", "taint"])
+    @pytest.mark.parametrize(("ran", "expected"), [(True, 0), (False, 2)])
+    def test_both_lanes_refuse_an_assume_adx_run_that_missed_its_kernel(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        taint: bool,
+        ran: bool,
+        expected: int,
+    ) -> None:
+        """Through ``main``: the library has confirmed the flag in both runs.
+        The one whose function record holds no MULX kernel is INCONCLUSIVE."""
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        # main() assigns both; registering them here restores them afterwards.
+        monkeypatch.setattr(tool, "_ASSUME_ADX", False)
+        monkeypatch.setattr(tool, "_DISPATCH_ONLY", None)
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        monkeypatch.setattr(
+            tool, "_dispatch_wiring", lambda driver: [f"[AMA] {tool._ASSUME_ADX_HONOURED}"]
+        )
+        kernels = (
+            {"ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"}
+            if ran
+            else {"fe64_mul_purec_wrapper"}
+        )
+        counts: dict[str, Optional[dict[str, int]]] = {k: _m(5_000_000) for k in tool.KEY_CLASSES}
+
+        def _measured(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            calls = "".join(
+                f"cfn=({i}) {name}\ncalls=1 0\n1 1\n" for i, name in enumerate(sorted(kernels), 2)
+            )
+            (workdir / "callgrind.out").write_text(f"fn=(1) main\n1 1\n{calls}", encoding="utf-8")
+            return counts[key_class]
+
+        monkeypatch.setattr(tool, "_measure", _measured)
+        monkeypatch.setattr(tool, "taint_canary_reports", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "_run_taint", lambda *a, **k: (0, ""))
+        monkeypatch.setattr(tool, "_replay_functions", lambda driver, workdir: {"main"} | kernels)
+        argv = ["--lib", str(lib), "--include", str(tmp_path), "--target", "x25519"]
+        argv += ["--assume-adx"] + (["--taint"] if taint else [])
+        assert tool.main(argv) == expected
+        if not ran:
+            err = capsys.readouterr().err
+            assert "did not execute: ama_x25519_fe64_mul_mulx, ama_x25519_fe64_sq_mulx" in err
 
 
 _COUNT_WORD = (

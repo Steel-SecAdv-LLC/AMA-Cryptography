@@ -94,6 +94,18 @@
  * here says anything about a library MSVC built.  Elsewhere, and under a
  * sanitizer that moves locals off the real frame, it skips (77), as the
  * other residue probes do.
+ *
+ * UNDER EVERY KERNEL, NOT ONLY THE DEFAULT ONES.  A depth is a property of
+ * the code that ran, and which code runs is the dispatcher's choice.  Until
+ * 2026-12-04 this file ran once, under the default selection, and the opt-in
+ * four-way AVX2 X25519 ladder (AMA_DISPATCH_USE_X25519_AVX2=1) was never
+ * under it: ama_x25519_scalarmult_batch() wrote 11,280 bytes of stack there
+ * against a 4,096-byte wipe and returned with 3,457 of them not cleared
+ * (gcc 13.3 -O3, LTO; the first run of this file with the variable set).
+ * tests/c/CMakeLists.txt now registers it once more per AMA_DISPATCH_ONLY
+ * slot (ama_stack_sweep_cell), and the guard below refuses a pin the host
+ * did not honour, as it does for the known-answer sweep, so that a cell
+ * cannot pass by measuring the scalar path again.
  */
 #include "ama_cryptography.h"
 
@@ -118,6 +130,8 @@ int main(void) {
     return 77;
 }
 #else
+
+#include "kat_slot_guard.h"
 
 /* An entry point saves the callee-saved registers it uses, so what its
  * caller holds in them lands in its frame.  That is the caller's business
@@ -542,7 +556,7 @@ ROW(ama_chacha20poly1305_decrypt, scrub_depth_AEAD,
 ROW(ama_x25519_keypair, scrub_depth_X25519, NOPREP, ama_x25519_keypair(g_x_pk, g_x_sk))
 ROW(ama_x25519_key_exchange, scrub_depth_X25519, NOPREP,
     ama_x25519_key_exchange(g_out, g_x_sk, g_x_pk2))
-ROW(ama_x25519_scalarmult_batch, scrub_depth_X25519, NOPREP,
+ROW(ama_x25519_scalarmult_batch, scrub_depth_X25519_BATCH, NOPREP,
     ama_x25519_scalarmult_batch(g_bo, (const uint8_t (*)[32])g_bs, (const uint8_t (*)[32])g_bp,
                                 4))
 
@@ -862,6 +876,7 @@ static void all_rows(void) {
 }
 
 int main(void) {
+    KAT_SLOT_GUARD_OR_EXIT();
     scrub_scan_t s;
     long differ = 0;
 

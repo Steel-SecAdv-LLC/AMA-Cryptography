@@ -396,6 +396,12 @@ endif()
 # (test_stack_wipe_coverage.c).  The test archive, because the wipe's parts
 # are not exported from the shared library.
 add_ama_residue_probe(test_stack_wipe_coverage test_stack_wipe_coverage.c ama_cryptography_test)
+# The same wipe on a stack too small for it: it faults on the guard page and
+# has written nothing beyond it (test_stack_wipe_guard.c).  Linux, x86-64 and
+# AArch64; every other target skips (77).
+add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c ama_cryptography_test)
+find_package(Threads REQUIRED)
+target_link_libraries(test_stack_wipe_guard Threads::Threads)
 
 # The two in-house Ed25519 instantiations (fe51 and fe64-mulx) must be
 # byte-identical.  Drives both through the public API under
@@ -1279,6 +1285,50 @@ ama_kat_sweep_cell(sha3-sve2 test_kat 0 "")
 ama_kat_sweep_cell(kyber-sve2 test_kat 0 "")
 ama_kat_sweep_cell(kyber-sve2 test_ml_kem_acvp_encaps 0 "")
 ama_kat_sweep_cell(dilithium-ntt-sve2 test_kat 0 "")
+
+# --- the stack every kernel leaves (INVARIANT-6) ------------------------------
+# test_stack_scrub once more under each pin: a wipe depth is a property of the
+# code that ran, and the plain test_stack_scrub run sees only the kernels the
+# default selection picks.  The opt-in X25519 ladder is the case that showed
+# it (test_stack_scrub.c, UNDER EVERY KERNEL).  Same mandate and same guard
+# as the known-answer cells, so a pin the host must honour and does not is
+# red, and one it cannot honour is a skip and not a second scalar run.
+# tests/test_stack_scrub_surface.py holds these cells to the dispatcher's
+# inventory.
+function(ama_stack_sweep_cell slot required extra_env)
+    set(_name "stack_sweep__${slot}")
+    add_test(NAME ${_name} COMMAND test_stack_scrub)
+    set(_env "AMA_DISPATCH_ONLY=${slot};AMA_DISPATCH_NO_AUTOTUNE=1")
+    if(required AND AMA_KAT_SWEEP_STRICT)
+        list(APPEND _env "AMA_KAT_SWEEP_REQUIRED=1")
+    endif()
+    if(extra_env)
+        list(APPEND _env "${extra_env}")
+    endif()
+    set_tests_properties(${_name} PROPERTIES
+        SKIP_RETURN_CODE 77
+        LABELS "stack-sweep"
+        ENVIRONMENT "${_env}")
+endfunction()
+
+ama_stack_sweep_cell(sha3-avx512x4 0 "")
+ama_stack_sweep_cell(sha3-avx2x4 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(aes-gcm-aesni ${_ama_req_aesni} "")
+ama_stack_sweep_cell(aes-gcm-vaes 0 "")
+ama_stack_sweep_cell(kyber-ntt-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(dilithium-ntt-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(chacha20-avx2x8 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(argon2-g-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(x25519-avx2 ${_ama_req_avx2} "AMA_DISPATCH_USE_X25519_AVX2=1")
+ama_stack_sweep_cell(aes-gcm-neon ${_ama_req_neon_crypto} "")
+ama_stack_sweep_cell(chacha20-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(sha3-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(kyber-ntt-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(dilithium-ntt-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(argon2-g-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(kyber-sve2 0 "")
+ama_stack_sweep_cell(sha3-sve2 0 "")
+ama_stack_sweep_cell(dilithium-ntt-sve2 0 "")
 
 # --- negative controls -------------------------------------------------------
 # A slot this build cannot honour, through a guarded executable.  With the

@@ -921,7 +921,7 @@ AMA_API ama_error_t ama_x25519_scalarmult_batch(
     size_t count
 ) {
     ama_error_t rc = ama_x25519_scalarmult_batch_body(out, scalars, points, count);
-    AMA_STACK_WIPE_BELOW(AMA_SCRUB_X25519_BYTES);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_X25519_BATCH_BYTES);
     return rc;
 }
 

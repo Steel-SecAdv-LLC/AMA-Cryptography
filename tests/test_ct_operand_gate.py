@@ -314,6 +314,38 @@ static_probe:
 """
 
 
+_KECCAK_KERNEL = """
+        .globl ama_keccak_f1600_x4_avx512
+ama_keccak_f1600_x4_avx512:
+        endbr64
+        vmovdqa64 ymm16, YMMWORD PTR [rdi]
+        vpternlogq ymm0, ymm1, ymm2, 0xd2
+        vprolq  ymm0, ymm0, 1
+        ret
+"""
+
+_KECCAK_STUB = """
+        .globl ama_keccak_f1600_x4_avx512
+ama_keccak_f1600_x4_avx512:
+        endbr64
+        sub     rsp, 8
+        xor     eax, eax
+        call    abort
+"""
+
+_VAES_KERNEL = """
+        .globl ama_aes256_gcm_encrypt_vaes_avx2
+ama_aes256_gcm_encrypt_vaes_avx2:
+        vaesenc ymm0, ymm0, ymm1
+        vaesenclast ymm0, ymm0, ymm2
+        ret
+        .globl ama_aes256_gcm_decrypt_vaes_avx2
+ama_aes256_gcm_decrypt_vaes_avx2:
+        vaesenc ymm0, ymm0, ymm1
+        ret
+"""
+
+
 @pytest.mark.skipif(
     platform.machine().lower() not in ("x86_64", "amd64") or not shutil.which("as"),
     reason="assembles an x86-64 probe with GNU as",
@@ -351,6 +383,116 @@ class TestStaticListing:
             ["--static", "--lib", str(archive), "--member", "ama_sha3_x4_avx512.c.o"]
         )
         assert status == 2
+
+    @staticmethod
+    def _archive(tmp_path: Path, members: dict[str, str]) -> Path:
+        archive = tmp_path / "lib.a"
+        for name, body in members.items():
+            src = tmp_path / (name + ".s")
+            src.write_text(".intel_syntax noprefix\n.text\n" + body, encoding="utf-8")
+            subprocess.run(["as", "-o", str(tmp_path / name), str(src)], check=True)
+        subprocess.run(["ar", "rcs", str(archive), *members], cwd=tmp_path, check=True)
+        return archive
+
+    @pytest.mark.parametrize(
+        ("keccak", "expected", "said"),
+        [
+            # The kernel: its entry point, written with VPTERNLOGQ.
+            (_KECCAK_KERNEL, 0, "holds ama_keccak_f1600_x4_avx512"),
+            # What the source compiles to without -mavx512f -mavx512vl: the
+            # same symbol over a call to abort, every instruction listed.
+            (_KECCAK_STUB, 2, "this is the stub"),
+            # The symbol under another name, and nothing at all.
+            (_KECCAK_KERNEL.replace("ama_keccak_f1600_x4_avx512", "other"), 2, "not defined"),
+            ("", 2, "not defined"),
+        ],
+        ids=["kernel", "stub", "renamed", "empty"],
+    )
+    def test_a_member_must_hold_the_kernel_it_is_listed_for(
+        self,
+        gate: ModuleType,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        keccak: str,
+        expected: int,
+        said: str,
+    ) -> None:
+        """A listing judges what is there.  Beside a VAES member that holds
+        its kernel, a Keccak member that is empty, or the abort stub, used to
+        pass on the combined instruction count."""
+        archive = self._archive(
+            tmp_path,
+            {"ama_sha3_x4_avx512.c.o": keccak, "ama_aes_gcm_vaes_avx2.c.o": _VAES_KERNEL},
+        )
+        status = gate.main(
+            [
+                "--static",
+                "--lib",
+                str(archive),
+                "--member",
+                "ama_sha3_x4_avx512.c.o",
+                "--member",
+                "ama_aes_gcm_vaes_avx2.c.o",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert status == expected, captured
+        assert said in captured.out + captured.err
+        assert "holds ama_aes256_gcm_encrypt_vaes_avx2" in captured.out
+
+    def test_a_member_with_no_row_is_inconclusive(
+        self, gate: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        archive = self._archive(tmp_path, {"unregistered.c.o": _KECCAK_KERNEL})
+        assert gate.main(["--static", "--lib", str(archive), "--member", "unregistered.c.o"]) == 2
+        assert "STATIC_MEMBERS has no row" in capsys.readouterr().err
+
+
+class TestStaticMembers:
+    """The per-member rule itself, and the table against the tree."""
+
+    def test_the_refusals(self, gate: ModuleType) -> None:
+        refusal = gate.static_refusal
+        kernel = {"ama_keccak_f1600_sve2": 3}
+        sve = ["ld1d    z0.d, p0/z, [x0]", "eor3    z0.d, z0.d, z1.d, z2.d", "ret"]
+        assert refusal("ama_sha3_sve2.c.o", kernel, sve) is None
+        # Defined, and not one SVE instruction in it.
+        assert "this is the stub" in refusal("ama_sha3_sve2.c.o", kernel, ["mov x0, x1", "ret"])
+        # A label with no code under it is not a definition.
+        assert "not defined" in refusal("ama_sha3_sve2.c.o", {"ama_keccak_f1600_sve2": 0}, sve)
+        assert "not defined" in refusal("ama_sha3_sve2.c.o", {"other": 3}, sve)
+        # A placeholder holds nothing; one that gained code is no placeholder.
+        assert refusal("ama_argon2_sve2.c.o", {}, []) is None
+        gained = refusal("ama_argon2_sve2.c.o", {"ama_argon2_g_sve2": 3}, sve)
+        assert "placeholder" in gained and "ama_argon2_g_sve2" in gained
+        assert "no row" in refusal("ama_new_sve2.c.o", kernel, sve)
+
+    def test_every_row_names_the_functions_its_source_defines(self, gate: ModuleType) -> None:
+        """A row is a statement about a source file, so it is held to it: the
+        kernels are exactly the functions the file defines with external
+        linkage, and a placeholder row is a file that defines none."""
+        definition = re.compile(r"^(?!static\b)[A-Za-z_][\w \t\*]*?\b(ama_\w+)\s*\(", re.M)
+        sources = {path.name: path for path in (REPO_ROOT / "src" / "c").rglob("*.c")}
+        for member, row in gate.STATIC_MEMBERS.items():
+            source = sources[member.removesuffix(".o")]
+            defined = set(definition.findall(source.read_text(encoding="utf-8")))
+            assert set(row.kernels) == defined, (member, sorted(defined))
+            assert bool(row.witness) == bool(row.kernels), member
+        placeholders = {m for m, row in gate.STATIC_MEMBERS.items() if not row.kernels}
+        assert placeholders == {
+            "ama_sphincs_sve2.c.o",
+            "ama_aes_gcm_sve2.c.o",
+            "ama_ed25519_sve2.c.o",
+            "ama_chacha20poly1305_sve2.c.o",
+            "ama_argon2_sve2.c.o",
+        }
+
+    @pytest.mark.parametrize("name", ["secret-operand-check", "secret-operand-check-arm64"])
+    def test_every_member_the_workflow_lists_has_a_row(self, gate: ModuleType, name: str) -> None:
+        runs = "\n".join(step.get("run", "") for step in _job(name)["steps"])
+        listed = set(re.findall(r"--member (\S+)", runs))
+        assert listed, name
+        assert listed <= set(gate.STATIC_MEMBERS), sorted(listed - set(gate.STATIC_MEMBERS))
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +651,39 @@ class TestVerdict:
         assert gate.outcome(branch, 0, False)[0] == 0
         assert gate.outcome(branch, 3, False)[0] == 1
         assert gate.outcome(branch, 3, True)[0] == 1
+        # A Memcheck run that was made and reported fails the run whether or
+        # not the operand tool labelled a site for it: for an operand-only
+        # target that run is the only branch and address check there is.
+        assert gate.outcome(listed, 0, False)[0] == 0
+        assert gate.outcome(listed, 2, False)[0] == 1
+        assert gate.outcome(listed, 2, True)[0] == 1
+
+    def test_the_adjudication_keeps_the_taint_lanes_count(
+        self, gate: ModuleType, ghash: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A secret used as an indirect call target is worded "Use of
+        uninitialised value", not "Conditional jump or move".  The
+        adjudication used to recount only the second shape and read a log
+        holding the first as 0 reports."""
+        log = (
+            "==7== Use of uninitialised value of size 8\n"
+            "==7==    at 0x127900: ama_argon2id_core (in driver)\n"
+        )
+        monkeypatch.setattr(ghash, "_run_taint", lambda driver, workdir: (1, log))
+        assert gate.adjudicate(ghash, tmp_path / "driver", tmp_path) == (1, log)
+        monkeypatch.setattr(ghash, "_run_taint", lambda driver, workdir: None)
+        assert gate.adjudicate(ghash, tmp_path / "driver", tmp_path) is None
+
+    def test_memcheck_is_asked_exactly_when_a_site_is_branch_only(self, gate: ModuleType) -> None:
+        """A branch-only label is a question; no label, no run.
+
+        An unconditional run for the operand-only target was tried and
+        withdrawn the same day: on the shipped shared object, where
+        AMA_CT_DECLASSIFY is a no-op, Memcheck reports Argon2id's reference
+        index as RFC 9106 defines it (4 reports), and this gate runs there.
+        """
+        assert not gate.memcheck_is_due(0)
+        assert gate.memcheck_is_due(1)
 
     def test_a_missing_library_is_inconclusive(self, gate: ModuleType, tmp_path: Path) -> None:
         assert gate.main(["--lib", str(tmp_path / "absent.a"), "--target", "x25519"]) == 2
@@ -627,7 +802,11 @@ class TestStaticListingAArch64:
         assert counts["MOVK"] == 7
 
     def test_the_archive_is_listed_against_its_own_architecture(
-        self, gate: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        gate: ModuleType,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """--static reads the ISA from the members, not from the host: the
         same command lists an AArch64 archive on an x86-64 host that has the
@@ -641,6 +820,11 @@ class TestStaticListingAArch64:
         src.write_text(_A64_STATIC_PROBE, encoding="utf-8")
         subprocess.run([compiler, "-c", "-o", str(obj), str(src)], check=True)
         subprocess.run(["ar", "rcs", str(archive), str(obj)], check=True)
+        monkeypatch.setitem(
+            gate.STATIC_MEMBERS,
+            "probe.o",
+            gate.StaticMember(("admitted", "refused"), gate._SVE_Z_REGISTER),
+        )
         assert gate.main(["--static", "--lib", str(archive), "--member", "probe.o"]) == 1
         out = capsys.readouterr().out
         assert "(aarch64)" in out and "9 instruction(s) are neither" in out
@@ -648,6 +832,42 @@ class TestStaticListingAArch64:
         junk.write_bytes(b"not an object")
         subprocess.run(["ar", "rcs", str(tmp_path / "junk.a"), str(junk)], check=True)
         assert gate.main(["--static", "--lib", str(tmp_path / "junk.a"), "--member", "junk.o"]) == 2
+
+    def test_a_placeholder_member_passes_empty_and_not_once_it_holds_code(
+        self, gate: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Five SVE2 files hold no kernel yet.  Beside a member that holds
+        its kernel, the empty object such a file compiles to is admitted AS a
+        placeholder; the same member holding code is not, so a kernel that
+        arrives there cannot be listed without being named."""
+        compiler = _aarch64_cc()
+        if compiler is None or gate.objdump_for("aarch64") is None:
+            pytest.skip("no AArch64 compiler and disassembler on this host")
+        kernel = (
+            ".arch armv9-a+sve2\n.text\n.globl ama_keccak_f1600_sve2\n"
+            ".type ama_keccak_f1600_sve2, %function\nama_keccak_f1600_sve2:\n"
+            "        ld1d    z0.d, p0/z, [x0]\n        eor     z0.d, z0.d, z1.d\n        ret\n"
+        )
+        gained = kernel.replace("ama_keccak_f1600_sve2", "ama_argon2_g_sve2")
+
+        def run(placeholder: str) -> int:
+            members = {"ama_sha3_sve2.c.o": kernel, "ama_argon2_sve2.c.o": placeholder}
+            for name, body in members.items():
+                src = tmp_path / (name + ".s")
+                src.write_text(body, encoding="utf-8")
+                subprocess.run([compiler, "-c", "-o", str(tmp_path / name), str(src)], check=True)
+            archive = tmp_path / "lib.a"
+            archive.unlink(missing_ok=True)
+            subprocess.run(["ar", "rcs", str(archive), *members], cwd=tmp_path, check=True)
+            argv = ["--static", "--lib", str(archive)]
+            for name in members:
+                argv += ["--member", name]
+            return int(gate.main(argv))
+
+        assert run("        .text\n") == 0
+        assert "ama_argon2_sve2.c.o: placeholder, no instruction" in capsys.readouterr().out
+        assert run(gained) == 2
+        assert "recorded as a placeholder" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1217,78 @@ def test_a_secret_branch_fails_through_the_memcheck_adjudication(
     status, reason = gate.outcome(branches_alone, memcheck[0], inventory=False)
     assert status == 1 and "Memcheck" in reason, reason
     assert gate.outcome(branches_alone, None, inventory=False)[0] == 2
+
+
+_INDIRECT_PROBE = r"""
+#include <stdint.h>
+#include <valgrind/memcheck.h>
+static __attribute__((noinline)) uint64_t t_zero(uint64_t x) { return x + 1u; }
+static __attribute__((noinline)) uint64_t t_one(uint64_t x) { return x ^ 5u; }
+/* No conditional anywhere: the secret bit is turned into one of two function
+ * addresses arithmetically, and the only thing it decides is where `call`
+ * goes. */
+__attribute__((noinline)) uint64_t h_indirect(uint64_t secret, uint64_t x) {
+    uintptr_t a = (uintptr_t)t_zero, b = (uintptr_t)t_one;
+    uintptr_t mask = (uintptr_t)0 - (uintptr_t)(secret & 1u);
+    uint64_t (*volatile target)(uint64_t) = (uint64_t (*)(uint64_t))(a ^ ((a ^ b) & mask));
+    return target(x);
+}
+int main(void) {
+    volatile uint64_t seed = 12345;
+    uint64_t secret = seed;
+    VALGRIND_MAKE_MEM_UNDEFINED(&secret, sizeof secret);
+    volatile uint64_t r = h_indirect(secret, 7);
+    (void)r;
+    return 0;
+}
+"""
+
+
+@pytest.mark.requires_memcheck
+@pytest.mark.requires_host_isa("x86-64")
+@pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="the probe's expectations are written for the x86-64 lifting",
+)
+def test_a_secret_indirect_call_fails_through_the_memcheck_adjudication(
+    gate: ModuleType, ghash: ModuleType, tmp_path: Path
+) -> None:
+    """The probe calls through a pointer selected by the secret and branches
+    on nothing.  The operand tool labels the call branch-only; Memcheck
+    reports it as a use of an uninitialised value and makes no "Conditional
+    jump" report at all, which is the shape the adjudication once counted
+    alone.  The gate's own count must see it, and the outcome is a failure."""
+    if not shutil.which("valgrind") or not Path("/usr/include/valgrind/memcheck.h").is_file():
+        pytest.skip("valgrind or its headers are not installed")
+    stage = gate.build_tool("x86_64", tmp_path / "cache")
+    src = tmp_path / "indirect.c"
+    exe = tmp_path / "indirect"
+    src.write_text(_INDIRECT_PROBE, encoding="utf-8")
+    subprocess.run(["gcc", "-O2", "-g", str(src), "-o", str(exe)], check=True)
+    text = gate.run_tool(stage, exe, {"PATH": "/usr/bin:/bin"}, tmp_path)
+    assert text is not None
+    allowed, _ = gate.load_allowlist("x86_64")
+    verdict = gate.classify(
+        gate.parse_report(text),
+        "x86_64",
+        allowed,
+        gate.derive_x86_spellings(allowed, tmp_path),
+        set(),
+    )
+    assert not verdict.class_violations, verdict.class_violations
+    branch_only = [v for v in verdict.unlisted if gate.is_branch_only(v[0].classes)]
+    # One site, the transfer itself: `call rax`, or `jmp rax` where the
+    # compiler made it a tail call.
+    assert [v[0].symbol.split("+", 1)[0] for v in branch_only] == ["h_indirect"], branch_only
+    assert branch_only[0][1] in ("CALL", "JMP"), branch_only
+    assert gate.memcheck_is_due(len(branch_only))
+    memcheck = gate.adjudicate(ghash, exe, tmp_path)
+    assert memcheck is not None
+    assert "Conditional jump or move" not in memcheck[1], memcheck[1]
+    assert "Use of uninitialised value" in memcheck[1], memcheck[1]
+    assert memcheck[0] > 0, memcheck
+    status, reason = gate.outcome(verdict, memcheck[0], inventory=False)
+    assert status == 1 and "Memcheck" in reason, reason
 
 
 # ---------------------------------------------------------------------------

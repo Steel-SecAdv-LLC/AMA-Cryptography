@@ -153,20 +153,40 @@ static void *(*const volatile ama_stack_wipe_memset)(void *, int, size_t) = mems
  * compiler targeting it pushes the caller's %rdi first (measured, MinGW gcc
  * 13.2: `push %rdi` directly under the return address); the cap, which runs
  * after, clears that word with the rest.  The direction flag is clear at
- * every function boundary under both conventions. */
-#define AMA_STACK_WIPE_ZERO(frame)                                                \
-    __asm__ __volatile__("mov %0, %%rdi\n\tmov %1, %%rcx\n\txor %%eax, %%eax\n\t" \
-                         "rep stosq"                                              \
-                         :                                                        \
+ * every function boundary under both conventions.
+ *
+ * TOP DOWN FIRST.  The wide store runs upward from the frame's lowest byte,
+ * and the frame is as deep as the family's whole depth: on a stack too small
+ * for it, that lowest byte is past the guard page, in whatever is mapped
+ * below.  A compiler that probes large frames (-fstack-clash-protection,
+ * which Ubuntu's gcc turns on and neither clang 18 nor a stock gcc does)
+ * faults on the guard before this statement is reached; without it the
+ * store zeroed the neighbouring mapping up to the guard and faulted only
+ * then (measured 2026-12-04, clang 18.1 -O3, a 16 KiB thread stack 8,000
+ * bytes deep and ama_stack_wipe_frame_16384: 8,384 bytes of the mapping
+ * below zeroed before SIGSEGV).  So both assembly forms first write one
+ * zero word per 4,096 bytes from the top of the frame down, which no page
+ * size is smaller than, and the first of those to leave the stack lands on
+ * its guard.  tests/c/test_stack_wipe_guard.c holds that. */
+#define AMA_STACK_WIPE_ZERO(frame)                                                 \
+    __asm__ __volatile__("lea -8(%0,%1,8), %%rdi\n"                                \
+                         "1:\tmovq $0, (%%rdi)\n\tsub $4096, %%rdi\n"             \
+                         "\tcmp %0, %%rdi\n\tjae 1b\n"                            \
+                         "\tmov %0, %%rdi\n\tmov %1, %%rcx\n\txor %%eax, %%eax\n" \
+                         "\trep stosq"                                             \
+                         :                                                         \
                          : "r"((void *)(frame)), "r"((size_t)(sizeof(frame) / 8u)) \
                          : "rdi", "rcx", "rax", "cc", "memory")
 #elif defined(__aarch64__) && !defined(__ILP32__)
 /* x9 and x10 are call-clobbered temporaries on AAPCS64 and on Darwin. */
 #define AMA_STACK_WIPE_ZERO(frame)                                             \
-    __asm__ __volatile__("mov x9, %0\n\tmov x10, %1\n"                         \
-                         "1:\tstp xzr, xzr, [x9]\n\tstp xzr, xzr, [x9, #16]\n" \
+    __asm__ __volatile__("add x9, %0, %1\n"                                    \
+                         "1:\tstr xzr, [x9, #-8]\n\tsub x9, x9, #4096\n"       \
+                         "\tcmp x9, %0\n\tb.hi 1b\n"                          \
+                         "\tmov x9, %0\n\tmov x10, %1\n"                      \
+                         "2:\tstp xzr, xzr, [x9]\n\tstp xzr, xzr, [x9, #16]\n" \
                          "\tstp xzr, xzr, [x9, #32]\n\tstp xzr, xzr, [x9, #48]\n" \
-                         "\tadd x9, x9, #64\n\tsubs x10, x10, #64\n\tb.ne 1b" \
+                         "\tadd x9, x9, #64\n\tsubs x10, x10, #64\n\tb.ne 2b" \
                          :                                                     \
                          : "r"((void *)(frame)), "r"((size_t)sizeof(frame))    \
                          : "x9", "x10", "cc", "memory")

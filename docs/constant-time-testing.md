@@ -293,6 +293,13 @@ On its first run over the tree the gate reported, and the tree then removed:
   address and its nibble select read as key-dependent too.  Both values are
   now declassified exactly as on the key-derivation and signing paths, and
   the driver reports none.
+- nothing, in P-384 and P-521: the `nistp-ecdsa` driver ran P-256 alone
+  until 2026-12-04, while each curve has its own limb count, reduction and
+  MULX kernels.  It now runs key derivation, two raw signatures and ECDH on
+  all three, and the first runs of the other two reported nothing.  That the
+  old driver could not have (a key-dependent branch planted in
+  `nistp_mont_mul` for six limbs only, then nine only, passed it and fails
+  this one) is the measurement the extension rests on.
 
 The branches that remain on secret-derived values are in ECDSA, ECDH and
 SLH-DSA signing, on values the function returns.  In SLH-DSA they are the
@@ -508,6 +515,13 @@ cured at source and pinned by the drivers that found them
   3.6.1 note 3: signing's timing leakage is information about the message,
   not the private key) and each RejBoundedPoly accept bit (the accept pattern
   of uniform nibbles carries no information about any accepted coefficient).
+  The driver runs ML-DSA-44, -65 and -87, each through the deterministic
+  signer and the hedged one (FIPS 204 sec. 3.4); until 2026-12-04 it ran
+  ML-DSA-65's deterministic signer alone, which never enters the eta = 2
+  packing and sampling arms the other two sets use.  The first runs of the
+  added sets and signer reported nothing; a branch on a secret coefficient
+  planted in `dil_polyeta_pack`'s eta = 2 arm, for k = 4 only and then k = 8
+  only, passed the old driver and fails this one.
 * **ML-KEM key generation** (`ml-kem-keygen`): rho, the encapsulation key's
   trailing field, declassified before SampleNTT.
 * **FROST** (`frost-sign`): the zero-scalar, consumed-nonce and

@@ -35,13 +35,25 @@ holds each such claim to a measurement:
 What counts as a claim
 ----------------------
 A sentence containing "constant time" or "constant-time" in which the phrase
-is not negated (a "not", "non-", "no", "never", "nor" or "without" within the
-few words before it, or "withdrawn" anywhere in the sentence) and does not
-name an instrument ("constant-time gate", "... harness", "... path", and so
-on, :data:`_META_AFTER`).  Section banners -- comments drawn with a row of
+is not negated and does not name an instrument ("constant-time gate", "...
+harness", "... path", and so on, :data:`_META_AFTER`), and which does not say
+the claim was "withdrawn".  Section banners -- comments drawn with a row of
 ``=`` -- are headings over many declarations and claim nothing on their own.
-The rule is mechanical on purpose: a reworded claim either still reads as one
-and needs a measurement, or reads as a negation, which states the opposite.
+
+The phrase is negated only when a negator GOVERNS it: "non-" directly before
+it, or the nearest "not", "no", "never", "nor" or "without" before it with
+nothing in between but words that carry a negation to its object ("is not
+guaranteed to be constant-time", "without a constant-time ...",
+:data:`_BRIDGE`).  Punctuation, a conjunction or any other word ends the
+negator's clause.  Until 2026-12-04 a negator anywhere in the forty
+characters before the phrase exempted the sentence, so "Runs with no
+secret-dependent branch, in constant time." and "Never branches on its input
+and is constant-time." -- two claims, each ARGUED by its negation -- were
+read as denials and needed no measurement.
+
+The rule is mechanical on purpose, and errs toward reading a claim: a
+reworded claim either still reads as one and needs a measurement, or is a
+plain negation, which states the opposite.
 
 What it does not establish
 --------------------------
@@ -145,8 +157,16 @@ WITHDRAWN: dict[str, str] = {
 }
 
 _PHRASE = re.compile(r"constant[- ]time", re.IGNORECASE)
-_NEG_BEFORE = re.compile(
-    r"(?:\b(?:not|non|no|never|nor|without)\b[^.;:]{0,40}|\bnon-)$", re.IGNORECASE
+_NEGATOR = re.compile(r"\b(?:not|non|no|never|nor|without)\b", re.IGNORECASE)
+_NON_PREFIX = re.compile(r"\bnon-$", re.IGNORECASE)
+#: Words that may stand between a negator and the phrase it negates.  Closed
+#: on purpose: with any other word in between ("no secret-dependent BRANCH,
+#: in constant time") the negator has an object of its own and the phrase is
+#: a claim.
+_BRIDGE = frozenset(
+    "a an the be been to in is are itself claimed guaranteed shown known proven said "
+    "documented measured required expected meant intended designed necessarily strictly "
+    "fully yet run runs running executed executing".split()
 )
 _WITHDRAWN = re.compile(r"\bwithdrawn\b", re.IGNORECASE)
 _META_AFTER = re.compile(
@@ -186,6 +206,20 @@ def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+(?=[A-Z*`(@])", flat) if s]
 
 
+def negated(before: str) -> bool:
+    """Whether the text before the phrase ends in a negator that governs it."""
+    if _NON_PREFIX.search(before):
+        return True
+    negators = list(_NEGATOR.finditer(before))
+    if not negators:
+        return False
+    between = before[negators[-1].end() :]
+    words = re.findall(r"[A-Za-z']+", between)
+    # Anything but bridge words and spaces -- a comma, a dash, a parenthesis,
+    # "and", a noun -- ends the negator's clause before the phrase.
+    return re.sub(r"[A-Za-z' ]", "", between) == "" and all(w.lower() in _BRIDGE for w in words)
+
+
 def sentence_claims(sentence: str) -> bool:
     """True when ``sentence`` claims constant time (see the module docstring)."""
     if _WITHDRAWN.search(sentence):
@@ -193,7 +227,7 @@ def sentence_claims(sentence: str) -> bool:
     for match in _PHRASE.finditer(sentence):
         if _META_AFTER.match(sentence[match.end() :]):
             continue
-        if _NEG_BEFORE.search(sentence[: match.start()]):
+        if negated(sentence[: match.start()]):
             continue
         return True
     return False

@@ -576,3 +576,121 @@ def test_an_inner_function_is_the_work_of_one_entry_point(exports: frozenset[str
             rf"AMA_SCRUBBED_BODY[^;{{}}]*\b{name}\(", text
         ), f"{name} must be free to be inlined into the library's own callers"
     assert len(inner) >= 25, len(inner)
+
+
+# ---------------------------------------------------------------------------
+# The harness runs under every kernel the dispatcher can select
+# ---------------------------------------------------------------------------
+HARNESS_CMAKE = REPO_ROOT / "tests" / "c" / "CMakeLists.txt"
+DISPATCH_C = C_ROOT / "dispatch" / "ama_dispatch.c"
+GUARD_TEST = REPO_ROOT / "tests" / "c" / "test_stack_wipe_guard.c"
+
+_STACK_CELL_RE = re.compile(
+    r"^ama_stack_sweep_cell\((?P<slot>\S+)\s+(?P<required>\S+)\s+\"(?P<extra>[^\"]*)\"\)", re.M
+)
+_KAT_CELL_RE = re.compile(
+    r"^ama_kat_sweep_cell\((?P<slot>\S+)\s+\S+\s+(?P<required>\S+)\s+\"(?P<extra>[^\"]*)\"\)", re.M
+)
+
+
+def _dispatch_slots() -> set[str]:
+    body = re.search(
+        r"AMA_DISPATCH_ONLY_SLOTS\[\]\s*=\s*\{(.*?)\};",
+        DISPATCH_C.read_text(encoding="utf-8"),
+        re.S,
+    )
+    assert body is not None, "AMA_DISPATCH_ONLY_SLOTS not found"
+    return set(re.findall(r'"([^"]+)"', body.group(1)))
+
+
+def test_the_harness_runs_under_every_dispatch_pin() -> None:
+    """A wipe depth is a property of the code that ran.
+
+    The plain ``test_stack_scrub`` run sees the kernels the default selection
+    picks.  The opt-in four-way X25519 ladder is not one of them, and it left
+    3,457 bytes of ``ama_x25519_scalarmult_batch``'s stack uncleared with
+    every lane green (2026-12-04).  One cell per slot the dispatcher can be
+    pinned to, so a new kernel cannot arrive without one.
+    """
+    cells = [
+        m.groupdict() for m in _STACK_CELL_RE.finditer(HARNESS_CMAKE.read_text(encoding="utf-8"))
+    ]
+    slots = [c["slot"] for c in cells]
+    assert len(slots) == len(set(slots)), "a slot has two stack cells"
+    inventory = _dispatch_slots()
+    assert set(slots) == inventory, (
+        f"slots with no stack cell: {sorted(inventory - set(slots))}; "
+        f"cells naming no slot: {sorted(set(slots) - inventory)}"
+    )
+
+
+def test_a_stack_cell_is_mandated_wherever_its_kat_cell_is() -> None:
+    """A cell that may skip where the host must honour the pin measures nothing.
+
+    The known-answer sweep already states, per slot, which builds must honour
+    it; a stack cell carries the same mandate and the same extra environment
+    (the X25519 opt-in), so the two cannot disagree about what ran.
+    """
+    text = HARNESS_CMAKE.read_text(encoding="utf-8")
+    kat: dict[str, set[tuple[str, str]]] = {}
+    for match in _KAT_CELL_RE.finditer(text):
+        kat.setdefault(match["slot"], set()).add((match["required"], match["extra"]))
+    for match in _STACK_CELL_RE.finditer(text):
+        assert (match["required"], match["extra"]) in kat[match["slot"]], match.group(0)
+    x25519 = [m for m in _STACK_CELL_RE.finditer(text) if m["slot"] == "x25519-avx2"]
+    assert x25519 and "AMA_DISPATCH_USE_X25519_AVX2=1" in x25519[0]["extra"]
+    function = re.search(r"function\(ama_stack_sweep_cell.*?endfunction\(\)", text, re.S)
+    assert function is not None
+    body = function.group(0)
+    assert "COMMAND test_stack_scrub" in body
+    assert "AMA_DISPATCH_NO_AUTOTUNE=1" in body, "a demoted slot would make the cell scalar"
+    assert "AMA_KAT_SWEEP_REQUIRED=1" in body and "SKIP_RETURN_CODE 77" in body
+
+
+def test_the_harness_refuses_a_pin_the_host_did_not_honour() -> None:
+    """Without the guard a cell on a host lacking the kernel passes on the
+    scalar path and reports the kernel measured."""
+    source = HARNESS.read_text(encoding="utf-8")
+    assert '#include "kat_slot_guard.h"' in source
+    mains = re.findall(r"^int main\(void\)\s*\{\n(.*?)\n\}", source, re.M | re.S)
+    measuring = [body for body in mains if "scrub_scan" in body]
+    assert len(measuring) == 1, "the measuring main() was not found"
+    first = next(line for line in measuring[0].splitlines() if line.strip())
+    assert first.strip() == "KAT_SLOT_GUARD_OR_EXIT();", first
+
+
+def test_the_batch_entry_point_has_a_depth_of_its_own() -> None:
+    """The four-way kernel is deeper than the single-shot ladder's depth.
+
+    Measured 2026-12-04, x86-64: 8,512 to 11,280 bytes optimised over four
+    builds, against the 4,096 the X25519 family clears.
+    """
+    optimised, _ = depth_columns()
+    assert optimised["X25519_BATCH"] >= 16384 > optimised["X25519"]
+    assert harness_rows()["ama_x25519_scalarmult_batch"] == {"X25519_BATCH"}
+    source = (C_ROOT / "ama_x25519.c").read_text(encoding="utf-8")
+    wrapper = re.search(r"AMA_API ama_error_t ama_x25519_scalarmult_batch\(.*?\n\}", source, re.S)
+    assert wrapper is not None
+    assert "AMA_STACK_WIPE_BELOW(AMA_SCRUB_X25519_BATCH_BYTES);" in wrapper.group(0)
+
+
+def test_the_wipe_touches_its_frame_from_the_top_before_the_wide_store() -> None:
+    """On a short stack the first write must land on the guard page.
+
+    ``tests/c/test_stack_wipe_guard.c`` measures it; this holds the two
+    assembly forms to the shape that test passes on, on the targets a given
+    host does not build, and the test to its registration.
+    """
+    source = CONSTTIME.read_text(encoding="utf-8")
+    x86 = re.search(r"#elif defined\(__x86_64__\).*?#elif defined\(__aarch64__\)", source, re.S)
+    arm = re.search(r"#elif defined\(__aarch64__\).*?#else\n", source, re.S)
+    assert x86 is not None and arm is not None
+    assert x86.group(0).index("sub $4096, %%rdi") < x86.group(0).index("rep stosq")
+    assert "lea -8(%0,%1,8), %%rdi" in x86.group(0) and "jae 1b" in x86.group(0)
+    assert arm.group(0).index("sub x9, x9, #4096") < arm.group(0).index("stp xzr, xzr, [x9]")
+    assert "str xzr, [x9, #-8]" in arm.group(0) and "b.hi 1b" in arm.group(0)
+    cmake = HARNESS_CMAKE.read_text(encoding="utf-8")
+    assert "add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c" in cmake
+    guard = GUARD_TEST.read_text(encoding="utf-8")
+    assert "ama_stack_wipe_frame_196608();" in guard
+    assert guard.count("_exit(0);") == 1, "one way to pass: a fault on the guard, region intact"

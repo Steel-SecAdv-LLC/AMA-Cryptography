@@ -2384,46 +2384,61 @@ int main(void) {
 """,
     "nistp-ecdsa": _TAINT_PRELUDE
     + r"""
-/* Secret: the P-256 private key.  Same shape as the secp256k1 driver: key
- * derivation and two raw signatures under taint, only the public outputs
- * untainted.  ECDH then runs under the same tainted key: it is the one entry
- * point in ama_nistp.c that feeds a SECRET scalar to the variable-base
- * windowed multiplier (key derivation and signing use the fixed-base comb),
- * and its scalar-range verdict and at-infinity flag are branches that
- * nistp_jac_to_affine's comment says every secret-scalar caller
- * declassifies.  The shared secret is secret, so it is never untainted. */
-int main(void) {
-    uint8_t sk[32], pk[65], sig[64], digest[32];
-    uint8_t peer_sk[32], peer_pk[64], shared[32];
-    for (unsigned i = 0; i < sizeof sk; i++)
+/* Secret: the private key, on each of the three curves in turn.  Same shape
+ * as the secp256k1 driver: key derivation and two raw signatures under taint,
+ * only the public outputs untainted.  ECDH then runs under the same tainted
+ * key: it is the one entry point in ama_nistp.c that feeds a SECRET scalar to
+ * the variable-base windowed multiplier (key derivation and signing use the
+ * fixed-base comb), and its scalar-range verdict and at-infinity flag are
+ * branches that nistp_jac_to_affine's comment says every secret-scalar caller
+ * declassifies.  The shared secret is secret, so it is never untainted.
+ *
+ * All three curves, because each has its own field arithmetic (its own limb
+ * count, reduction and, on x86-64, MULX kernels): P-256 passing says nothing
+ * about P-384 or P-521.  This driver ran P-256 alone until 2026-12, while
+ * CONSTANT_TIME_VERIFICATION.md credited it with all three; the first runs
+ * of the other two under taint reported nothing (gcc 13.3, x86-64). */
+static int run_curve(ama_nist_curve_t curve, size_t n, size_t digest_len) {
+    uint8_t sk[66], pk[133], sig[132], digest[64];
+    uint8_t peer_sk[66], peer_pk[132], shared[66];
+    for (unsigned i = 0; i < n; i++)
         sk[i] = (uint8_t)(0x41u * 31u + i * 167u + i * i * 13u);
-    for (unsigned i = 0; i < sizeof peer_sk; i++)
+    for (unsigned i = 0; i < n; i++)
         peer_sk[i] = (uint8_t)(0x5Au + i * 29u);
+    if (curve == AMA_NIST_CURVE_P521) {
+        /* A P-521 scalar is 521 bits in 66 octets: only the low bit of the
+         * first octet is in range.  Set before the key is tainted. */
+        sk[0] &= 0x01u;
+        peer_sk[0] &= 0x01u;
+    }
     memset(digest, 0x11, sizeof digest);
     /* The peer key pair is public: derived before anything is tainted. */
-    if (ama_nistp_pubkey_from_privkey(
-            AMA_NIST_CURVE_P256, peer_sk, peer_pk)
-            != AMA_SUCCESS) return 1;
-    TAINT(sk, sizeof sk);
+    if (ama_nistp_pubkey_from_privkey(curve, peer_sk, peer_pk) != AMA_SUCCESS) return 1;
+    TAINT(sk, n);
     static volatile uint8_t sink;
     {
-        ama_error_t rc = ama_nistp_pubkey_from_privkey(AMA_NIST_CURVE_P256, sk, pk);
+        ama_error_t rc = ama_nistp_pubkey_from_privkey(curve, sk, pk);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
     }
     for (int i = 0; i < 2; i++) {
-        ama_error_t rc = ama_nistp_ecdsa_sign_raw(
-            AMA_NIST_CURVE_P256, digest, sizeof digest, sk, sig);
+        ama_error_t rc = ama_nistp_ecdsa_sign_raw(curve, digest, digest_len, sk, sig);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
-        UNTAINT(sig, sizeof sig);
+        UNTAINT(sig, 2 * n);
         sink = (uint8_t)(sink ^ sig[0]);
     }
     {
-        ama_error_t rc = ama_nistp_ecdh(AMA_NIST_CURVE_P256, sk, peer_pk, shared);
+        ama_error_t rc = ama_nistp_ecdh(curve, sk, peer_pk, shared);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
     }
+    return 0;
+}
+int main(void) {
+    if (run_curve(AMA_NIST_CURVE_P256, 32, 32)) return 1;
+    if (run_curve(AMA_NIST_CURVE_P384, 48, 48)) return 1;
+    if (run_curve(AMA_NIST_CURVE_P521, 66, 64)) return 1;
     return 0;
 }
 """,
@@ -2592,32 +2607,59 @@ int main(void) {
 """,
     "ml-dsa-sign": _TAINT_PRELUDE
     + r"""
-/* Secret: the ML-DSA-65 key-generation seed xi, hence every secret the key
- * holds (rho', K, s1, s2, t0) and every signing intermediate.  Key generation
- * and one signature run under taint.  The library declassifies exactly what
- * FIPS 204 publishes or what decides only a discarded candidate: rho (the
- * public key's first field), c~ (the signature's first field), the accepted
- * attempt's hint bits, each per-attempt rejection decision (sec. 3.6.1
- * note 3) and each RejBoundedPoly accept bit (src/c/ama_dilithium.c,
- * dil_eta_accept); z, r0, c*t0 and every coefficient stay tainted. */
-int main(void) {
-    static uint8_t pk[AMA_ML_DSA_65_PUBLIC_KEY_BYTES], sk[AMA_ML_DSA_65_SECRET_KEY_BYTES];
-    static uint8_t sig[AMA_ML_DSA_65_SIGNATURE_BYTES];
+/* Secret: the key-generation seed xi, hence every secret the key holds
+ * (rho', K, s1, s2, t0) and every signing intermediate, for each of the three
+ * parameter sets in turn.  Key generation and two signatures run under taint:
+ * the deterministic variant with an empty context, and the hedged variant
+ * (FIPS 204 sec. 3.4) under a context string.  The library declassifies
+ * exactly what FIPS 204 publishes or what decides only a discarded candidate:
+ * rho (the public key's first field), c~ (the signature's first field), the
+ * accepted attempt's hint bits, each per-attempt rejection decision (sec.
+ * 3.6.1 note 3) and each RejBoundedPoly accept bit (src/c/ama_dilithium.c,
+ * dil_eta_accept); z, r0, c*t0 and every coefficient stay tainted.
+ *
+ * All three sets, because they do not run the same code: eta is 2 for
+ * ML-DSA-44 and -87 and 4 for -65 (a different RejBoundedPoly accept rule and
+ * a different secret-key packing), gamma1 and gamma2 differ (a different z
+ * packing and a different Decompose), and (k, l) set every loop bound.  This
+ * driver ran ML-DSA-65's deterministic signer alone until 2026-12; the first
+ * runs of the other sets and of the hedged signer reported nothing (gcc
+ * 13.3, x86-64, AVX2 NTT). */
+static int run_set(ama_ml_dsa_param_set_t ps, uint8_t *pk, size_t pk_len,
+                   uint8_t *sk, uint8_t *sig, size_t sig_len) {
     static const uint8_t message[48] = "AMA Cryptography ML-DSA taint driver.";
+    static const uint8_t ctx[32] = "AMA ML-DSA taint driver context";
+    static volatile uint8_t sink;
     uint8_t xi[32];
     for (unsigned i = 0; i < 32u; i++) xi[i] = (uint8_t)(0x5Au + 37u * i);
     TAINT(xi, sizeof xi);
-    ama_error_t rc = ama_ml_dsa_keypair_from_seed(AMA_ML_DSA_65, xi, pk, sk);
+    ama_error_t rc = ama_ml_dsa_keypair_from_seed(ps, xi, pk, sk);
     UNTAINT(&rc, sizeof rc);
     if (rc != AMA_SUCCESS) return 1;
-    UNTAINT(pk, sizeof pk);
-    size_t len = sizeof sig;
-    rc = ama_ml_dsa_sign_ctx(AMA_ML_DSA_65, sig, &len, message, sizeof message, NULL, 0, sk);
+    UNTAINT(pk, pk_len);
+    size_t len = sig_len;
+    rc = ama_ml_dsa_sign_ctx(ps, sig, &len, message, sizeof message, NULL, 0, sk);
     UNTAINT(&rc, sizeof rc);
     if (rc != AMA_SUCCESS) return 1;
-    UNTAINT(sig, sizeof sig);
-    static volatile uint8_t sink;
+    UNTAINT(sig, sig_len);
     sink = (uint8_t)(sink ^ sig[0]);
+    len = sig_len;
+    rc = ama_ml_dsa_sign_hedged(ps, sig, &len, message, sizeof message, ctx, 31, sk);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(sig, sig_len);
+    sink = (uint8_t)(sink ^ sig[0]);
+    return 0;
+}
+int main(void) {
+    static uint8_t pk[AMA_ML_DSA_87_PUBLIC_KEY_BYTES], sk[AMA_ML_DSA_87_SECRET_KEY_BYTES];
+    static uint8_t sig[AMA_ML_DSA_87_SIGNATURE_BYTES];
+    if (run_set(AMA_ML_DSA_44, pk, AMA_ML_DSA_44_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_44_SIGNATURE_BYTES)) return 1;
+    if (run_set(AMA_ML_DSA_65, pk, AMA_ML_DSA_65_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_65_SIGNATURE_BYTES)) return 1;
+    if (run_set(AMA_ML_DSA_87, pk, AMA_ML_DSA_87_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_87_SIGNATURE_BYTES)) return 1;
     return 0;
 }
 """,
@@ -3117,6 +3159,37 @@ _REQUIRED_KERNELS: dict[str, dict[Optional[str], dict[str, tuple[str, ...]]]] = 
     },
 }
 
+#: The MULX+ADX kernels ``--assume-adx`` exists to select, by target.  A run
+#: under that flag is INCONCLUSIVE unless every kernel named for its target
+#: executed, by the same function record :data:`_REQUIRED_KERNELS` is held
+#: to, and a target with no row here cannot be run under the flag at all.
+#:
+#: The library's "AMA_TESTING_ASSUME_ADX=1 honored" line
+#: (:func:`_dispatch_pin_was_honoured`) is a statement about CPUID.  It says
+#: nothing about which code the workload then ran, and until 2026-12-04 it was
+#: all these two lanes asked: ``--target kyber-decaps --taint --assume-adx``,
+#: a target with no MULX kernel anywhere in its path, printed the honoured
+#: line and PASSED, where ``tools/check_ct_operand.py`` on the same target and
+#: flag is INCONCLUSIVE ("no MULX instruction consumed the secret").  So a
+#: change that stopped X25519 or P-256 from reaching its MULX kernel would
+#: have left both lanes green over the portable path.
+#:
+#: Measured 2026-12-04 (x86-64, Valgrind 3.22, gcc 13.3, both lanes' drivers,
+#: under callgrind): with the flag ``x25519`` executes both
+#: ``ama_x25519_fe64_*_mulx`` functions and ``nistp-ecdsa`` executes
+#: ``ama_nistp_mont_mul4_mulx``; without it neither target executes any
+#: function with "mulx" in its name.  The P-curve kernel is the four-limb
+#: Montgomery multiply, which is P-256's; P-384 and P-521 have no MULX kernel.
+_ASSUME_ADX_KERNELS: dict[str, tuple[str, ...]] = {
+    "x25519": ("ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"),
+    "nistp-ecdsa": ("ama_nistp_mont_mul4_mulx",),
+}
+
+
+def needs_function_record(target: str) -> bool:
+    """Whether a run of ``target`` is judged on which functions executed."""
+    return _ASSUME_ADX or required_kernels(target, _DISPATCH_ONLY, host_isa()) != ()
+
 
 def host_isa() -> str:
     """This host's ISA as :data:`_REQUIRED_KERNELS` spells it."""
@@ -3189,6 +3262,15 @@ def _kernels_refusal(target: str, executed: Optional[set[str]]) -> Optional[str]
             f"--dispatch-only={_DISPATCH_ONLY!r}: add the row to _REQUIRED_KERNELS "
             "with the kernel that pin selects."
         )
+    if _ASSUME_ADX:
+        assumed = _ASSUME_ADX_KERNELS.get(target)
+        if assumed is None:
+            return (
+                f"--assume-adx selects the MULX+ADX kernels, and {target!r} names none in "
+                "_ASSUME_ADX_KERNELS: nothing can show this run measured one. Add the row "
+                "with the kernel the target reaches under the flag, or drop the flag."
+            )
+        required = required + assumed
     if not required:
         return None
     if executed is None:
@@ -3959,7 +4041,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             reports, log = taint
             refusal = (
                 _kernels_refusal(args.target, _replay_functions(driver, workdir))
-                if required_kernels(args.target, _DISPATCH_ONLY, host_isa()) != ()
+                if needs_function_record(args.target)
                 else None
             )
             if refusal is not None:

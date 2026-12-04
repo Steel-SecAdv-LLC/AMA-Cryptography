@@ -149,15 +149,113 @@ class TestRunnerLabels:
 
     def test_unresolvable_expression_is_reported_not_assumed_valid(self) -> None:
         # It must land in labels_unresolved, not silently inflate the count of
-        # labels this checker claims to have verified.
+        # labels this checker claims to have verified -- and it is a finding:
+        # this test used to assert `report.findings == []`, which is the
+        # sweep passing a job whose runner nothing had read.
         report = run_checks("""
             jobs:
               build:
                 runs-on: ${{ inputs.runner }}
             """)
-        assert report.findings == []
+        assert len(report.findings) == 1, messages(report)
+        assert "cannot be resolved to literal runner labels" in report.findings[0].message
+        assert "inputs.runner" in report.findings[0].message
         assert report.labels_checked == 0
         assert report.labels_unresolved and "inputs.runner" in report.labels_unresolved[0]
+
+    @pytest.mark.parametrize(
+        "job",
+        [
+            # Each of these names `ubuntu-latest` on the runner and showed the
+            # floating-label check nothing.
+            """
+            runs-on: ${{ github.event_name == 'schedule' && 'ubuntu-latest' || 'macos-15' }}
+            """,
+            """
+            runs-on: ${{ matrix.os }}
+            strategy:
+              matrix:
+                os: ${{ fromJSON('["ubuntu-latest","windows-2025"]') }}
+            """,
+            """
+            runs-on: ${{ matrix.os }}
+            strategy:
+              matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                cfg: [{os: ubuntu-24.04}, {name: no-os-here}]
+            """,
+            """
+            runs-on: {group: default}
+            """,
+            """
+            runs-on: {group: default, labels: []}
+            """,
+        ],
+        ids=[
+            "conditional",
+            "fromjson-dimension",
+            "fromjson-matrix",
+            "nested-gap",
+            "group",
+            "empty",
+        ],
+    )
+    def test_a_runs_on_the_checker_cannot_read_fails_the_sweep(
+        self, job: str, tmp_path: Path
+    ) -> None:
+        """Fail closed: a `runs-on` that resolves to no literal label is a
+        finding of the sweep, not a line printed beside a PASS."""
+        body = textwrap.indent(textwrap.dedent(job).strip(), "    ")
+        (tmp_path / "t.yml").write_text(
+            f"on: push\njobs:\n  build:\n{body}\n    steps:\n      - run: 'true'\n",
+            encoding="utf-8",
+        )
+        report = wf.sweep(tmp_path, required=[])
+        unreadable = [f for f in report.findings if "cannot be resolved" in f.message]
+        assert len(unreadable) == 1, messages(report)
+        assert unreadable[0].location == "job 'build'"
+        assert not report.ok
+
+    @pytest.mark.parametrize(
+        "job",
+        [
+            """
+            runs-on: {group: default, labels: ubuntu-latest}
+            """,
+            """
+            runs-on: {group: default, labels: [ubuntu-latest]}
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                cfg: [{os: ubuntu-latest}, {os: macos-15}]
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                include:
+                  - cfg: {os: ubuntu-latest}
+            """,
+        ],
+        ids=["labels-string", "labels-list", "nested-dimension", "nested-include"],
+    )
+    def test_a_floating_label_is_read_through_every_literal_form(self, job: str) -> None:
+        source = "jobs:\n  build:\n" + textwrap.indent(textwrap.dedent(job).strip(), "    ")
+        document = yaml.safe_load(source)
+        report = wf.Report()
+        wf.check_runner_labels(Path("t.yml"), document, report)
+        wf.check_floating_labels(Path("t.yml"), document, report, [])
+        assert report.labels_unresolved == []
+        assert [f.message for f in report.findings if "floats" in f.message] == [
+            "runner label 'ubuntu-latest' floats: GitHub re-points it to a new image "
+            "without a commit here"
+        ], messages(report)
 
     def test_supported_and_retired_sets_are_disjoint(self) -> None:
         assert not (wf.SUPPORTED_LABELS & set(wf.RETIRED_LABELS))
@@ -2005,8 +2103,44 @@ class TestRunsOnResolution:
         resolved, _ = wf._resolve_runs_on({"group": "g", "labels": ["ubuntu-latest"]}, {})
         assert resolved == ["ubuntu-latest"]
 
-    def test_a_runner_group_without_labels_resolves_to_nothing(self) -> None:
-        assert wf._resolve_runs_on({"group": "g"}, {}) == ([], [])
+    def test_a_runner_group_names_its_label_as_a_string_too(self) -> None:
+        """``labels: ubuntu-latest`` is the same request as ``labels:
+        [ubuntu-latest]``.  The string form used to land in neither list."""
+        resolved, unresolved = wf._resolve_runs_on({"group": "g", "labels": "ubuntu-latest"}, {})
+        assert (resolved, unresolved) == (["ubuntu-latest"], [])
+
+    def test_a_runner_group_without_labels_is_unresolved(self) -> None:
+        """It names no image, so there is nothing to check: reported, where it
+        used to resolve to ``([], [])`` and be reported by nothing."""
+        for raw in ({"group": "g"}, {"group": "g", "labels": []}, {"group": "g", "labels": 3}):
+            resolved, unresolved = wf._resolve_runs_on(raw, {})
+            assert resolved == [] and unresolved == [str(raw)], raw
+
+    def test_a_value_of_no_known_form_is_unresolved(self) -> None:
+        assert wf._resolve_runs_on(7, {}) == ([], ["7"])
+        assert wf._resolve_runs_on(None, {}) == ([], [])
+
+    def test_a_dotted_matrix_reference_resolves_through_the_entries(self) -> None:
+        job = {"strategy": {"matrix": {"cfg": [{"os": "ubuntu-latest"}, {"os": "macos-15"}]}}}
+        assert wf._resolve_runs_on("${{ matrix.cfg.os }}", job) == (
+            ["ubuntu-latest", "macos-15"],
+            [],
+        )
+
+    def test_a_matrix_with_an_entry_it_cannot_read_is_unresolved_whole(self) -> None:
+        """One literal and one entry decided on the runner: a partial answer
+        would count the literal as "the labels" and leave the other unread."""
+        for matrix in (
+            {"os": ["ubuntu-24.04", {"nested": "x"}]},
+            {"os": "${{ fromJSON(inputs.os) }}"},
+            {"os": "${{ fromJSON(inputs.os) }}", "include": [{"os": "ubuntu-24.04"}]},
+            {"os": ["ubuntu-24.04"], "include": "${{ fromJSON(inputs.more) }}"},
+            {"cfg": [{"os": "ubuntu-24.04"}, {"os": ["a", "b"]}]},
+        ):
+            key = "cfg.os" if "cfg" in matrix else "os"
+            reference = "${{ matrix." + key + " }}"
+            resolved, unresolved = wf._resolve_runs_on(reference, {"strategy": {"matrix": matrix}})
+            assert (resolved, unresolved) == ([], [reference]), matrix
 
     def test_a_matrix_reference_resolves_through_the_matrix(self) -> None:
         job = {"strategy": {"matrix": {"os": ["ubuntu-latest", "macos-15"]}}}
