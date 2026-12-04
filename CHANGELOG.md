@@ -29,6 +29,58 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### Two gates that passed with their property gone (issues #440, #442) — 2026-12-04
+
+Both were reported from outside against `c0f2254`, both reproduce on this
+tree, and both are the defect class of section 7's High row: a gate that
+cannot detect what it claims.
+
+**Fixed (High): the keypair-convention gate classified by name (#442).**
+`tests/test_keypair_conventions.py` promises that a new keypair function
+cannot return `(secret, public)` unnoticed.  A function named `generate_*`
+was assumed to return a dataclass and never called; two of the five were
+inspected, by a loop that skipped a name it could not find.  The six
+`*_keypair_from_seed` functions were described as "covered transitively"
+and were not discovered at all, since the pattern asked for a name ending in
+`_keypair`.  Measured on the old gate: a planted
+`generate_other_keypair` returning `(secret, public)`,
+`native_kyber_keypair_from_seed` returning secret first, and
+`generate_sphincs_keypair` degraded to a `(secret, public)` tuple each left
+it at 13 passed.  Nothing is classified by name now.  Discovery reads the
+package's syntax tree for every public function and method with `keypair`
+in its name (29, in three modules; 31 on the branch that adds the two
+P-384 and post-quantum composite providers, which the gate reported as
+uncovered the moment it was merged there); each has a row, held to the tree in
+both directions, and each row is executed: the half offered as public must
+work as the public key of the other (re-derivation, a signature that
+verifies, an encapsulation that decapsulates) and must not with the two
+exchanged.  A dataclass is held to the same proof through its field names
+and must not be unpackable by position.  The two abstract methods are the
+only rows not called, and are checked to be abstract.  PIN: all three
+plantings fail the new gate.  Discovery remains a naming convention, and
+the module says so: a keypair function without the word in its name is not
+found.
+
+**Fixed (High): the key-format corpus gates did not read a record's class
+(#440).**  `verify_offline` required the two post-quantum corpora to carry
+`inconsistent` records and never `valid` ones, so relabelling every valid
+record passed with the positive half gone.  `verify_upstream` keyed a record
+on section, label and payload: `kind` stood in only where there was no
+label, and `arm` never, so the same relabelling matched the source
+documents; and the key was a set, so a record carried twice matched one
+published once.  Offline, `kind` and `arm` are now re-derived per record
+from its own section and label (`classify_pq` is a pure function of the
+two), both classes are required, and the number in each is pinned.
+Upstream, whole records are compared, every field, with multiplicity, and a
+difference is reported by field.  Run against the live documents on this
+date: 0 problems on all five corpora, so the stricter comparison found
+nothing the old one had missed.  PIN, each guard removed on its own: the
+positive-class check, the per-record derivation, the composition pin, the
+full-record key, the multiplicity, and the call from `verify_upstream`.  A
+move made consistently (heading, `kind` and `arm` together) passes the
+per-record check and is refused only by the pinned composition; the test
+for it says so.
+
 ### Two scheduled lanes red on main, each for a reason in this tree — 2026-12-04
 
 Neither was a product defect and neither was "a flake".  Both were CI code
