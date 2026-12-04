@@ -1027,6 +1027,131 @@ def test_a_stall_with_no_other_mirror_retries_the_same_one_and_says_so(tmp_path:
     assert verbs.count("apt-get install") == 2 and "apt-get update" in verbs, verbs
 
 
+def _stall_with_mirror_list(
+    tmp_path: Path, mirror_list: str
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Stall the first attempt on a host whose list is ``mirror_list``."""
+    etc = _apt_etc_fixture(tmp_path)
+    (etc / "apt-mirrors.txt").write_text(mirror_list, encoding="utf-8")
+    alt = tmp_path / "alt"
+    r = _run_helper(
+        tmp_path,
+        ["cmake"],
+        FAKE_APT_LOG=str(tmp_path / "apt.log"),
+        FAKE_APT_FIRST_INSTALL_STALLS="1",
+        APT_ETC_DIR=str(etc),
+        APT_ALT_SOURCES_DIR=str(alt),
+    )
+    return r, alt
+
+
+@_LINUX_ONLY
+def test_the_stalled_mirror_is_the_list_s_preferred_one_whatever_its_name(
+    tmp_path: Path,
+) -> None:
+    """PIN: the mirror that stalled is read from the list, not assumed.
+
+    Run 46807617714 (2026-12-02, `MemorySanitizer (fast KAT lane, per-PR)`,
+    scheduled on main) drew an image whose list is the one below.  The
+    script then named the stalled mirror by a constant,
+    `azure.archive.ubuntu.com`; that host was not on the list, so the copy
+    kept all three entries, the log said "the retries use the other mirrors"
+    and both retries fetched from the priority-1 host that had stalled until
+    the job's budget was spent.  Restoring the constant fails this test.
+    """
+    r, alt = _stall_with_mirror_list(
+        tmp_path,
+        "http://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+        "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+        "https://security.ubuntu.com/ubuntu/\tpriority:3\n",
+    )
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert copied == [
+        "https://archive.ubuntu.com/ubuntu/\tpriority:2",
+        "https://security.ubuntu.com/ubuntu/\tpriority:3",
+    ], copied
+    # The message names the mirror the copy left out, and only real ones.
+    assert (
+        "whose preferred mirror is http://us-west-2.ec2.archive.ubuntu.com/ubuntu/;" in r.stdout
+    ), r.stdout
+    assert "us-west-2" not in r.stdout.split("(sources copied to")[1], r.stdout
+
+
+@_LINUX_ONLY
+def test_the_preferred_mirror_is_ranked_by_priority_not_by_position(tmp_path: Path) -> None:
+    """PIN: apt fetches from the lowest `priority:` number, wherever it sits.
+
+    apt-transport-mirror(1): "The mirrors with the lowest number are tried
+    first" and one with no priority "default[s] to the highest possible
+    number".  So the entry dropped is the best-ranked one even when it is
+    not the first line, an unranked entry is kept (it ranks last), and
+    comment and blank lines are not entries.  Dropping the first line
+    instead fails this test.
+    """
+    r, alt = _stall_with_mirror_list(
+        tmp_path,
+        "# written by the image\n"
+        "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+        "\n"
+        "https://unranked.example/ubuntu/\n"
+        "http://regional.example/ubuntu/\tpriority:1 type:deb\n",
+    )
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert copied == [
+        "https://archive.ubuntu.com/ubuntu/\tpriority:2",
+        "https://unranked.example/ubuntu/",
+    ], copied
+    assert "whose preferred mirror is http://regional.example/ubuntu/;" in r.stdout
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize(
+    "mirror_list",
+    [
+        "http://one.example/ubuntu/\nhttp://two.example/ubuntu/\n",
+        "http://one.example/ubuntu/\tpriority:5\nhttp://two.example/ubuntu/\tpriority:5\n",
+    ],
+    ids=["no-priorities", "equal-priorities"],
+)
+def test_an_unranked_list_is_not_guessed_at(tmp_path: Path, mirror_list: str) -> None:
+    """Where no mirror outranks another, the list cannot say which stalled.
+
+    apt orders equally ranked mirrors at random, so dropping either would be
+    a guess reported as a fact.  The retry goes through the same list, the
+    message says why, and no copy is handed to apt.
+    """
+    r, alt = _stall_with_mirror_list(tmp_path, mirror_list)
+    assert r.returncode == 0, r.stderr
+    assert "ranks none of its mirrors above the others" in r.stdout, r.stdout
+    assert "the retries use the other mirrors on it" not in r.stdout, r.stdout
+    assert not (alt / "apt-mirrors.txt").exists()
+    options_file = tmp_path / "apt.log.options"
+    assert "Dir::Etc::SourceParts" not in (
+        options_file.read_text(encoding="utf-8") if options_file.exists() else ""
+    )
+
+
+def test_the_helper_names_no_mirror_host_in_its_code() -> None:
+    """The script decides nothing by a mirror's hostname.
+
+    A hostname in the executable text is the defect of run 46807617714 in
+    waiting: true of today's image, false of the next.  Comments record the
+    hosts past stalls were measured on; the code reads the list.
+    """
+    code = [
+        ln
+        for ln in HELPER_PATH.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("#")
+    ]
+    # Backslashes removed first: the constant this replaces was a regular
+    # expression, `azure\\.archive\\.ubuntu\\.com`, which a plain search for
+    # the hostname does not see.
+    named = [ln for ln in code if "ubuntu.com" in ln.replace("\\", "")]
+    assert named == [], named
+
+
 @_LINUX_ONLY
 def test_the_fast_path_cannot_mask_a_missing_package(tmp_path: Path) -> None:
     """A package that does not exist still fails the job, through both arms."""

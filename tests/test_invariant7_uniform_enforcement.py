@@ -83,7 +83,9 @@ def _make_entries() -> list[tuple[str, Callable[[], Any]]]:
         AlgorithmType,
         AmaCryptography,
         Ed25519Provider,
+        HybridKEMP384Provider,
         HybridKEMProvider,
+        HybridPQSignatureProvider,
         HybridSignatureProvider,
         KeypairCache,
         KyberProvider,
@@ -180,6 +182,32 @@ def _make_entries() -> list[tuple[str, Callable[[], Any]]]:
             (
                 "HybridSignatureProvider.verify",
                 lambda: hsig.verify(dummy_bytes, dummy_bytes, dummy_bytes),
+            ),
+        ]
+    except Exception as _exc:
+        _logger.debug("optional backend unavailable: %s", _exc)
+
+    try:
+        hkem384 = HybridKEMP384Provider()
+        entries += [
+            ("HybridKEMP384Provider.generate_keypair", hkem384.generate_keypair),
+            ("HybridKEMP384Provider.encapsulate", lambda: hkem384.encapsulate(dummy_bytes)),
+            (
+                "HybridKEMP384Provider.decapsulate",
+                lambda: hkem384.decapsulate(dummy_bytes, dummy_bytes),
+            ),
+        ]
+    except Exception as _exc:
+        _logger.debug("optional backend unavailable: %s", _exc)
+
+    try:
+        hsigpq = HybridPQSignatureProvider()
+        entries += [
+            ("HybridPQSignatureProvider.generate_keypair", hsigpq.generate_keypair),
+            ("HybridPQSignatureProvider.sign", lambda: hsigpq.sign(dummy_bytes, dummy_bytes)),
+            (
+                "HybridPQSignatureProvider.verify",
+                lambda: hsigpq.verify(dummy_bytes, dummy_bytes, dummy_bytes),
             ),
         ]
     except Exception as _exc:

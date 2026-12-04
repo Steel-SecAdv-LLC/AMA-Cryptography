@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from ama_cryptography.crypto_api import (
+    _PACKAGE_SIGNATURE_ALGORITHMS,
     AlgorithmType,
     CryptoPackageResult,
     _describe_package_name,
@@ -62,8 +63,36 @@ def test_the_resolver_returns_nothing_for_a_name_that_names_nothing(name: Any) -
 
 
 def test_the_resolver_returns_exactly_the_member_named() -> None:
-    for member in AlgorithmType:
+    for member in _PACKAGE_SIGNATURE_ALGORITHMS:
         assert _resolve_package_signature_algorithm(member.name) is member
+
+
+def test_a_member_that_does_not_sign_is_not_a_signature_algorithm() -> None:
+    """``KYBER_1024`` is a member of the enum and signs nothing.
+
+    The resolver used to return any member, so a package naming a KEM or the
+    AEAD went on to the trust-anchor comparison and the verifier, and failed
+    there for a reason the log misdescribed.  It is malformed, and is refused
+    as that.
+    """
+    others = set(AlgorithmType) - _PACKAGE_SIGNATURE_ALGORITHMS
+    assert {m.name for m in others} == {
+        "KYBER_1024",
+        "AES_256_GCM",
+        "HYBRID_KEM",
+        "HYBRID_KEM_P384",
+    }
+    for member in others:
+        assert _resolve_package_signature_algorithm(member.name) is None
+
+
+def test_the_signing_members_are_the_posture_controllers_signature_ladder() -> None:
+    """One list of what signs: a new signature algorithm cannot join the
+    ladder and be unverifiable in a package, or the reverse."""
+    from ama_cryptography.adaptive_posture import CryptoPostureController
+
+    ladder = CryptoPostureController.ALGORITHM_FAMILIES["signature"]
+    assert {m.name for m in _PACKAGE_SIGNATURE_ALGORITHMS} == set(ladder)
 
 
 @pytest.fixture()
@@ -264,6 +293,63 @@ def test_a_string_subclass_is_read_by_its_characters_alone(
     pk = package.keypairs["HYBRID_SIG"].public_key
     result = verify_crypto_package(CONTENT, package, expected_public_key=pk)
     assert result["primary_signature"] and result["key_pinned"]
+
+
+# The malformations go through ``Any``: the point of each is a value the
+# field's type forbids, which a deserialiser or a hand-built package can
+# still put there.
+def _no_metadata(package: Any) -> None:
+    package.metadata = None
+
+
+def _metadata_a_list(package: Any) -> None:
+    package.metadata = ["signature_algorithm"]
+
+
+def _no_keypairs(package: Any) -> None:
+    package.keypairs = None
+
+
+def _keypair_entry_none(package: Any) -> None:
+    package.keypairs["HYBRID_SIG"] = None
+
+
+def _public_key_none(package: Any) -> None:
+    package.keypairs["HYBRID_SIG"].public_key = None
+
+
+def _public_key_text(package: Any) -> None:
+    package.keypairs["HYBRID_SIG"].public_key = "not bytes"
+
+
+@pytest.mark.parametrize(
+    "malform",
+    [
+        _no_metadata,
+        _metadata_a_list,
+        _no_keypairs,
+        _keypair_entry_none,
+        _public_key_none,
+        _public_key_text,
+    ],
+    ids=lambda f: f.__name__.lstrip("_"),
+)
+def test_a_package_of_the_wrong_shape_fails_layer_3_and_does_not_raise(
+    package: CryptoPackageResult, malform: Any
+) -> None:
+    """``verify_crypto_package`` documents that a malformed package fails a
+    layer rather than raising.  Each of these raised ``AttributeError`` or
+    ``TypeError`` out of it (measured 2026-12-04 on the suite's first head),
+    with the trust anchor supplied: the anchored call is the one a verifier
+    of untrusted input makes."""
+    anchor = bytes(package.keypairs["HYBRID_SIG"].public_key)
+    malform(package)
+
+    result = verify_crypto_package(CONTENT, package, expected_public_key=anchor)
+
+    assert result["primary_signature"] is False
+    assert result["key_pinned"] is False
+    assert result["all_valid"] is False
 
 
 def test_an_untampered_package_still_verifies(package: CryptoPackageResult) -> None:

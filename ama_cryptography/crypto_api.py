@@ -1750,34 +1750,45 @@ class HybridKEMProvider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._X25519_KEY_BYTES :]
 
         # Split secret key: x25519_sk (32) || x25519_pk (32) || kyber_sk || kyber_pub.
-        # memoryview slices borrow the caller's buffer; ``bytes(secret_key)``
-        # made an immutable copy of the whole key that nothing could wipe.
         kyber_sk_end = 2 * self._X25519_KEY_BYTES + KYBER_SECRET_KEY_BYTES
-        # A plain view, not ``with``: if a callee raises, its traceback keeps
-        # the borrowed ctypes array alive, and release() would then raise
-        # BufferError over the real exception.
-        sk_view = memoryview(secret_key)
-        x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
-        kyber_pub = bytes(sk_view[kyber_sk_end:])
-        x25519_ss = native_x25519_key_exchange(sk_view[: self._X25519_KEY_BYTES], x25519_eph_pub)
-        try:
-            kyber_ss = kyber_decapsulate(
-                kyber_ct, sk_view[2 * self._X25519_KEY_BYTES : kyber_sk_end]
-            )
+        # The public halves are copied out through a view released before
+        # anything can raise: a view left in this frame would pin the caller's
+        # ``bytearray`` against ``clear()`` for as long as a failure's
+        # traceback kept the frame.
+        with memoryview(secret_key) as sk_view:
+            x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
+            kyber_pub = bytes(sk_view[kyber_sk_end:])
+        # The secret parts are lent, not sliced out of (:class:`_Borrowed`): a
+        # ``bytearray`` key as writable views of the caller's storage --
+        # ``bytes(secret_key)`` made an immutable copy of the whole key that
+        # nothing could wipe -- and a ``bytes`` key cut as ``bytes``, because
+        # the ctypes boundary refuses a read-only view of part of a buffer (a
+        # view of it raised ``TypeError`` for a key type this method's
+        # signature accepts).  The loan ends with the block on every path, and
+        # a callee that raised has its finished frames cleared, so the
+        # exception does not keep the caller's key pinned.
+        with _Borrowed(
+            secret_key,
+            (0, self._X25519_KEY_BYTES),
+            (2 * self._X25519_KEY_BYTES, kyber_sk_end),
+        ) as (x25519_sk, kyber_sk):
+            x25519_ss = native_x25519_key_exchange(x25519_sk, x25519_eph_pub)
             try:
-                # Combine with matching info binding (must match encapsulate)
-                return self._combiner.combine(
-                    classical_ss=x25519_ss,
-                    pqc_ss=kyber_ss,
-                    classical_ct=x25519_eph_pub,
-                    pqc_ct=kyber_ct,
-                    classical_pk=x25519_pub,
-                    pqc_pk=kyber_pub,
-                )
+                kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+                try:
+                    # Combine with matching info binding (must match encapsulate)
+                    return self._combiner.combine(
+                        classical_ss=x25519_ss,
+                        pqc_ss=kyber_ss,
+                        classical_ct=x25519_eph_pub,
+                        pqc_ct=kyber_ct,
+                        classical_pk=x25519_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                finally:
+                    _kc_secure_memzero(kyber_ss)
             finally:
-                _kc_secure_memzero(kyber_ss)
-        finally:
-            _kc_secure_memzero(x25519_ss)
+                _kc_secure_memzero(x25519_ss)
 
 
 #: Domain-separation label of the hybrid (Ed25519 + ML-DSA-65) signature
@@ -1818,8 +1829,11 @@ class HybridSignatureProvider(CryptoProvider):
     post-quantum ML-DSA-65 (Dilithium). Both signatures must verify
     for the combined signature to be valid.
 
-    Security: Secure against both classical and quantum adversaries
-    Transition: Safe during classical-to-quantum migration period
+    Security: EUF-CMA if either component is; against a quantum adversary
+    only the ML-DSA-65 half counts.  An informal argument, not independently
+    reviewed; the exact claim and where it stops are in docs/DESIGN_NOTES.md
+    section 5.1.  Signing does not run in fixed time (ML-DSA-65's rejection
+    loop, INVARIANT-12's carve-out).
 
     Raises:
         PQCUnavailableError: If Dilithium backend is not available
@@ -3995,6 +4009,23 @@ def _package_name_text(name: object) -> Optional[str]:
     return str.__str__(name)
 
 
+#: The ``AlgorithmType`` members that sign.  A package's
+#: ``metadata["signature_algorithm"]`` may name one of these and nothing else:
+#: ``KYBER_1024`` or ``AES_256_GCM`` is a member of the enum and is not a
+#: signature algorithm, and a package naming one is malformed, not signed by
+#: it.  ``tests/test_package_algorithm_resolution.py`` holds this set equal to
+#: the posture controller's signature ladder.
+_PACKAGE_SIGNATURE_ALGORITHMS: frozenset[AlgorithmType] = frozenset(
+    {
+        AlgorithmType.ED25519,
+        AlgorithmType.ML_DSA_65,
+        AlgorithmType.SPHINCS_256F,
+        AlgorithmType.HYBRID_SIG,
+        AlgorithmType.HYBRID_SIG_PQ,
+    }
+)
+
+
 def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType]:
     """The ``AlgorithmType`` a package's metadata names, or ``None``.
 
@@ -4018,7 +4049,10 @@ def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType
     text = _package_name_text(name)
     if text is None:
         return None
-    return AlgorithmType.__members__.get(text)
+    member = AlgorithmType.__members__.get(text)
+    # A member that does not sign (a KEM, the AEAD) is not a signature
+    # algorithm a package can have been signed with.
+    return member if member in _PACKAGE_SIGNATURE_ALGORITHMS else None
 
 
 def _describe_package_name(name: object, limit: int = 80) -> str:
@@ -4087,10 +4121,21 @@ def _verify_package_signature(
             _describe_package_name(sig_alg_name),
         )
         return False, False
-    if sig_alg.name not in package.keypairs:
+    # The package is the caller's input, not ours: a keypairs field that is
+    # not a mapping, an entry that is not a KeyPair or a public key that is
+    # not bytes fails the layer.  Each of these used to raise (TypeError or
+    # AttributeError) out of verify_crypto_package, which documents that a
+    # malformed package fails a layer rather than raising.
+    keypairs = package.keypairs
+    keypair = keypairs.get(sig_alg.name) if isinstance(keypairs, dict) else None
+    embedded_pk = keypair.public_key if isinstance(keypair, KeyPair) else None
+    if not isinstance(embedded_pk, (bytes, bytearray)):
+        logger.error(
+            "Layer 3: the package carries no %s signing public key - there is "
+            "nothing to verify its signature against.",
+            sig_alg.name,
+        )
         return False, False
-
-    embedded_pk = package.keypairs[sig_alg.name].public_key
 
     if expected_public_key is not None:
         from ama_cryptography.secure_memory import constant_time_compare, lengths_match
@@ -4417,12 +4462,22 @@ def verify_crypto_package(
     # ========================================================================
     # A package without the field predates it and was signed with the default;
     # a package that names something is held to exactly what it names.
-    signature_valid, key_pinned = _verify_package_signature(
-        content,
-        package,
-        package.metadata.get("signature_algorithm", "HYBRID_SIG"),
-        expected_public_key,
-    )
+    if isinstance(package.metadata, dict):
+        signature_valid, key_pinned = _verify_package_signature(
+            content,
+            package,
+            package.metadata.get("signature_algorithm", "HYBRID_SIG"),
+            expected_public_key,
+        )
+    else:
+        # No metadata mapping: nothing names the algorithm and nothing the
+        # signature covers can be rebuilt.  Fails the layer; it used to raise
+        # AttributeError out of this function.
+        logger.error(
+            "Layer 3: the package's metadata is not a mapping - refusing to "
+            "verify a signature over it."
+        )
+        signature_valid, key_pinned = False, False
     results["primary_signature"] = signature_valid
     results["key_pinned"] = key_pinned
     # Backward compatibility: the key was previously named 'primary'.
