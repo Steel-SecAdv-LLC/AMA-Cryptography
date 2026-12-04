@@ -350,11 +350,9 @@ CASES: dict[str, Union[tuple[Call, ...], Abstract]] = {
     ),
     # --- pqc_backends: methods ---------------------------------------------
     "pqc_backends.DilithiumProvider.generate_keypair": _provider_calls(
-        lambda: pb.DilithiumProvider(), _signs
+        pb.DilithiumProvider, _signs
     ),
-    "pqc_backends.KyberProvider.generate_keypair": _provider_calls(
-        lambda: pb.KyberProvider(), _encapsulates
-    ),
+    "pqc_backends.KyberProvider.generate_keypair": _provider_calls(pb.KyberProvider, _encapsulates),
     # Writes into two caller buffers and returns a status: the "halves" are
     # the buffers, under the names of the parameters they were passed as.
     "pqc_backends.AmaContext.keypair_generate": (
@@ -376,36 +374,28 @@ CASES: dict[str, Union[tuple[Call, ...], Abstract]] = {
     # --- crypto_api: the providers and the facade over them -----------------
     "crypto_api.CryptoProvider.generate_keypair": Abstract(api.CryptoProvider, "generate_keypair"),
     "crypto_api.KEMProvider.generate_keypair": Abstract(api.KEMProvider, "generate_keypair"),
-    "crypto_api.MLDSAProvider.generate_keypair": _provider_calls(
-        lambda: api.MLDSAProvider(), _signs
-    ),
-    "crypto_api.Ed25519Provider.generate_keypair": _provider_calls(
-        lambda: api.Ed25519Provider(), _signs
-    ),
-    "crypto_api.SphincsProvider.generate_keypair": _provider_calls(
-        lambda: api.SphincsProvider(), _signs
-    ),
+    "crypto_api.MLDSAProvider.generate_keypair": _provider_calls(api.MLDSAProvider, _signs),
+    "crypto_api.Ed25519Provider.generate_keypair": _provider_calls(api.Ed25519Provider, _signs),
+    "crypto_api.SphincsProvider.generate_keypair": _provider_calls(api.SphincsProvider, _signs),
     "crypto_api.HybridSignatureProvider.generate_keypair": _provider_calls(
-        lambda: api.HybridSignatureProvider(), _signs
+        api.HybridSignatureProvider, _signs
     ),
-    "crypto_api.KyberProvider.generate_keypair": _provider_calls(
-        lambda: api.KyberProvider(), _encapsulates
-    ),
+    "crypto_api.KyberProvider.generate_keypair": _provider_calls(api.KyberProvider, _encapsulates),
     "crypto_api.HybridKEMProvider.generate_keypair": _provider_calls(
-        lambda: api.HybridKEMProvider(), _encapsulates
+        api.HybridKEMProvider, _encapsulates
     ),
     "crypto_api.HybridKEMP384Provider.generate_keypair": _provider_calls(
-        lambda: api.HybridKEMP384Provider(), _encapsulates
+        api.HybridKEMP384Provider, _encapsulates
     ),
     "crypto_api.HybridPQSignatureProvider.generate_keypair": _provider_calls(
-        lambda: api.HybridPQSignatureProvider(), _signs
+        api.HybridPQSignatureProvider, _signs
     ),
     "crypto_api.AmaCryptography.generate_keypair": (
         *_provider_calls(
-            lambda: api.AmaCryptography(api.AlgorithmType.ED25519), _signs, "signature"
+            partial(api.AmaCryptography, api.AlgorithmType.ED25519), _signs, "signature"
         ),
         *_provider_calls(
-            lambda: api.AmaCryptography(api.AlgorithmType.KYBER_1024), _encapsulates, "kem"
+            partial(api.AmaCryptography, api.AlgorithmType.KYBER_1024), _encapsulates, "kem"
         ),
     ),
 }

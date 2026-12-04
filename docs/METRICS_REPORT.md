@@ -95,16 +95,16 @@ Measured as non-empty-allowed `wc -l` over source files in each scope.
 | Native C (`src/c/**/*.c`, `include/**/*.h`) | 94 | 58,325 |
 | Library total (Python + C + headers) | 126 | **105,253** |
 | Top-level Python (monitors, benchmarks, demos) | 2 | 1,472 |
-| Tests (`tests/**/*.py`) | 309 | 153,257 |
+| Tests (`tests/**/*.py`) | 309 | 153,247 |
 | Cython (`*.pyx`, `*.pxd`) | 7 | 1,984 |
-| **Whole project** (source + docs + config) | 850 | **528,017** |
+| **Whole project** (source + docs + config) | 850 | **528,007** |
 
 **Library total (the figure that most closely tracks "library size"):
 105,253 lines** across 126 files under `ama_cryptography/`, `src/c/`,
 and `include/`. This supersedes any "11,246 LoC" claim that may have
 appeared externally.
 
-**Whole-project total** (`528,017` lines across Python, C, headers,
+**Whole-project total** (`528,007` lines across Python, C, headers,
 Cython, Markdown, YAML/TOML/JSON config, CMake and Makefiles) is the
 broader figure some external claims may have been referencing. Reproduce
 it with:
@@ -164,11 +164,11 @@ the whole-project figure overstates hand-written code.
 | Scope                                | Lines    | % of whole | Paths                                                   |
 |--------------------------------------|---------:|-----------:|---------------------------------------------------------|
 | Library (Python + C + headers) | 105,253 | 19.9% | `ama_cryptography/` + `src/c/` + `include/` |
-| Tests | 153,257 | 29.0% | `tests/**/*.py` |
+| Tests | 153,247 | 29.0% | `tests/**/*.py` |
 | Top-level Python | 1,472 | 0.3% | `*.py` at repo root |
 | Cython | 1,984 | 0.4% | `*.pyx` + `*.pxd` |
 | Everything else (remainder) | 266,051 | 50.4% | `*.md`, `*.yml`, `*.toml`, `*.json`, CMake, Makefile, plus `.c`/`.h`/`.py` outside the scopes above (`tests/c/`, `fuzz/`, `tools/`, `benchmarks/`, `examples/`) |
-| **Whole-project total** | **528,017** | **100%** | sum of the scopes above |
+| **Whole-project total** | **528,007** | **100%** | sum of the scopes above |
 
 Test code (29.0%) is roughly 1.5x the size of the library (19.9%) — i.e. the test-to-library ratio is roughly **1.46**, and that
 counts only `tests/**/*.py`; the C test suite under `tests/c/` lands
