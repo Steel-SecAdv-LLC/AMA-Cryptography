@@ -22,8 +22,10 @@ modules: pqc_backends.py and crypto_api.py.
 Complete implementation of 5 proven mathematical frameworks with machine-precision verification.
 
 Frameworks:
+
 1. Helical Geometric Invariants - κ² + τ² = 1/(r² + c²) verified to 10⁻¹⁰
-2. Lyapunov Stability Theory - Proven exponential convergence O(e^{-0.18t})
+2. Lyapunov Stability Theory - exponential convergence of the modelled
+   system: ||x - x*|| = O(e^{-0.18t}), V = ||x - x*||^2 = O(e^{-0.36t})
 3. Golden Ratio Harmonics - φ³-amplification with Fibonacci convergence < 10⁻⁸
 4. Quadratic Form Constraints - σ_quadratic ≥ 0.96 enforcement
 5. Double-Helix Evolution - Foundation for 18+ AMA Equation variants
@@ -105,7 +107,7 @@ PHI_SQUARED = PHI**2  # φ² ≈ 2.618034
 PHI_CUBED = PHI**3  # φ³ ≈ 4.236068
 
 SIGMA_QUADRATIC_THRESHOLD = 0.96  # Quadratic form constraint
-LAMBDA_DECAY = 0.18  # Lyapunov decay rate O(e^{-0.18t})
+LAMBDA_DECAY = 0.18  # decay rate lambda: ||x - x*|| ~ e^{-0.18t}, V ~ e^{-2*0.18t}
 
 # 7 Memorial Omni-Codes
 OMNI_CODES = [
@@ -999,7 +1001,13 @@ def verify_mathematical_foundations() -> Dict[str, bool]:
     test_state_4d = Vec([1.0, 1.0, 1.0, 1.0])
     E = initialize_ethical_matrix(4)
     sigma = calculate_sigma_quadratic(test_state_4d, E)
-    results["sigma_quadratic"] = sigma >= 0.9  # Slightly lower for random E
+    # Against the threshold this framework enforces, not a looser literal.
+    # The comparison here was ``sigma >= 0.9  # Slightly lower for random E``:
+    # a self-check of the 0.96 constraint that 0.93 would have passed.  The
+    # tolerance was never needed -- E is diag(phi^3) plus a symmetric
+    # perturbation of standard deviation 0.01*phi^3, so sigma for the all-ones
+    # state sits near phi^3 (about 4.24), far above either figure.
+    results["sigma_quadratic"] = sigma >= SIGMA_QUADRATIC_THRESHOLD
 
     # Overall readiness
     results["frameworks_ready"] = all(

@@ -147,7 +147,12 @@ Implementation notes for the wired SVE2 surface:
 - Variable-length SIMD using SVE2 predicated operations
 - `svint16_t` / `svint32_t` for hardware-adaptive vector widths
   (VL=128/256/512 are all covered by the same binary)
-- VL-agnostic loops via `svwhilelt_b16`/`svwhilelt_b32` + `svcntw()`
+- VL-agnostic loops stepping one whole vector under a constant `svptrue`
+  predicate; a vector length that is not a power of two takes the scalar
+  path. No `WHILE*` or `CNTP` (neither is on Arm's DIT list), and no
+  auto-vectoriser in these files: `tools/check_ct_operand.py --static`
+  reads the objects against the list in CI, because Valgrind cannot execute
+  SVE
 
 #### Runtime Dispatch — `src/c/dispatch/ama_dispatch.c`
 
@@ -279,7 +284,7 @@ The adaptive posture system bridges the 3R runtime anomaly monitor with the cryp
 **Components:**
 - **PostureEvaluator** — Weighted scoring over **four** signals: timing 0.45,
   pattern 0.25, resonance 0.15, Lyapunov stability 0.15
-  (`adaptive_posture.py:265-268`), with exponential decay on the accumulated
+  (`PostureEvaluator.evaluate` in `adaptive_posture.py`), with exponential decay on the accumulated
   score. The Lyapunov term is the double-helix engine's divergence signal.
 - **CryptoPostureController** — Key rotation, algorithm switching, cooldown enforcement (300s default)
 
@@ -308,7 +313,9 @@ than the old table promised, so a reader calibrating alerts against 0.3 was
 under-reading their own monitor.
 
 **Algorithm Strength Ordering:**
-ED25519 (0) → ML_DSA_65 (1) → SPHINCS_256F (2) → HYBRID_SIG (3)
+Signature ladder: ED25519 (0) → ML_DSA_65 (1) → SPHINCS_256F (2) → HYBRID_SIG (3) → HYBRID_SIG_PQ (4)
+
+KEM ladder: KYBER_1024 (0) → HYBRID_KEM (1) → HYBRID_KEM_P384 (2)
 
 ---
 
@@ -331,7 +338,7 @@ combined_ss = HKDF-SHA3-256(
 - Ciphertext binding prevents mix-and-match attacks
 - Uses native C HKDF-SHA3-256. **There is no Python fallback.**
   `HybridCombiner.combine()` raises `RuntimeError` when `ama_hkdf` is
-  unavailable (`hybrid_combiner.py:241-250`), per INVARIANT-7. The
+  unavailable (the final `raise` of `combine()` in `hybrid_combiner.py`), per INVARIANT-7. The
   `_hkdf_python` static method still exists, but it is test-only: it raises
   unless the caller passes an explicit keyword-only opt-in, and `combine()`
   never reaches for it. An earlier revision of this line advertised the
@@ -479,7 +486,7 @@ Location: `fuzz/`
 
 The OSS-Fuzz submission files in `oss-fuzz/` are built and checked by
 OSS-Fuzz's own driver on every push (`tools/test_oss_fuzz_build.sh`), and
-ClusterFuzzLite runs them nightly on GitHub-hosted runners (`ubuntu-latest`,
+ClusterFuzzLite runs them nightly on GitHub-hosted runners (`ubuntu-26.04`,
 `.github/workflows/clusterfuzzlite.yml`), building the fuzzers in OSS-Fuzz's
 `base-builder` image, with the corpus persisted between runs as workflow
 artifacts. The project is not onboarded to OSS-Fuzz itself, so nothing runs on

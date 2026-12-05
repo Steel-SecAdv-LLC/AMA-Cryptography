@@ -248,3 +248,50 @@ def test_clusterfuzzlite_runs_batch_prune_and_coverage_on_a_schedule() -> None:
     assert set(batch["strategy"]["matrix"]["sanitizer"]) == {"address", "undefined", "memory"}
     seconds = str(_steps(batch)["Fuzz (${{ matrix.sanitizer }})"]["with"]["fuzz-seconds"])
     assert "'3600'" in seconds
+
+
+def _oss_fuzz_targets() -> list[str]:
+    """The targets ClusterFuzzLite builds: oss-fuzz/build.sh's FUZZ_TARGETS."""
+    body = OSS_FUZZ_BUILD.read_text(encoding="utf-8")
+    block = re.search(r"^FUZZ_TARGETS=\(\n(.*?)^\)", body, re.MULTILINE | re.DOTALL)
+    assert block, "oss-fuzz/build.sh no longer declares FUZZ_TARGETS"
+    return [ln.strip() for ln in block.group(1).splitlines() if ln.strip().startswith("fuzz_")]
+
+
+# The slowest merge on record and the room left above it.  fuzz_sphincs signs
+# with SLH-DSA on every input and merges about 10 inputs a second under ASan
+# (116 inputs in 12 s, run 42449562917); the largest corpus it has brought to
+# a prune is 649 inputs (run 39099727615), which is 65 s.
+_SLOWEST_MERGE_SECONDS = 65
+_PRUNE_SHARE_FLOOR_SECONDS = 300
+# The build precedes the prune in the same job; 15 minutes covers it several
+# times over (the address build took 68 s on run 42449562917).
+_PRUNE_BUILD_ALLOWANCE_SECONDS = 15 * 60
+
+
+def test_the_weekly_prune_gives_every_target_time_to_merge_its_corpus() -> None:
+    """PIN: a prune share shorter than the slowest merge fails the job for good.
+
+    ``fuzz-seconds`` is the run's whole budget.  cifuzz hands each target at
+    least ``fuzz_seconds // number_of_targets`` (run_fuzzers.py), that share
+    is the timeout of the target's corpus merge, and a timeout raises and
+    ends the run.  The corpus that did not merge is not replaced, so it is
+    larger the following week: at ``fuzz-seconds: 600`` the share was 35 s
+    and ``Prune the corpus`` failed on main on six of ten Sundays, the last
+    three in a row (runs 43679771436, 44988104475, 46227872449).  Restoring
+    600 fails this test, as does adding targets without raising the budget.
+    """
+    doc: dict[str, Any] = yaml.safe_load(CFLITE_YML.read_text(encoding="utf-8"))
+    prune = doc["jobs"]["prune"]
+    budget = int(_steps(prune)["Prune"]["with"]["fuzz-seconds"])
+    targets = _oss_fuzz_targets()
+    assert len(targets) >= 17, targets
+    share = budget // len(targets)
+    assert _PRUNE_SHARE_FLOOR_SECONDS >= 4 * _SLOWEST_MERGE_SECONDS
+    assert share >= _PRUNE_SHARE_FLOOR_SECONDS, (
+        f"prune gives each of {len(targets)} targets {share} s; the slowest merge "
+        f"on record needs {_SLOWEST_MERGE_SECONDS} s and the floor is "
+        f"{_PRUNE_SHARE_FLOOR_SECONDS} s"
+    )
+    # A prune that spends every share must end as itself, not be cancelled.
+    assert int(prune["timeout-minutes"]) * 60 >= budget + _PRUNE_BUILD_ALLOWANCE_SECONDS

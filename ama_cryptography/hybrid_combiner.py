@@ -13,10 +13,18 @@ Follows the dual-PRF combiner approach from:
     "Hybrid Key Encapsulation Mechanisms and Authenticated Key Exchange"
     (PQCrypto 2019 / IACR ePrint 2018/903)
 
-The binding construction ensures that the combined shared secret is
-secure if EITHER the classical or PQC component remains unbroken.
-This is the standard IND-CCA2 secure combiner used in TLS 1.3
-hybrid key agreement drafts.
+The claim is that the combined KEM is IND-CCA2 if EITHER component is,
+under the assumption that HMAC-SHA3-256 is a dual PRF -- the published
+argument, applied informally to this encoding and not independently
+reviewed.  The exact claim and where it stops are in docs/DESIGN_NOTES.md
+section 5.2.
+
+What "either" covers.  Every classical component AMA pairs here is an
+elliptic-curve Diffie-Hellman (X25519, or ECDH on P-384), and none of them
+survives a cryptographically relevant quantum computer.  Against that
+adversary the combined secret therefore rests on the post-quantum component
+alone: the classical half hedges a CLASSICAL failure of the post-quantum
+KEM, and is not a second post-quantum assumption.
 
 Construction (length-prefixed encoding for domain separation)::
 
@@ -32,11 +40,12 @@ Construction (length-prefixed encoding for domain separation)::
 The length-prefixed ciphertext binding in the salt prevents
 mix-and-match and component stripping attacks.
 
-Design decision: This module uses the established HKDF-SHA3-256 combiner
-(RFC 5869) rather than the experimental Double-Helix KDF. The standard
-combiner has formal IND-CCA2 security proofs and is auditable against
-published specifications. Double-Helix KDF may be evaluated in a
-dedicated research module once peer-reviewed analysis is available.
+Design decision: This module uses an HKDF-SHA3-256 (RFC 5869) combiner and
+nothing else.  Its security argument is a published one (Bindel et al.) and
+it is auditable against published specifications; that argument is not a
+proof of this module's exact encoding (docs/DESIGN_NOTES.md section 5.2).
+The package has no other KEM combiner, and INVARIANT-19 keeps one out of the
+production path unless a cryptographic review approves it.
 
 Organization: Steel Security Advisors LLC
 Author/Inventor: Andrew E. A.
@@ -235,8 +244,9 @@ class HybridCombiner:
         bare concatenation (``ikm = classical_ss || pqc_ss``), which is mandated
         by INVARIANT-19 and is unambiguous *only* when each secret has a fixed
         width: every KEM AMA pairs here emits a fixed-width secret (32 bytes for
-        both X25519 and ML-KEM), so the split point is well-defined for every
-        production caller.  The ciphertexts and public keys, which are *not*
+        X25519 and for ML-KEM, 48 for ECDH on P-384), so the split point is
+        well-defined for every production caller, and each suite binds its own
+        label into ``info``.  The ciphertexts and public keys, which are *not*
         fixed-width, are length-prefixed in ``salt`` and ``info`` precisely
         because concatenation alone would be ambiguous for them.  A caller
         wiring :meth:`combine` to variable-length secrets outside the two

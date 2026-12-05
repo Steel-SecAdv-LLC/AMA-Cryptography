@@ -66,7 +66,7 @@ the SHA3-256 KAT, and `hybrid_combiner`'s test-only HKDF reference).
 | `src/c/dispatch/` | Runtime backend selection |
 | `include/` | Public C ABI; every exported symbol is declared here |
 | `ama_cryptography/` | Python package: crypto_api, key_management, posture, monitoring |
-| `tests/c/`, `tests/` | 97 C test suites, 292 Python test modules |
+| `tests/c/`, `tests/` | 105 C test suites, 304 Python test modules |
 | `tools/check_*.py` | Gate scripts that enforce the invariants |
 
 Design constraints governing all changes:
@@ -480,6 +480,44 @@ figure fails CI, and they were re-measured on the 5.0.0 tree on 2026-09-24 on
 an AVX-512 VBMI + VAES + VPCLMULQDQ VM matching the recorded host definition
 (method and per-run data in `docs/BENCHMARK_HISTORY.md`). CI still cannot
 re-measure them: no runner it has carries that ISA.
+
+Two items from the 2026-11-10 pass (CHANGELOG, same date), carried forward
+and unassigned. The first was a compiler and a lane that pass did not have,
+and what is left of it is narrower; the second is a gap in what a gate
+measures.
+
+The stack clearing of INVARIANT-6 is measured on Linux, x86-64 and AArch64,
+on macOS arm64 (corrected per section 6.6 on 2026-11-10: this sentence left
+macOS out, and the `C Library (macos-latest, ...)` jobs had been running both
+stack tests since the commit that added them), on the Windows x64 build
+a GNU compiler makes, which the gated MinGW job runs under Wine, and since
+2026-12-05 on the x64 library cl.exe makes, which is what the Windows wheels
+are (`C Library (MSVC x64) stack tests`; corrected per section 6.6: this
+paragraph said that build was measured by nothing, and until then it was).
+The port it asked for was made (`tests/c/residue_win64.asm`), and the
+assumption it recorded held. The first run on a cl.exe library failed all
+thirteen verdicts of `tests/c/test_stack_wipe_coverage.c`: the wipe left a
+return address 72 bytes under every depth and sixteen bytes at the top that
+nothing wrote. On that compiler the wipe is now assembly
+(`src/c/ama_stack_wipe_win64.asm`; CHANGELOG, 2026-12-05). The first run of
+`tests/c/test_stack_scrub.c` there passed 129 of 130 entry points and found
+the 130th, `ama_aes_sbox_consttime`, leaving its input in a frame the
+vectoriser made; the scan is no longer vectorised on cl.exe, and the run
+after that passed all 130. What is still
+measured by nothing is every other MSVC target: ARM64, 32-bit x86, clang in
+MSVC mode and an unoptimised build with run-time checks take the C form that
+failed on x64, the tests skip or do not build there, and no wheel is made
+for any of them. Each needs a runner of its kind and, where it has no inline
+assembly, a file of its own; until one is measured it is to be assumed to
+leave what x64 left.
+
+The instruction-count gate measures eighteen operations, none of them
+SLH-DSA, PBKDF2, Argon2id, FROST or a NIST curve. While the library's own
+hash calls still went through the stack-clearing entry points,
+SLH-DSA-SHAKE-128s key generation cost 24% more instructions (callgrind,
+gcc 14.2) and no gate moved. `tests/test_stack_scrub_surface.py` now fails
+on that cause; nothing measures the effect, for that operation or the others
+named here.
 
 ---
 

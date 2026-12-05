@@ -107,6 +107,15 @@ from ama_cryptography.pqc_backends import (
     KYBER_PUBLIC_KEY_BYTES,
     KYBER_SECRET_KEY_BYTES,
     KYBER_SHARED_SECRET_BYTES,
+    ML_DSA_87,
+    ML_DSA_NATIVE_AVAILABLE,
+    ML_DSA_SIZES,
+    NISTP_CURVE_P384,
+    NISTP_FIELD_BYTES,
+    NISTP_NATIVE_AVAILABLE,
+    SLHDSA_SHA2_256F_PUBLIC_KEY_BYTES,
+    SLHDSA_SHA2_256F_SECRET_KEY_BYTES,
+    SLHDSA_SHA2_256F_SIGNATURE_BYTES,
     SPHINCS_AVAILABLE,
     SPHINCS_BACKEND,
     SPHINCS_PUBLIC_KEY_BYTES,
@@ -124,6 +133,7 @@ from ama_cryptography.pqc_backends import (
     dilithium_verify_ctx,
     generate_dilithium_keypair,
     generate_kyber_keypair,
+    generate_slhdsa_keypair,
     generate_sphincs_keypair,
     get_pqc_backend_info,
     kyber_decapsulate,
@@ -135,8 +145,15 @@ from ama_cryptography.pqc_backends import (
     native_ed25519_verify,
     native_hkdf,
     native_hmac_sha3_256,
+    native_ml_dsa_keypair,
+    native_ml_dsa_sign_hedged,
+    native_ml_dsa_verify,
+    native_nistp_ecdh,
+    native_nistp_keypair,
     native_sha3_256,
     native_sha256,
+    slhdsa_sign,
+    slhdsa_verify,
     sphincs_sign,
     sphincs_verify,
 )
@@ -282,6 +299,10 @@ class AlgorithmType(Enum):
     AES_256_GCM = auto()  # AES-256-GCM (authenticated encryption)
     HYBRID_SIG = auto()  # Hybrid: Ed25519 + ML-DSA-65
     HYBRID_KEM = auto()  # Hybrid: X25519 + Kyber-1024
+    # Appended, never inserted: auto() numbers by position, and the members
+    # above keep the values they have always had.
+    HYBRID_SIG_PQ = auto()  # Composite: ML-DSA-87 + SLH-DSA-SHA2-256f (no elliptic curve)
+    HYBRID_KEM_P384 = auto()  # Hybrid: ECDH P-384 + ML-KEM-1024
 
 
 class CryptoBackend(Enum):
@@ -1729,34 +1750,45 @@ class HybridKEMProvider(KEMProvider):
         kyber_ct: bytes = ciphertext[self._X25519_KEY_BYTES :]
 
         # Split secret key: x25519_sk (32) || x25519_pk (32) || kyber_sk || kyber_pub.
-        # memoryview slices borrow the caller's buffer; ``bytes(secret_key)``
-        # made an immutable copy of the whole key that nothing could wipe.
         kyber_sk_end = 2 * self._X25519_KEY_BYTES + KYBER_SECRET_KEY_BYTES
-        # A plain view, not ``with``: if a callee raises, its traceback keeps
-        # the borrowed ctypes array alive, and release() would then raise
-        # BufferError over the real exception.
-        sk_view = memoryview(secret_key)
-        x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
-        kyber_pub = bytes(sk_view[kyber_sk_end:])
-        x25519_ss = native_x25519_key_exchange(sk_view[: self._X25519_KEY_BYTES], x25519_eph_pub)
-        try:
-            kyber_ss = kyber_decapsulate(
-                kyber_ct, sk_view[2 * self._X25519_KEY_BYTES : kyber_sk_end]
-            )
+        # The public halves are copied out through a view released before
+        # anything can raise: a view left in this frame would pin the caller's
+        # ``bytearray`` against ``clear()`` for as long as a failure's
+        # traceback kept the frame.
+        with memoryview(secret_key) as sk_view:
+            x25519_pub = bytes(sk_view[self._X25519_KEY_BYTES : 2 * self._X25519_KEY_BYTES])
+            kyber_pub = bytes(sk_view[kyber_sk_end:])
+        # The secret parts are lent, not sliced out of (:class:`_Borrowed`): a
+        # ``bytearray`` key as writable views of the caller's storage --
+        # ``bytes(secret_key)`` made an immutable copy of the whole key that
+        # nothing could wipe -- and a ``bytes`` key cut as ``bytes``, because
+        # the ctypes boundary refuses a read-only view of part of a buffer (a
+        # view of it raised ``TypeError`` for a key type this method's
+        # signature accepts).  The loan ends with the block on every path, and
+        # a callee that raised has its finished frames cleared, so the
+        # exception does not keep the caller's key pinned.
+        with _Borrowed(
+            secret_key,
+            (0, self._X25519_KEY_BYTES),
+            (2 * self._X25519_KEY_BYTES, kyber_sk_end),
+        ) as (x25519_sk, kyber_sk):
+            x25519_ss = native_x25519_key_exchange(x25519_sk, x25519_eph_pub)
             try:
-                # Combine with matching info binding (must match encapsulate)
-                return self._combiner.combine(
-                    classical_ss=x25519_ss,
-                    pqc_ss=kyber_ss,
-                    classical_ct=x25519_eph_pub,
-                    pqc_ct=kyber_ct,
-                    classical_pk=x25519_pub,
-                    pqc_pk=kyber_pub,
-                )
+                kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+                try:
+                    # Combine with matching info binding (must match encapsulate)
+                    return self._combiner.combine(
+                        classical_ss=x25519_ss,
+                        pqc_ss=kyber_ss,
+                        classical_ct=x25519_eph_pub,
+                        pqc_ct=kyber_ct,
+                        classical_pk=x25519_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                finally:
+                    _kc_secure_memzero(kyber_ss)
             finally:
-                _kc_secure_memzero(kyber_ss)
-        finally:
-            _kc_secure_memzero(x25519_ss)
+                _kc_secure_memzero(x25519_ss)
 
 
 #: Domain-separation label of the hybrid (Ed25519 + ML-DSA-65) signature
@@ -1797,8 +1829,11 @@ class HybridSignatureProvider(CryptoProvider):
     post-quantum ML-DSA-65 (Dilithium). Both signatures must verify
     for the combined signature to be valid.
 
-    Security: Secure against both classical and quantum adversaries
-    Transition: Safe during classical-to-quantum migration period
+    Security: EUF-CMA if either component is; against a quantum adversary
+    only the ML-DSA-65 half counts.  An informal argument, not independently
+    reviewed; the exact claim and where it stops are in docs/DESIGN_NOTES.md
+    section 5.1.  Signing does not run in fixed time (ML-DSA-65's rejection
+    loop, INVARIANT-12's carve-out).
 
     Raises:
         PQCUnavailableError: If Dilithium backend is not available
@@ -2009,6 +2044,402 @@ class HybridSignatureProvider(CryptoProvider):
         return classical_valid and pqc_valid
 
 
+#: Domain-separation label of the P-384 hybrid KEM suite, bound into the
+#: combiner's HKDF ``info`` exactly as :data:`hybrid_combiner._HYBRID_LABEL` is
+#: for the X25519 suite.  The construction is the INVARIANT-19 combiner
+#: unchanged; only the label and the classical component differ, so a secret
+#: derived under one suite can never equal one derived under the other from
+#: the same component values.  Changing this string changes every shared
+#: secret the suite derives: it is part of the format.
+HYBRID_KEM_P384_LABEL: bytes = b"ama-hybrid-kem-v2/P-384+ML-KEM-1024"
+
+
+class HybridKEMP384Provider(KEMProvider):
+    """
+    Hybrid KEM provider (ECDH P-384 + ML-KEM-1024).
+
+    The same binding construction as :class:`HybridKEMProvider` -- the
+    INVARIANT-19 combiner, HKDF-SHA3-256 over the full transcript -- with the
+    classical component on NIST P-384 (SP 800-56A rev. 3 ECC CDH) instead of
+    X25519, for deployments whose policy excludes 256-bit elliptic curves.
+
+    What this does and does not buy.  The combined secret is safe while
+    EITHER component holds.  An elliptic-curve component -- X25519 in
+    :class:`HybridKEMProvider`, P-384 here -- does not survive a
+    cryptographically relevant quantum computer, so against that adversary
+    both suites rest on ML-KEM-1024 alone.  The classical half is a hedge
+    against a classical failure of ML-KEM, and this suite keeps that hedge
+    on P-384.  It is not a second post-quantum assumption.
+
+    Key layout (P-384 points are the raw ``X || Y`` form
+    :func:`~ama_cryptography.pqc_backends.native_nistp_keypair` returns)::
+
+        public_key  = p384_pub (96 bytes) || mlkem_pub (1568 bytes)
+        secret_key  = p384_priv (48 bytes) || p384_pub (96 bytes)
+                      || mlkem_secret (3168 bytes) || mlkem_pub (1568 bytes)
+        ciphertext  = p384_ephemeral_pub (96 bytes) || mlkem_ct (1568 bytes)
+
+    Every length is checked before any component is used; a wrong-length key
+    or ciphertext raises ``ValueError`` rather than being split at whatever
+    offset it happens to have.  The peer's P-384 point is fully validated by
+    ``native_nistp_ecdh`` before the private scalar touches it.
+    """
+
+    _P384_SCALAR_BYTES: int = NISTP_FIELD_BYTES[NISTP_CURVE_P384]
+    _P384_POINT_BYTES: int = 2 * NISTP_FIELD_BYTES[NISTP_CURVE_P384]
+
+    PUBLIC_KEY_BYTES: int = _P384_POINT_BYTES + KYBER_PUBLIC_KEY_BYTES
+    SECRET_KEY_BYTES: int = (
+        _P384_SCALAR_BYTES + _P384_POINT_BYTES + KYBER_SECRET_KEY_BYTES + KYBER_PUBLIC_KEY_BYTES
+    )
+    CIPHERTEXT_BYTES: int = _P384_POINT_BYTES + KYBER_CIPHERTEXT_BYTES
+
+    def __init__(self) -> None:
+        from .hybrid_combiner import HybridCombiner
+
+        self._combiner = HybridCombiner(label=HYBRID_KEM_P384_LABEL)
+        self.algorithm = AlgorithmType.HYBRID_KEM_P384
+
+    def generate_keypair(self) -> KeyPair:
+        """Generate a P-384 keypair and an ML-KEM-1024 keypair."""
+        _enforce_invariant7()
+        p384_pk, p384_sk = native_nistp_keypair(NISTP_CURVE_P384)
+        kyber_kp = None
+        try:
+            # Every secret minted from here on is held until the KeyPair has
+            # adopted the combined key: a failure at any later step zeroes it.
+            with ScrubOnRaise() as held:
+                kyber_kp = held(generate_kyber_keypair())
+                combined_pk: bytes = p384_pk + kyber_kp.public_key
+                # Sized once and filled in place: growing a bytearray can move
+                # it, and the buffer it moved out of is freed unwiped.
+                combined_sk = held(bytearray(self.SECRET_KEY_BYTES))
+                scalar_end = self._P384_SCALAR_BYTES
+                point_end = scalar_end + self._P384_POINT_BYTES
+                kyber_sk_end = point_end + KYBER_SECRET_KEY_BYTES
+                combined_sk[:scalar_end] = p384_sk
+                combined_sk[scalar_end:point_end] = p384_pk
+                combined_sk[point_end:kyber_sk_end] = kyber_kp.secret_key
+                combined_sk[kyber_sk_end:] = kyber_kp.public_key
+                keypair = KeyPair(
+                    public_key=combined_pk,
+                    secret_key=combined_sk,
+                    algorithm=self.algorithm,
+                    metadata={
+                        "backend": "hybrid_kem_p384",
+                        "pqc_backend": KYBER_BACKEND,
+                        "classical_algorithm": "ECDH-P-384",
+                        "pqc_algorithm": "ML-KEM-1024",
+                    },
+                )
+            return keypair
+        finally:
+            _kc_secure_memzero(p384_sk)
+            if kyber_kp is not None:
+                kyber_kp.wipe()
+
+    def encapsulate(self, public_key: bytes) -> EncapsulatedSecret:
+        """Ephemeral-static ECDH on P-384, ML-KEM-1024 encapsulation, combine."""
+        _enforce_invariant7()
+        if len(public_key) != self.PUBLIC_KEY_BYTES:
+            raise ValueError(
+                f"HYBRID_KEM_P384 public key must be {self.PUBLIC_KEY_BYTES} bytes, "
+                f"got {len(public_key)}"
+            )
+        p384_pub: bytes = public_key[: self._P384_POINT_BYTES]
+        kyber_pub: bytes = public_key[self._P384_POINT_BYTES :]
+
+        # The ephemeral scalar and the component shared secrets exist only in
+        # this frame; every one is zeroed on every exit, the combined secret
+        # included until it is owned by the result.
+        eph_pk, eph_sk = native_nistp_keypair(NISTP_CURVE_P384)
+        p384_ss = None
+        kyber_result = None
+        try:
+            try:
+                p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, eph_sk, p384_pub)
+            finally:
+                _kc_secure_memzero(eph_sk)
+            kyber_result = kyber_encapsulate(kyber_pub)
+            with ScrubOnRaise() as held:
+                combined_ss = held(
+                    self._combiner.combine(
+                        classical_ss=p384_ss,
+                        pqc_ss=kyber_result.shared_secret,
+                        classical_ct=eph_pk,
+                        pqc_ct=kyber_result.ciphertext,
+                        classical_pk=p384_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                )
+                encapsulated = EncapsulatedSecret(
+                    ciphertext=eph_pk + kyber_result.ciphertext,
+                    shared_secret=combined_ss,
+                    algorithm=self.algorithm,
+                    metadata={"backend": "hybrid_kem_p384"},
+                )
+            return encapsulated
+        finally:
+            if p384_ss is not None:
+                _kc_secure_memzero(p384_ss)
+            if kyber_result is not None:
+                kyber_result.wipe()
+
+    def decapsulate(self, ciphertext: bytes, secret_key: Union[bytes, bytearray]) -> bytearray:
+        """Recover both component secrets and combine them.
+
+        The secret key is split through zero-copy views of the caller's
+        storage, and both component shared secrets are zeroed once combined:
+        the combined secret, returned in a wipeable ``bytearray``, is the only
+        secret this call leaves behind.
+        """
+        _enforce_invariant7()
+        if len(ciphertext) != self.CIPHERTEXT_BYTES:
+            raise ValueError(
+                f"HYBRID_KEM_P384 ciphertext must be {self.CIPHERTEXT_BYTES} bytes, "
+                f"got {len(ciphertext)}"
+            )
+        if len(secret_key) != self.SECRET_KEY_BYTES:
+            raise ValueError(
+                f"HYBRID_KEM_P384 secret key must be {self.SECRET_KEY_BYTES} bytes, "
+                f"got {len(secret_key)}"
+            )
+        p384_eph_pub: bytes = ciphertext[: self._P384_POINT_BYTES]
+        kyber_ct: bytes = ciphertext[self._P384_POINT_BYTES :]
+
+        # p384_priv (48) || p384_pub (96) || mlkem_sk (3168) || mlkem_pub (1568).
+        scalar_end = self._P384_SCALAR_BYTES
+        point_end = scalar_end + self._P384_POINT_BYTES
+        kyber_sk_end = point_end + KYBER_SECRET_KEY_BYTES
+        # The public halves are copied out through a view released before
+        # anything can raise: a view left in this frame would pin the caller's
+        # ``bytearray`` against ``clear()`` for as long as a failure's
+        # traceback kept the frame.
+        with memoryview(secret_key) as sk_view:
+            p384_pub = bytes(sk_view[scalar_end:point_end])
+            kyber_pub = bytes(sk_view[kyber_sk_end:])
+        # The secret parts are lent, not sliced out of (:class:`_Borrowed`): a
+        # ``bytearray`` key as writable views of the caller's storage, a
+        # ``bytes`` key cut as ``bytes`` because the ctypes boundary refuses a
+        # read-only view of part of a buffer.  The loan ends with the block on
+        # every path, and a callee that raised has its finished frames
+        # cleared, so the exception does not keep the caller's key pinned.
+        with _Borrowed(secret_key, (0, scalar_end), (point_end, kyber_sk_end)) as (
+            p384_sk,
+            kyber_sk,
+        ):
+            p384_ss = native_nistp_ecdh(NISTP_CURVE_P384, p384_sk, p384_eph_pub)
+            try:
+                kyber_ss = kyber_decapsulate(kyber_ct, kyber_sk)
+                try:
+                    # Combine with matching info binding (must match encapsulate)
+                    return self._combiner.combine(
+                        classical_ss=p384_ss,
+                        pqc_ss=kyber_ss,
+                        classical_ct=p384_eph_pub,
+                        pqc_ct=kyber_ct,
+                        classical_pk=p384_pub,
+                        pqc_pk=kyber_pub,
+                    )
+                finally:
+                    _kc_secure_memzero(kyber_ss)
+            finally:
+                _kc_secure_memzero(p384_ss)
+
+
+#: Domain-separation label of the post-quantum composite signature scheme
+#: (ML-DSA-87 + SLH-DSA-SHA2-256f), format version 1.  Both components carry
+#: it as their context string -- FIPS 204 Sec 5.2 for ML-DSA, FIPS 205 Sec
+#: 10.2 for SLH-DSA -- so each signs ``0x00 || len(label) || label || M`` and
+#: neither half is a valid standalone signature over the raw message, nor can
+#: a standalone signature (empty context, or any other) be spliced in when a
+#: key is reused across the two contexts.  Changing this string changes every
+#: composite signature: it is part of the format.
+HYBRID_SIG_PQ_DOMAIN: bytes = b"AMA-Cryptography/hybrid-sig-pq/v1/ML-DSA-87+SLH-DSA-SHA2-256f"
+
+#: The SLH-DSA parameter set of the composite, as ``pqc_backends`` names it.
+_HYBRID_SIG_PQ_SLH_PARAM_SET = "SHA2-256f"
+
+
+class HybridPQSignatureProvider(CryptoProvider):
+    """
+    Post-quantum composite signature provider (ML-DSA-87 + SLH-DSA-SHA2-256f).
+
+    Two FIPS signature schemes that rest on unrelated assumptions -- module
+    lattices (ML-DSA, FIPS 204) and hash functions alone (SLH-DSA, FIPS 205)
+    -- both NIST security category 5, composed so that BOTH signatures must
+    verify.  A forgery therefore has to defeat both, and the composite stays
+    unforgeable while either component does.  Neither component is an
+    elliptic-curve scheme, so nothing here depends on a 256-bit curve or on
+    the hardness of discrete logarithms.
+
+    Intended for long-lived signing keys (release signing, roots of trust),
+    where a 54,483-byte signature and SLH-DSA's signing cost are acceptable
+    and a signature resting on a single assumption is not.
+
+    Format v1: each component signs the message under
+    :data:`HYBRID_SIG_PQ_DOMAIN` as its context string.  ML-DSA-87 signs in
+    the hedged variant (FIPS 204 Sec 3.4, fresh ``rnd`` per signature) and
+    SLH-DSA in its hedged variant (fresh ``addrnd``), so a signature is not
+    reproducible from its inputs; verification is deterministic.
+
+    Layout (every length is fixed, and checked)::
+
+        public_key = ml_dsa_87_pk (2592) || slh_dsa_pk (64)
+        secret_key = ml_dsa_87_sk (4896) || slh_dsa_sk (128)
+        signature  = ml_dsa_87_sig (4627) || slh_dsa_sig (49856)
+
+    Raises:
+        PQCUnavailableError: If the native ML-DSA backend is not available
+        SphincsUnavailableError: If the native SLH-DSA backend is not available
+    """
+
+    ML_DSA_PK_SIZE: int = ML_DSA_SIZES[ML_DSA_87]["public_key"]
+    ML_DSA_SK_SIZE: int = ML_DSA_SIZES[ML_DSA_87]["secret_key"]
+    ML_DSA_SIG_SIZE: int = ML_DSA_SIZES[ML_DSA_87]["signature"]
+    SLH_DSA_PK_SIZE: int = SLHDSA_SHA2_256F_PUBLIC_KEY_BYTES
+    SLH_DSA_SK_SIZE: int = SLHDSA_SHA2_256F_SECRET_KEY_BYTES
+    SLH_DSA_SIG_SIZE: int = SLHDSA_SHA2_256F_SIGNATURE_BYTES
+
+    PUBLIC_KEY_BYTES: int = ML_DSA_PK_SIZE + SLH_DSA_PK_SIZE
+    SECRET_KEY_BYTES: int = ML_DSA_SK_SIZE + SLH_DSA_SK_SIZE
+    SIGNATURE_BYTES: int = ML_DSA_SIG_SIZE + SLH_DSA_SIG_SIZE
+
+    def __init__(self) -> None:
+        self.algorithm = AlgorithmType.HYBRID_SIG_PQ
+
+    def generate_keypair(self) -> KeyPair:
+        """
+        Generate a composite keypair (ML-DSA-87 + SLH-DSA-SHA2-256f).
+
+        Each component keygen runs its own pairwise consistency test before
+        its keypair is released (INVARIANT-41).
+
+        Returns:
+            KeyPair with the concatenated public and secret keys
+        """
+        _enforce_invariant7()
+        # The component secrets and the combined secret are held until the
+        # KeyPair has adopted the combined key; a refusal zeroes all of them.
+        with ScrubOnRaise() as held:
+            lattice_pk, lattice_sk = native_ml_dsa_keypair(ML_DSA_87)
+            held(lattice_sk)
+            hash_keys = held(generate_slhdsa_keypair(_HYBRID_SIG_PQ_SLH_PARAM_SET))
+
+            combined_pk = lattice_pk + hash_keys.public_key
+            # Sized once and filled in place, so no intermediate copy of
+            # either component secret is left behind unwiped.
+            combined_sk = held(bytearray(self.SECRET_KEY_BYTES))
+            combined_sk[: self.ML_DSA_SK_SIZE] = lattice_sk
+            combined_sk[self.ML_DSA_SK_SIZE :] = hash_keys.secret_key
+
+            keypair = KeyPair(
+                public_key=combined_pk,
+                secret_key=combined_sk,
+                algorithm=self.algorithm,
+                metadata={
+                    "lattice_algorithm": "ML-DSA-87",
+                    "hash_based_algorithm": "SLH-DSA-SHA2-256f",
+                    "lattice_pk_size": len(lattice_pk),
+                    "hash_based_pk_size": len(hash_keys.public_key),
+                    "security_category": 5,
+                },
+            )
+            # The combined key is the only secret copy left: zero the components.
+            _kc_secure_memzero(lattice_sk)
+            hash_keys.wipe()
+        return keypair
+
+    def sign(
+        self,
+        message: bytes,
+        secret_key: Union[bytes, bytearray],
+        precomputed_hash: Optional[bytes] = None,
+    ) -> Signature:
+        """
+        Create a composite signature (ML-DSA-87 + SLH-DSA-SHA2-256f).
+
+        Args:
+            message: Data to sign
+            secret_key: Composite secret key (ML-DSA-87 || SLH-DSA-SHA2-256f)
+            precomputed_hash: Optional pre-computed SHA3-256 hash of message,
+                recorded as ``message_hash``; it is metadata, not signed input.
+
+        Returns:
+            Signature with the two component signatures concatenated
+
+        Raises:
+            ValueError: If ``secret_key`` is not exactly the composite length
+        """
+        _enforce_invariant7()
+        if len(secret_key) != self.SECRET_KEY_BYTES:
+            raise ValueError(
+                f"HYBRID_SIG_PQ secret key must be {self.SECRET_KEY_BYTES} bytes, "
+                f"got {len(secret_key)}"
+            )
+        msg_hash = precomputed_hash if precomputed_hash is not None else native_sha3_256(message)
+
+        # The key is lent to the two signers, not sliced out of: see
+        # HybridSignatureProvider.sign and :class:`_Borrowed`.
+        with _Borrowed(secret_key, (0, self.ML_DSA_SK_SIZE), (self.ML_DSA_SK_SIZE, None)) as (
+            lattice_sk,
+            hash_sk,
+        ):
+            lattice_sig = native_ml_dsa_sign_hedged(
+                ML_DSA_87, message, lattice_sk, ctx=HYBRID_SIG_PQ_DOMAIN
+            )
+            hash_sig = slhdsa_sign(
+                message,
+                hash_sk,
+                ctx=HYBRID_SIG_PQ_DOMAIN,
+                param_set=_HYBRID_SIG_PQ_SLH_PARAM_SET,
+            )
+
+        return Signature(
+            signature=lattice_sig + hash_sig,
+            algorithm=self.algorithm,
+            message_hash=msg_hash,
+            metadata={
+                "lattice_sig_size": len(lattice_sig),
+                "hash_based_sig_size": len(hash_sig),
+                "domain": HYBRID_SIG_PQ_DOMAIN.decode("ascii"),
+            },
+        )
+
+    def verify(self, message: bytes, signature: bytes, public_key: bytes) -> bool:
+        """
+        Verify a composite signature: BOTH components must verify.
+
+        Both verifications always run -- the verdict is their conjunction,
+        computed after both have returned -- so which component rejected is
+        not observable from which work was skipped.  A signature or public
+        key of any length other than the composite's is invalid and returns
+        ``False``; nothing is split at a mismatched offset.
+
+        Returns:
+            True if both signatures are valid, False otherwise
+        """
+        _enforce_invariant7()
+        if len(public_key) != self.PUBLIC_KEY_BYTES or len(signature) != self.SIGNATURE_BYTES:
+            return False
+        lattice_pk = public_key[: self.ML_DSA_PK_SIZE]
+        hash_pk = public_key[self.ML_DSA_PK_SIZE :]
+        lattice_sig = signature[: self.ML_DSA_SIG_SIZE]
+        hash_sig = signature[self.ML_DSA_SIG_SIZE :]
+
+        lattice_valid = native_ml_dsa_verify(
+            ML_DSA_87, message, lattice_sig, lattice_pk, ctx=HYBRID_SIG_PQ_DOMAIN
+        )
+        hash_valid = slhdsa_verify(
+            message,
+            hash_sig,
+            hash_pk,
+            ctx=HYBRID_SIG_PQ_DOMAIN,
+            param_set=_HYBRID_SIG_PQ_SLH_PARAM_SET,
+        )
+        return lattice_valid and hash_valid
+
+
 class AmaCryptography:
     """
     Main AMA Cryptography Cryptographic API
@@ -2053,6 +2484,10 @@ class AmaCryptography:
             return Ed25519Provider(self.backend)
         elif self.algorithm == AlgorithmType.HYBRID_KEM:
             return HybridKEMProvider()
+        elif self.algorithm == AlgorithmType.HYBRID_SIG_PQ:
+            return HybridPQSignatureProvider()
+        elif self.algorithm == AlgorithmType.HYBRID_KEM_P384:
+            return HybridKEMP384Provider()
         elif self.algorithm == AlgorithmType.AES_256_GCM:
             return AESGCMProvider()
         else:
@@ -2409,6 +2844,8 @@ def get_pqc_capabilities() -> Dict[str, Any]:
             "ED25519": ed25519_available,
             "KYBER_1024": info["kyber_available"],
             "SPHINCS_256F": info["sphincs_available"],
+            "HYBRID_SIG_PQ": ML_DSA_NATIVE_AVAILABLE and info["sphincs_available"],
+            "HYBRID_KEM_P384": NISTP_NATIVE_AVAILABLE and info["kyber_available"],
         },
         "security_levels": {
             "ML_DSA_65": 3 if info["dilithium_available"] else None,
@@ -2416,6 +2853,8 @@ def get_pqc_capabilities() -> Dict[str, Any]:
             "ED25519": 1,  # Classical only
             "KYBER_1024": 5 if info["kyber_available"] else None,
             "SPHINCS_256F": 5 if info["sphincs_available"] else None,
+            "HYBRID_SIG_PQ": (5 if ML_DSA_NATIVE_AVAILABLE and info["sphincs_available"] else None),
+            "HYBRID_KEM_P384": (5 if NISTP_NATIVE_AVAILABLE and info["kyber_available"] else None),
         },
         "key_sizes": info.get("algorithms", {}),
         "hmac_hkdf_available": HMAC_HKDF_AVAILABLE,
@@ -3550,11 +3989,104 @@ def package_transcript(package: "CryptoPackageResult", content_digest: bytes) ->
     )
 
 
+def _package_name_text(name: object) -> Optional[str]:
+    """The characters of a string a package supplied, as an exact ``str``.
+
+    ``None`` for anything that is not a string.  The value is the package's,
+    not ours, and a ``str`` subclass can override every method a caller would
+    reach for, so the characters are read through ``str`` itself:
+
+    * ``issubclass(type(name), str)``, not ``isinstance``: ``isinstance`` also
+      believes an object whose ``__class__`` claims to be ``str``.
+    * ``str.__str__(name)``, which copies a subclass instance into an exact
+      ``str`` without calling anything the subclass defines.
+
+    A well-behaved subclass (an enum member that is also a ``str``, say) keeps
+    the meaning its characters have.
+    """
+    if not issubclass(type(name), str):
+        return None
+    return str.__str__(name)
+
+
+#: The ``AlgorithmType`` members that sign.  A package's
+#: ``metadata["signature_algorithm"]`` may name one of these and nothing else:
+#: ``KYBER_1024`` or ``AES_256_GCM`` is a member of the enum and is not a
+#: signature algorithm, and a package naming one is malformed, not signed by
+#: it.  ``tests/test_package_algorithm_resolution.py`` holds this set equal to
+#: the posture controller's signature ladder.
+_PACKAGE_SIGNATURE_ALGORITHMS: frozenset[AlgorithmType] = frozenset(
+    {
+        AlgorithmType.ED25519,
+        AlgorithmType.ML_DSA_65,
+        AlgorithmType.SPHINCS_256F,
+        AlgorithmType.HYBRID_SIG,
+        AlgorithmType.HYBRID_SIG_PQ,
+    }
+)
+
+
+def _resolve_package_signature_algorithm(name: object) -> Optional[AlgorithmType]:
+    """The ``AlgorithmType`` a package's metadata names, or ``None``.
+
+    Exact, or nothing (INVARIANT-35).  This used to be
+    ``AlgorithmType[name]`` with ``except KeyError: HYBRID_SIG``: a package
+    naming an algorithm this library does not have was verified as a hybrid
+    Ed25519 + ML-DSA-65 one, against whatever key sat under that name, and
+    reported ``key_pinned`` True for a check the package never asked for.  A
+    name that was not hashable at all (a list, in a package built by hand or
+    deserialised from elsewhere) escaped the ``except`` and raised
+    ``TypeError`` out of :func:`verify_crypto_package`, which documents that a
+    malformed package fails a layer rather than raising.  Both now resolve to
+    ``None``, and the caller records Layer 3 as failed.
+
+    The lookup is made with the name's own characters as an exact ``str``
+    (:func:`_package_name_text`), never with the value itself: a ``str``
+    subclass chooses its own ``__hash__`` and ``__eq__``, so one that was
+    unhashable raised here too, and one that hashed and compared as a member
+    it did not spell resolved to that member.
+    """
+    text = _package_name_text(name)
+    if text is None:
+        return None
+    member = AlgorithmType.__members__.get(text)
+    # A member that does not sign (a KEM, the AEAD) is not a signature
+    # algorithm a package can have been signed with.
+    return member if member in _PACKAGE_SIGNATURE_ALGORITHMS else None
+
+
+def _describe_package_name(name: object, limit: int = 80) -> str:
+    """A bounded ASCII description of a name a package supplied, for a log line.
+
+    The value is the package's, not ours.  Two properties follow from that:
+
+    * ASCII only, so a log handler on a legacy code page can still encode the
+      line (INVARIANT-43).
+    * Bounded work as well as bounded output.  ``ascii(name)[:limit]`` built
+      the whole representation before cutting it: linear in a value of any
+      size, and for a container nested deeper than the interpreter's recursion
+      limit it raised ``RecursionError`` out of :func:`verify_crypto_package`,
+      which documents that a malformed package fails a layer rather than
+      raising.  So a string is cut before it is escaped, and anything else is
+      described by its type and never by its contents.
+
+    Nothing here runs code the value supplies.  A string is read through
+    :func:`_package_name_text`, and a type is named only when its metaclass is
+    ``type`` itself, where ``__name__`` is the interpreter's own slot.
+    """
+    text = _package_name_text(name)
+    if text is not None:
+        return ascii(text[:limit])[:limit]
+    kind = type(name)
+    if type(kind) is not type:
+        return "a value that is not a string"
+    return ("a value of type " + ascii(kind.__name__))[:limit]
+
+
 def _verify_package_signature(
     content: bytes,
     package: CryptoPackageResult,
-    sig_alg: AlgorithmType,
-    sig_alg_name: str,
+    sig_alg_name: object,
     expected_public_key: Optional[bytes],
 ) -> Tuple[bool, bool]:
     """Verify a package's Layer-3 signature against a trust anchor.
@@ -3569,8 +4101,10 @@ def _verify_package_signature(
     Args:
         content: Original content that was signed.
         package: Package carrying the signature and its embedded public key.
-        sig_alg: Resolved signature algorithm.
-        sig_alg_name: Key under which the signing keypair is stored.
+        sig_alg_name: The algorithm the package names in its metadata, which
+            is also the key its signing keypair is stored under.  Resolved
+            exactly: a name that is not an ``AlgorithmType`` member fails the
+            layer and is never verified as some other algorithm.
         expected_public_key: Optional out-of-band anchor. When supplied and
             mismatched, the signature is NOT evaluated at all (fail closed).
 
@@ -3579,10 +4113,29 @@ def _verify_package_signature(
         anchor was supplied AND matched, so callers can distinguish an
         authenticity check from a bare self-consistency check (INVARIANT-37).
     """
-    if sig_alg_name not in package.keypairs:
+    sig_alg = _resolve_package_signature_algorithm(sig_alg_name)
+    if sig_alg is None:
+        logger.error(
+            "Layer 3: the package names a signature algorithm this library does "
+            "not have (%s) - refusing to verify it as any other.",
+            _describe_package_name(sig_alg_name),
+        )
         return False, False
-
-    embedded_pk = package.keypairs[sig_alg_name].public_key
+    # The package is the caller's input, not ours: a keypairs field that is
+    # not a mapping, an entry that is not a KeyPair or a public key that is
+    # not bytes fails the layer.  Each of these used to raise (TypeError or
+    # AttributeError) out of verify_crypto_package, which documents that a
+    # malformed package fails a layer rather than raising.
+    keypairs = package.keypairs
+    keypair = keypairs.get(sig_alg.name) if isinstance(keypairs, dict) else None
+    embedded_pk = keypair.public_key if isinstance(keypair, KeyPair) else None
+    if not isinstance(embedded_pk, (bytes, bytearray)):
+        logger.error(
+            "Layer 3: the package carries no %s signing public key - there is "
+            "nothing to verify its signature against.",
+            sig_alg.name,
+        )
+        return False, False
 
     if expected_public_key is not None:
         from ama_cryptography.secure_memory import constant_time_compare, lengths_match
@@ -3599,7 +4152,7 @@ def _verify_package_signature(
                 "key, package carries %d bytes — refusing to verify the "
                 "signature.",
                 len(expected_public_key),
-                sig_alg_name,
+                sig_alg.name,
                 len(embedded_pk),
             )
             return False, False
@@ -3907,15 +4460,24 @@ def verify_crypto_package(
     # ========================================================================
     # LAYER 3: Digital Signature — primary algorithm
     # ========================================================================
-    sig_alg_name = package.metadata.get("signature_algorithm", "HYBRID_SIG")
-    try:
-        sig_alg = AlgorithmType[sig_alg_name]
-    except KeyError:
-        sig_alg = AlgorithmType.HYBRID_SIG
-
-    signature_valid, key_pinned = _verify_package_signature(
-        content, package, sig_alg, sig_alg_name, expected_public_key
-    )
+    # A package without the field predates it and was signed with the default;
+    # a package that names something is held to exactly what it names.
+    if isinstance(package.metadata, dict):
+        signature_valid, key_pinned = _verify_package_signature(
+            content,
+            package,
+            package.metadata.get("signature_algorithm", "HYBRID_SIG"),
+            expected_public_key,
+        )
+    else:
+        # No metadata mapping: nothing names the algorithm and nothing the
+        # signature covers can be rebuilt.  Fails the layer; it used to raise
+        # AttributeError out of this function.
+        logger.error(
+            "Layer 3: the package's metadata is not a mapping - refusing to "
+            "verify a signature over it."
+        )
+        signature_valid, key_pinned = False, False
     results["primary_signature"] = signature_valid
     results["key_pinned"] = key_pinned
     # Backward compatibility: the key was previously named 'primary'.
@@ -4017,6 +4579,8 @@ __all__ = [
     "AESGCMProvider",
     "HybridKEMProvider",
     "HybridSignatureProvider",
+    "HybridKEMP384Provider",
+    "HybridPQSignatureProvider",
     # Unified API
     "AmaCryptography",
     # Convenience functions (AI-agent friendly)

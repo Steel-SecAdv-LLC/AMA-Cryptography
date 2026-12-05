@@ -27,7 +27,7 @@ The `HybridCombiner` class implements a binding construction combining X25519 (c
 
 ```
 # Exact layout as implemented by HybridCombiner.combine()
-# (ama_cryptography/hybrid_combiner.py:184-209). All length fields are
+# (ama_cryptography/hybrid_combiner.py, the body of combine()). All length fields are
 # u32-big-endian (via struct.pack(">I", ...)) except the component count,
 # which is a single u8 (struct.pack(">B", 2)).
 

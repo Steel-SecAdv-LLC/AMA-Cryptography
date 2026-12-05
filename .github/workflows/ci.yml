@@ -402,7 +402,7 @@ jobs:
       # -e -o pipefail fails the step at the pip error itself.
       shell: bash
       run: |
-        pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"
+        pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"
         # [legacy] + [benchmark] supply PyCA cryptography / PyNaCl, and
         # pycryptodome backs the AES-GCM differential harness.  Without them the
         # cross-implementation validation tests (tests/test_differential.py,
@@ -683,7 +683,7 @@ jobs:
 
   code-quality:
     name: Code Quality Checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
 
     steps:
@@ -727,9 +727,9 @@ jobs:
         #
         # Collection needs no native library and no editable install — verified
         # against a pristine checkout — so this stays a fast, tool-only job.
-        pip install "black==26.10.1" "ruff==0.17.3" "mypy==2.4.1" \
-                    "PyYAML==6.0.3" "types-PyYAML==6.0.12.20261030" \
-                    "types-setuptools==84.0.0.20261006" \
+        pip install "black==26.10.1" "ruff==0.17.6" "mypy==2.4.1" \
+                    "PyYAML==6.0.4" "types-PyYAML==6.0.12.20261122" \
+                    "types-setuptools==84.2.0.20261122" \
                     "pytest==9.2.0"
 
     - name: Lint with ruff
@@ -891,6 +891,36 @@ jobs:
       run: |
         python tools/check_dudect_class_staging.py
 
+    - name: "Every constant-time claim in the public headers is measured"
+      # INVARIANT-16: a header that says a function runs in constant time is
+      # a claim, and a claim nothing measures is the overstatement the
+      # invariant forbids.  Until 2026-11-22 three public briefs carried
+      # "(constant-time)" over code that is not (ama_sign covers ML-DSA-65's
+      # rejection loop; ama_verify covers vartime Ed25519 verification), and
+      # eight true claims had no wall-clock lane.  The gate attributes every
+      # claiming sentence in include/*.h to a public function and requires a
+      # dudect lane in tests/c/test_dudect.c that calls it, plus a blocking
+      # count or taint target wherever every lane is info-only; a withdrawn
+      # claim must say so in the header and cannot quietly return.
+      # tests/test_ct_claims_gate.py fails the gate on each defect by
+      # mutation.
+      run: |
+        python tools/check_ct_claims.py
+
+    - name: "Declassification points and optimizer barriers cannot move or vanish"
+      # An AMA_CT_DECLASSIFY placed before its value's last secret-dependent
+      # write declassifies an intermediate secret, and the taint gate cannot
+      # see it: Memcheck re-taints bytes a later secret write touches.  An
+      # ama_ct_value_barrier_* removed changes no result and often no
+      # instruction on today's compilers.  The gate pins both inventories per
+      # file, fails any write to a declassified object later in its block,
+      # and requires the argument comment at each point;
+      # tests/test_ct_markers_gate.py proves each by mutation, and
+      # tests/test_ct_barrier_opacity.py checks the barrier against both
+      # compilers.
+      run: |
+        python tools/check_ct_markers.py
+
     - name: "Every apt call goes through the bounded-retry helper"
       # apt-get hangs on hosted runners.  When it does the step consumes its
       # job's whole timeout-minutes and the job is CANCELLED — and a cancelled
@@ -932,7 +962,7 @@ jobs:
     # at PR time, not on the post-merge auto-docs job whose failure does
     # not block the merge that introduced it.
     name: Sphinx Docs Build (Python API)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     env:
       APT_TOTAL_BUDGET: "150"  # half the job's timeout, at most; see .github/scripts/apt-install.sh
@@ -981,7 +1011,7 @@ jobs:
 
   security-checks:
     name: Security Checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 10 -> 15: this job now compiles the native library so it can run the
     # semgrep gate's end-to-end assertion (see the build step below).  The
     # scans themselves take ~4 minutes; the build adds ~2.
@@ -1016,7 +1046,7 @@ jobs:
         # check in an unpinned release changes what the gate can catch with no
         # diff in this repository to review.  bandit matches
         # requirements-lock.txt.
-        pip install "pip-audit==2.10.1" "bandit==1.9.4" "PyYAML==6.0.3" "pytest==9.2.0"
+        pip install "pip-audit==2.10.1" "bandit==1.9.4" "PyYAML==6.0.4" "pytest==9.2.0"
 
     - name: Audit dependencies (strict, lock-file scoped)
       # Scope the audit to requirements-lock.txt — this project's pinned
@@ -1498,8 +1528,14 @@ jobs:
       # 5 and fails the step rather than passing on nothing.
       env:
         AMA_CI_REQUIRE_MEMCHECK: "1"
+      #
+      # tests/test_ct_operand_gate.py is here for the same reason: its tests
+      # that build and run the ctoperand Valgrind tool (the instrument behind
+      # dudect.yml's secret-operand-check) skipped on every pytest lane, so
+      # the tests that pin what the tool reports never ran in CI.
       run: |
-        python -m pytest tests/test_documentation_integrity_gates.py -m requires_memcheck -q
+        python -m pytest tests/test_documentation_integrity_gates.py \
+          tests/test_ct_operand_gate.py -m requires_memcheck -q
 
     - name: "Security-relevant constructions must match the code that implements them"
       # For an integrator, a cryptographic document IS the specification. When
@@ -1768,7 +1804,7 @@ jobs:
 
   benchmark-regression:
     name: Benchmark Regression Detection (${{ matrix.runner_cpu_class }})
-    # x86_64 entry uses ubuntu-latest; arm64 entry uses ubuntu-24.04-arm
+    # x86_64 entry uses ubuntu-26.04; arm64 entry uses ubuntu-24.04-arm
     # (GitHub-hosted Cortex-A78 / Graviton-class AArch64 runner).  The
     # arm-baseline.json arm entry exercises the NEON paths wired by this
     # PR (AES-GCM, ChaCha20, Argon2) end-to-end so any byte-level
@@ -1778,7 +1814,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             runner_cpu_class: x86_64
             baseline_path: benchmarks/baseline.json
           - os: ubuntu-24.04-arm
@@ -1811,7 +1847,7 @@ jobs:
         # treat as the source of truth.  Pin the value into the runner
         # matrix entry so a benchmark JSON produced by ubuntu-24.04-arm
         # is unambiguously distinguishable from one produced by
-        # ubuntu-latest x86_64 (the regression detector keys off this).
+        # ubuntu-26.04 x86_64 (the regression detector keys off this).
         ARCH=$(lscpu | awk -F: '/^Architecture:/ {gsub(/^ +/, "", $2); print $2}')
         echo "arch=${ARCH}"   >> "$GITHUB_OUTPUT"
         echo "matrix_class=${{ matrix.runner_cpu_class }}" >> "$GITHUB_OUTPUT"
@@ -1821,11 +1857,13 @@ jobs:
         # AMA_ENABLE_AVX512=ON enables the in-house AVX-512 4-way Keccak
         # kernel on x86-64 hosts (gated on runtime CPUID at dispatch
         # init, so a no-op on AArch64).  AMA_ENABLE_NATIVE_ARCH=ON adds
-        # -march=native so the benchmark exercises the host's full
-        # microarchitecture (AES-NI, BMI2, AVX2/AVX-512, NEON Crypto
-        # Extensions as appropriate).  Without these flags the benchmark
-        # numbers reflect the lowest-common-denominator generic C path,
-        # not what users actually run.
+        # -march=native so the benchmark exercises the host's
+        # microarchitecture (AES-NI, BMI2, AVX2, NEON Crypto Extensions
+        # as appropriate) -- less the host's AVX-512, which since
+        # 2026-12-05 CMakeLists.txt takes back out of every translation
+        # unit but the kernel (INVARIANT-6; the step after this one
+        # measures it).  Without these flags the benchmark numbers
+        # reflect the lowest-common-denominator generic C path.
         cmake -B build \
           -DAMA_USE_NATIVE_PQC=ON \
           -DCMAKE_BUILD_TYPE=Release \
@@ -1835,10 +1873,34 @@ jobs:
           -DAMA_ENABLE_NATIVE_ARCH=ON
         cmake --build build -j$(nproc)
 
+    - name: Hold the native build to the stack and register harness (INVARIANT-6)
+      # AMA_ENABLE_NATIVE_ARCH gives every translation unit the host's ISA, and
+      # until 2026-12-05 nothing measured what such a library leaves behind:
+      # this lane builds it with AMA_BUILD_TESTS=OFF.  Measured that day on an
+      # AVX-512 host, forty-one entry points returned with input-dependent
+      # bytes in %zmm16-31, the S-box scan kept its input in a frame gcc's
+      # 256-bit vectoriser made, and clang's bitsliced AES wrote 1,904 bytes
+      # below its wipe.  CMakeLists.txt, src/c/ama_aes_bitsliced.c and
+      # src/c/internal/ama_stack_wipe.h hold the three corrections; this step
+      # is what holds them on the compiler and the hosts this lane runs on.
+      # A second build tree, so the library the benchmark times is the one
+      # the step above built and nothing else.
+      run: |
+        cmake -B build-harness \
+          -DAMA_USE_NATIVE_PQC=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DAMA_BUILD_TESTS=ON \
+          -DAMA_BUILD_EXAMPLES=OFF \
+          -DAMA_ENABLE_AVX512=ON \
+          -DAMA_ENABLE_NATIVE_ARCH=ON
+        cmake --build build-harness --target test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
+        ./build-harness/bin/test_stack_wipe_coverage
+        ./build-harness/bin/test_stack_scrub
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip setuptools wheel
-        pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"
+        pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"
         pip install -e ".[dev]"
 
     - name: Re-sign the integrity artefact for this build's native library
@@ -1920,7 +1982,7 @@ jobs:
 
   constant-time-check:
     name: Constant-Time Verification (Smoke Test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
       APT_TOTAL_BUDGET: "450"  # half the job's timeout, at most; see .github/scripts/apt-install.sh
@@ -1998,7 +2060,8 @@ jobs:
   # This lane asserts the in-house AVX-512 4-way Keccak kernel is byte-identical
   # to the scalar and AVX2 kernels.  It used to probe /proc/cpuinfo and put
   # EVERY build/test step behind `if: have_avx512 == '1'`.  GitHub-hosted
-  # ubuntu-latest rarely exposes AVX-512, so on almost every run all steps
+  # x86-64 runners (ubuntu-latest then, ubuntu-26.04 now) rarely expose
+  # AVX-512, so on almost every run all steps
   # skipped, the job — which carries no job-level `if:` — went green having done
   # nothing, and `ci-gate` (which needs this job) counted that as success.  A
   # required check that never executed proved nothing about the kernel: the
@@ -2006,9 +2069,12 @@ jobs:
   #
   # It now runs UNCONDITIONALLY under Intel SDE — the same "emulate the ISA the
   # host lacks" approach arm-qemu.yml uses for the AArch64 and SVE2 kernels.
-  # qemu is not usable here: qemu 8.2 (ubuntu-latest) has no AVX-512 in its
-  # linux-user TCG — `-cpu max` reports AVX512F=0 and leaves XCR0 bits 5-7
-  # clear — so ama_cpuid_has_avx512_keccak() would self-skip under it.  SDE
+  # qemu is not usable here: qemu has no AVX-512 in its linux-user TCG.  8.2
+  # (the ubuntu-latest image when this was measured) reports AVX512F=0 under
+  # `-cpu max` and leaves XCR0 bits 5-7 clear, and 10.2.1 (the ubuntu-26.04
+  # image) lists AVX2 and no AVX-512 bit in target/i386/cpu.c's
+  # TCG_7_0_EBX_FEATURES — so ama_cpuid_has_avx512_keccak() would self-skip
+  # under it.  SDE
   # presents AVX-512F + AVX-512VL and enables the AVX-512 save area, and it
   # executes the real EVEX opcodes the compiler emitted, so the CPUID bundle
   # passes, the kernel actually runs, and a divergence fails the build.  Byte-
@@ -2025,7 +2091,7 @@ jobs:
   # ============================================================================
   test-avx512:
     name: AVX-512 SHA3 4-way KAT
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: test
     timeout-minutes: 20
     steps:
@@ -2042,11 +2108,19 @@ jobs:
       # what runs — the same supply-chain discipline as the SHA-pinned actions.
       # A download or checksum failure fails the job (fail-closed), it does not
       # silently drop the lane the way the old /proc/cpuinfo probe did.
+      #
+      # 9.48.0 (downloadmirror.intel.com/843185/...) stopped being served: on
+      # 2026-11-22 the URL answered 403 from Intel's origin (server AmazonS3,
+      # "Error from cloudfront"), from the CI runner and from a second network
+      # alike, so the lane failed before building anything.  10.13.1 is the
+      # version Intel's SDE download page lists; the SHA-256 below is the one
+      # that page publishes for the Linux tarball, and the 38,529,716 bytes
+      # served at this URL on that date hash to it.
       run: |
-        SDE_VER="9.48.0-2024-11-25"
+        SDE_VER="10.13.1-2026-07-28"
         SDE_TARBALL="sde-external-${SDE_VER}-lin.tar.xz"
-        SDE_URL="https://downloadmirror.intel.com/843185/${SDE_TARBALL}"
-        SDE_SHA256="3173d2a5369e3385226b488d8b75403951bc14af601435fe707d9f83e0b533e6"
+        SDE_URL="https://downloadmirror.intel.com/924984/${SDE_TARBALL}"
+        SDE_SHA256="94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50"
         curl -fsSL -o "$SDE_TARBALL" "$SDE_URL"
         echo "${SDE_SHA256}  ${SDE_TARBALL}" | sha256sum -c -
         tar xf "$SDE_TARBALL"
@@ -2059,8 +2133,8 @@ jobs:
       # code no build ships.
       run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAMA_ENABLE_AVX512=ON -DAMA_BUILD_TESTS=ON
 
-    - name: Build AVX-512 KAT test
-      run: cmake --build build --target test_sha3_avx512_kat --parallel
+    - name: Build AVX-512 KAT test and the stack and register harness
+      run: cmake --build build --target test_sha3_avx512_kat test_stack_scrub --parallel
 
     - name: Run AVX-512 KAT under Intel SDE (byte-identity vs scalar + AVX2)
       # -spr = Sapphire Rapids: presents AVX-512F + AVX-512VL and enables the
@@ -2096,9 +2170,53 @@ jobs:
         fi
         echo "AVX-512 KAT executed under Intel SDE and passed: scalar = AVX2 = AVX-512, byte-identical."
 
+    - name: Run the stack and register harness under Intel SDE (INVARIANT-6)
+      # The kernel computes the right bytes (above) and, until 2026-12-05,
+      # returned with the sponge state in %zmm16-31: twenty-four public entry
+      # points left through it with input-dependent data in registers that no
+      # exit cleared, and every test in the tree passed, this lane included.
+      # tests/c/test_stack_scrub.c now stores the whole register file after
+      # each of its entry points, on two inputs, and fails on a byte that
+      # differs.  Here it runs with AVX-512 presented, which no hosted runner
+      # guarantees: once under the default selection, once with the dispatcher
+      # pinned to the kernel (AMA_KAT_SWEEP_REQUIRED=1, so a pin SDE's CPUID
+      # did not honour is a failure and not a skip).
+      #
+      # The summary line names the registers that were stored.  It is required
+      # as written: a run that measured %ymm0-15 or %xmm0-15 only -- SDE no
+      # longer presenting the AVX-512 state, XSAVE not offering it -- exits 0
+      # and would otherwise pass for what this step is here to measure.
+      shell: bash
+      run: |
+        run_harness() {
+          local label="$1" out="$2" rc=0
+          shift 2
+          env "$@" "$SDE" -spr -- ./build/bin/test_stack_scrub | tee "$out" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::test_stack_scrub exited $rc under Intel SDE (${label})"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9]+ entry point\(s\): %zmm0-31 and %k0-7 the same on both inputs$' "$out"; then
+            echo "::error::test_stack_scrub (${label}) did not report %zmm0-31 and %k0-7 measured and the same on both inputs"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9]+ entry point\(s\): cleared, and input-independent$' "$out"; then
+            echo "::error::test_stack_scrub (${label}) did not report the stack cleared and input-independent"
+            exit 1
+          fi
+        }
+        run_harness "default selection" /tmp/stack_scrub_default.out
+        run_harness "pinned to sha3-avx512x4" /tmp/stack_scrub_avx512.out \
+          AMA_DISPATCH_ONLY=sha3-avx512x4 AMA_DISPATCH_NO_AUTOTUNE=1 AMA_KAT_SWEEP_REQUIRED=1
+        if ! grep -q "AMA_DISPATCH_ONLY='sha3-avx512x4' honoured" /tmp/stack_scrub_avx512.out; then
+          echo "::error::the pinned run did not report the AVX-512 kernel selected"
+          exit 1
+        fi
+        echo "Stack and registers measured under Intel SDE with the AVX-512 kernel selected."
+
   c-consumer:
     name: C consumer (install + link, gcc & clang, shared & static)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - name: Checkout code
@@ -2191,7 +2309,7 @@ jobs:
       - constant-time-check
       - test-avx512
       - c-consumer
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 3
     steps:
     - name: Fail unless every required job succeeded

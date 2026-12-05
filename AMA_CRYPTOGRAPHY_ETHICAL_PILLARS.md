@@ -245,17 +245,33 @@ Conclusion: Suitable for real-time cryptographic protection
 - Layer 4: HKDF-SHA3-256 key derivation (key independence) — RFC 5869
 - Optional add-ons (not core layers): SLH-DSA-SHA2-256f, ML-KEM-1024, RFC 3161 timestamping
 
-**Defense-in-Depth Proof:**
+**What layering establishes, and what it does not:**
 ```
-Single-layer failure probability: P(fail) per layer
-Multi-layer failure requires ALL layers to fail:
-P(system_fail) = ∏P(failᵢ)
+A package verifies only if every layer verifies, so a forger has to defeat
+all of them.  The forger's work is therefore bounded below by the single
+strongest layer it cannot avoid, not by a product over the layers:
 
-With P(failᵢ) ≤ 2⁻¹²⁸ for each cryptographic layer:
-P(system_fail) ≤ (2⁻¹²⁸)⁴ = 2⁻⁵¹²
+    cost(forge a package)  >=  max over required layers of cost(defeat layer)
 
-Conclusion: Defense-in-depth provides exponential security improvement
+The layers are not independent trials.  Layers 1, 2 and 4 are checked
+against material the package itself carries (the stored hash, the HMAC key,
+the HKDF master secret), so against someone who builds the whole package
+they establish integrity and internal consistency, not origin.  Origin rests
+on Layer 3 alone, and only when the verifier pins the signing key
+(verify_crypto_package: key_pinned).
+
+Within Layer 3 a composite signature is unforgeable while EITHER component
+is: HYBRID_SIG while Ed25519 or ML-DSA-65 holds, HYBRID_SIG_PQ while
+ML-DSA-87 or SLH-DSA-SHA2-256f holds.
+
+Conclusion: layering removes single points of failure in the checks a
+package must pass.  It does not multiply per-layer bounds into a smaller
+system bound, and a break of the signature layer is a break of the origin
+claim however many other layers surround it.
 ```
+
+<!-- claim-check: quoting-retired-wording -->
+This replaces a "Defense-in-Depth Proof" that multiplied a per-layer bound into `P(system_fail) ≤ (2⁻¹²⁸)⁴ = 2⁻⁵¹²`. The product assumed the four layers fail independently and that each carries origin; neither holds, as the paragraph above states, and `CRYPTOGRAPHY.md` and `docs/DESIGN_NOTES.md` already bounded the package by its signature layer. `tools/check_crypto_construction_docs.py` now rejects the retired figure wherever it reappears.
 
 **Citation:** Schneier (1999) "Attack Trees" (defense-in-depth strategy)
 

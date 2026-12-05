@@ -795,8 +795,17 @@ RETIRED_CLAIMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "for the SECRET digit (CPUID-gated by ama_has_avx2()).",
     ),
     (
+        re.compile(r"\bDouble[-\s]Helix\s+KDF\b", re.IGNORECASE),
+        "there is no Double-Helix KDF, experimental or otherwise. "
+        "ama_cryptography/double_helix_engine.py derives no key and says so "
+        "under its NON-CRYPTOGRAPHIC MODULE heading; the hybrid combiner is "
+        "HKDF-SHA3-256 and the package has no other (INVARIANT-19). "
+        "hybrid_combiner.py's docstring named one as the alternative it had "
+        "declined until 2026-12.",
+    ),
+    (
         re.compile(r"ClusterFuzzLite[^.\n]{0,80}\bOSS-Fuzz'?s infrastructure", re.IGNORECASE),
-        "ClusterFuzzLite runs on GitHub-hosted runners (runs-on: ubuntu-latest in "
+        "ClusterFuzzLite runs on GitHub-hosted runners (runs-on: ubuntu-26.04 in "
         ".github/workflows/clusterfuzzlite.yml), building in OSS-Fuzz's base-builder "
         "image; the project is not onboarded to OSS-Fuzz.",
     ),
@@ -834,6 +843,25 @@ RETIRED_CLAIMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "is category 3; ML-KEM-1024 and SLH-DSA-SHA2-256f are category 5. A FIPS "
         "140-3 security level is a different scale, and grades a module, not an "
         "algorithm.",
+    ),
+    (
+        # The layered "proof" AMA_CRYPTOGRAPHY_ETHICAL_PILLARS.md carried until
+        # 2026-12: a product of per-layer failure bounds, in each notation it
+        # could be retyped in (``2^-512``, ``2**-512``, ``2^{-512}``, the
+        # superscript form, and the product it was derived from).
+        re.compile(
+            "\\b2\\s*(?:\\^|\\*\\*)\\s*\\{?\\s*[-\u2212]\\s*512(?![0-9])"
+            "|\\b2\u207b\u2075\u00b9\u00b2"
+            "|\\(\\s*2\\s*(?:\\^|\\*\\*)?\\s*\\{?\\s*[-\u2212\u207b]\\s*"
+            "(?:128|\u00b9\u00b2\u2078)\\s*\\}?\\s*\\)\\s*(?:\\^|\\*\\*)?\\s*(?:4|\u2074)"
+            "|\u220f\\s*P\\s*\\(\\s*fail"
+        ),
+        "defense layers are not independent trials and their failure bounds do "
+        "not multiply. A package's origin rests on its signature layer alone, "
+        "and only when the verifier pins the key (verify_crypto_package: "
+        "key_pinned); Layers 1, 2 and 4 are checked against material the "
+        "package itself carries. The work to forge a package is bounded below "
+        "by its strongest unavoidable layer, not by a product over layers.",
     ),
 )
 

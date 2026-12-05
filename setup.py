@@ -48,10 +48,10 @@ from typing import Any, Callable, Optional
 #     `setuptools >= 84.2.1` to match pyproject.toml's [build-system].
 #   * wheel >= 0.48.0:        0.47.0 closes GHSA-8rrh-rw8j-w5fx and 0.48.0
 #     closes GHSA-vgq5-9859-3mmw.
-#   * cmake >= 4.4.4:         supply-chain floor (matches pyproject.toml's
+#   * cmake >= 4.4.5:         supply-chain floor (matches pyproject.toml's
 #     [build-system].requires).  CMakeLists.txt's cmake_minimum_required is
 #     3.15, but this higher floor is enforced for supply-chain security.
-#   * Cython >= 3.3.0:        floor for the math_engine extension's
+#   * Cython >= 3.3.2:        floor for the math_engine extension's
 #     `cimport numpy` typed-memoryview surface.
 #   * numpy >= 1.24.0:        provides the `numpy.pxd` headers the Cython
 #     extension absorbs at C-compile time.
@@ -73,12 +73,12 @@ _BUILD_REQS = {
     ),
     "wheel": ((0, 48, 0), "GHSA-8rrh-rw8j-w5fx, GHSA-vgq5-9859-3mmw"),
     "cmake": (
-        (4, 4, 4),
+        (4, 4, 5),
         "Dependabot supply-chain floor (pyproject.toml [build-system].requires);"
         " CMakeLists.txt cmake_minimum_required is 3.15 but this higher"
         " floor is enforced for supply-chain security",
     ),
-    "Cython": ((3, 3, 0), "math_engine cimport numpy stability floor"),
+    "Cython": ((3, 3, 2), "math_engine cimport numpy stability floor"),
     "numpy": ((1, 24, 0), "numpy.pxd headers required by math_engine"),
 }
 
@@ -117,8 +117,8 @@ def _parse_version(raw: str) -> tuple[int, int, int]:
 
 _REMEDY = (
     "  python3 -m pip install --upgrade "
-    "'setuptools>=84.2.1' 'wheel>=0.48.0' 'cmake>=4.4.4' "
-    "'Cython>=3.3.0' 'numpy>=1.24.0'\n"
+    "'setuptools>=84.2.1' 'wheel>=0.48.0' 'cmake>=4.4.5' "
+    "'Cython>=3.3.2' 'numpy>=1.24.0'\n"
 )
 
 

@@ -153,6 +153,23 @@ jobs:
         # job log.
         run: cd build && ctest --output-on-failure --verbose
 
+      - name: DIT is set on Apple Silicon (ama_ct_hw_mode_enable)
+        # The test passes on any answer the library gives truthfully, and
+        # on an Apple system that includes UNKNOWN, which is what a
+        # misspelt feature name would produce in the library and in the
+        # test alike.  Every Apple Silicon Mac implements FEAT_DIT, so on
+        # this runner the only acceptable outcome is the bit set and
+        # ENABLED reported, and a run that reached neither line fails here
+        # (INVARIANT-47).
+        if: matrix.os == 'macos-latest'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          ./build/bin/test_ct_hw_mode | tee "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF 'probe: hw.optional.arm.FEAT_DIT answered (1)' "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF '[ OK ] enable() leaves DIT bit 24 set in PSTATE' "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF '[ OK ] enable() reports ENABLED' "$RUNNER_TEMP/ct_hw_mode.txt"
+
   # ---------------------------------------------------------------------
   # AMA_USE_NATIVE_PQC=OFF configuration guard
   # ---------------------------------------------------------------------
@@ -178,8 +195,8 @@ jobs:
   # pass rather than merely compile.  Fail-closed: no continue-on-error.
   c-library-no-native-pqc:
     name: C Library (AMA_USE_NATIVE_PQC=OFF configuration guard)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     env:
       APT_TOTAL_BUDGET: "450"  # half the job's timeout, at most; see .github/scripts/apt-install.sh
 
@@ -258,6 +275,71 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Stack-scrub tests on the Windows x64 build (MinGW, run under Wine)
+        # The two stack tests ran on Linux only, and the Windows x64 calling
+        # convention does two things neither System V nor AAPCS64 does: a
+        # caller reserves a 32-byte home area above every return address,
+        # which the callee may write, and a frame of a page or more is probed
+        # by a helper that pushes a call-clobbered register.  Measured on this
+        # build the first time it was run (2026-11-10, gcc 13.2, Wine 9.0): 29
+        # of 132 verdicts of test_stack_scrub failed with up to eight
+        # input-dependent bytes, and ama_secure_stack_wipe() left 32 bytes of
+        # its own frame unwritten (src/c/ama_consttime.c, ama_stack_wipe_cap).
+        # Native PQC on, so that every row runs; the tests link the static
+        # test archive, so no DLL export is needed.  This is the GNU compiler
+        # on Windows.  MSVC, which builds the wheels, is the c-library-msvc
+        # job below.
+        #
+        # test_stack_wipe_guard is the third: on a stack too small for the
+        # deepest wipe, the fault is the system's stack overflow, inside the
+        # stack.  It ran on Linux only until 2026-12-05.
+        #
+        # An exit of 77 is the tests' own skip and fails the step: this lane
+        # installs what they need, so a skip here is a defect (INVARIANT-47).
+        shell: bash
+        env:
+          WINEDEBUG: "-all"
+          WINEDLLOVERRIDES: "mscoree,mshtml="
+        run: |
+          set -euo pipefail
+          .github/scripts/apt-install.sh wine64
+          cmake -S . -B build-mingw-tests \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x86_64-w64-mingw32.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_TESTS=ON \
+            -DAMA_BUILD_EXAMPLES=OFF
+          cmake --build build-mingw-tests \
+            --target test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub -j4
+          wine=""
+          for candidate in wine64 wine /usr/lib/wine/wine64 /usr/lib/wine/wine; do
+            if command -v "$candidate" > /dev/null; then
+              wine=$(command -v "$candidate")
+              break
+            fi
+          done
+          if [ -z "$wine" ]; then
+            echo "::error::no Wine loader found after installing wine64"
+            exit 1
+          fi
+          # The stack protector's runtime, where this toolchain ships it as a DLL.
+          ssp=$(x86_64-w64-mingw32-gcc -print-file-name=libssp-0.dll)
+          if [ -f "$ssp" ]; then
+            WINEPATH=$(dirname "$ssp")
+            export WINEPATH
+          fi
+          export WINEPREFIX="$RUNNER_TEMP/wineprefix"
+          # A Windows program ends its lines CRLF; pipefail keeps Wine's exit status.
+          "$wine" build-mingw-tests/bin/test_stack_wipe_coverage.exe | tr -d '\r' | tee "$RUNNER_TEMP/coverage.txt"
+          "$wine" build-mingw-tests/bin/test_stack_wipe_guard.exe | tr -d '\r' | tee "$RUNNER_TEMP/guard.txt"
+          "$wine" build-mingw-tests/bin/test_stack_scrub.exe | tr -d '\r' | tee "$RUNNER_TEMP/scrub.txt"
+          grep -q '^ok   the home area: 0 of 4 word(s) not zero after a wipe (4 of 4 written' "$RUNNER_TEMP/coverage.txt"
+          grep -q '^every wipe covers its depth' "$RUNNER_TEMP/coverage.txt"
+          grep -q '^ok   the wipe overflowed the stack on its guard: code c00000fd' "$RUNNER_TEMP/guard.txt"
+          grep -q '^ok   control: the mark is the calling frame' "$RUNNER_TEMP/scrub.txt"
+          grep -q '^ok   control: a word of the input left in the home area is seen' "$RUNNER_TEMP/scrub.txt"
+          grep -q 'entry point(s): cleared, and input-independent$' "$RUNNER_TEMP/scrub.txt"
+
       - name: Assert the default is still ON
         # A regression that flipped the default would make the job above green
         # for the wrong reason (it would test the default path twice).  Assert
@@ -280,6 +362,149 @@ jobs:
             exit 1
           fi
           echo "AMA_USE_NATIVE_PQC default is ON."
+
+  # ---------------------------------------------------------------------
+  # The Windows x64 library as MSVC builds it: the stack tests (INVARIANT-6)
+  # ---------------------------------------------------------------------
+  # The Windows wheels are built by cl.exe, and until this job nothing that
+  # measures the stack clearing of INVARIANT-6 had ever run on a library it
+  # built: the two tests needed GNU C inline assembly, which cl.exe does not
+  # have on x64.  They no longer do (tests/c/residue_frame.h, WITHOUT INLINE
+  # ASSEMBLY; tests/c/residue_win64.asm, which ml64 assembles).  The MinGW
+  # step above is the GNU compiler on the same calling convention, and the
+  # first time it ran it found two defects no Linux lane could see; this is
+  # the compiler that makes what ships.
+  #
+  # Its own first run (2026-12-05, cl.exe 19.52) failed every verdict of
+  # test_stack_wipe_coverage: the wipe, C on this compiler until then, left a
+  # return address under every depth and sixteen unwritten bytes at the top.
+  # It is assembly now (src/c/ama_stack_wipe_win64.asm, which has the
+  # figures), and this job is what holds that file to its three properties,
+  # to the registers it must keep, and to a fault on the guard page when the
+  # stack is too small.  The run after that was the first in which
+  # test_stack_scrub produced a verdict on a cl.exe library: 129 of 130
+  # entry points clean, and ama_aes_sbox_consttime leaving its input in a
+  # frame the vectoriser made (src/c/ama_aes_bitsliced.c has the fix; the
+  # run after it passed all 130).
+  #
+  # The runner is the image release.yml builds the Windows wheels on, and
+  # the configuration is the one setup.py asks for: Release, x64, native PQC
+  # on.  test_stack_scrub links the DLL, the artefact a wheel carries; the
+  # other two link the test archive, because the wipe's parts are not
+  # exported.
+  #
+  # Every test always runs, so that one red run shows everything they have
+  # to say.  That first run did not: the runner starts bash with -e, the
+  # first failing test ended the step, and test_stack_scrub was never
+  # started.  An exit of 77 is the tests' own skip and fails the job: this
+  # lane exists to run them, so a skip here is a defect (INVARIANT-47).
+  c-library-msvc:
+    name: C Library (MSVC x64) stack tests
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Configure (cl.exe, x64, native PQC on)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-msvc -A x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_SHARED=ON \
+            -DAMA_BUILD_STATIC=ON \
+            -DAMA_BUILD_TESTS=ON \
+            -DAMA_BUILD_EXAMPLES=OFF | tr -d '\r' | tee "$RUNNER_TEMP/configure.txt"
+          # cl.exe, not clang-cl: clang-cl has inline assembly and would take
+          # the form every other compiler does, which is not what ships.
+          grep -hE 'CMAKE_C_COMPILER_(ID|VERSION|ARCHITECTURE_ID) ' build-msvc/CMakeFiles/*/CMakeCCompiler.cmake
+          grep -qhE 'CMAKE_C_COMPILER_ID "?MSVC"?\)' build-msvc/CMakeFiles/*/CMakeCCompiler.cmake
+
+      - name: Build the stack tests (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The wipe is assembled, or the tests below measure something else.
+          grep -q '^-- Stack wipe: assembled (ml64)' "$RUNNER_TEMP/configure.txt"
+          cmake --build build-msvc --config Release \
+            --target test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub \
+            -- -m -nologo -verbosity:minimal
+
+      - name: Run them
+        shell: bash
+        run: |
+          # +e: the runner's bash is started with -e, and a failing test must
+          # not end the step before the others have run.
+          set +e
+          set -uo pipefail
+          failed=0
+          for name in test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub; do
+            echo "::group::$name"
+            ./build-msvc/bin/Release/$name.exe | tr -d '\r' | tee "$RUNNER_TEMP/$name.txt"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            echo "$name: exit $status"
+            if [ "$status" -eq 77 ]; then
+              echo "::error::$name skipped (exit 77) on the lane that exists to run it"
+              failed=1
+            elif [ "$status" -ne 0 ]; then
+              echo "::error::$name failed (exit $status)"
+              grep -E '^FAIL|^     ' "$RUNNER_TEMP/$name.txt" | head -400 || true
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          set -e
+          # The verdict lines themselves, so that a harness that printed
+          # nothing and returned 0 does not pass.
+          grep -q '^ok   the home area: 0 of 4 word(s) not zero after a wipe (4 of 4 written' "$RUNNER_TEMP/test_stack_wipe_coverage.txt"
+          grep -q '^ok   the kept registers: 12 wipe routine(s) return with every one as it was' "$RUNNER_TEMP/test_stack_wipe_coverage.txt"
+          grep -q '^every wipe covers its depth' "$RUNNER_TEMP/test_stack_wipe_coverage.txt"
+          grep -q '^ok   the wipe overflowed the stack on its guard: code c00000fd' "$RUNNER_TEMP/test_stack_wipe_guard.txt"
+          grep -q '^ok   control: a row is entered with every kept register zero' "$RUNNER_TEMP/test_stack_scrub.txt"
+          grep -q '^ok   control: the mark is the calling frame' "$RUNNER_TEMP/test_stack_scrub.txt"
+          grep -q '^ok   control: a word of the input left in the home area is seen' "$RUNNER_TEMP/test_stack_scrub.txt"
+          grep -q 'entry point(s): cleared, and input-independent$' "$RUNNER_TEMP/test_stack_scrub.txt"
+
+      - name: The DLL exports the declared ABI, the assembled wipe included
+        # ama_secure_stack_wipe() is defined in assembly on this build, so
+        # no __declspec(dllexport) reaches it and CMakeLists.txt states the
+        # export to the linker by name.  Nothing above calls it through the
+        # DLL.  This is the export rule every ELF and Mach-O library is held
+        # to (tools/check_public_api_docs.py, check_exports), on the image
+        # cl.exe links: every AMA_API declaration is exported, nothing
+        # undeclared or localised is, and the one name is asked for outright.
+        if: always()
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import importlib.util
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("gate", "tools/check_public_api_docs.py")
+          gate = importlib.util.module_from_spec(spec)
+          sys.modules["gate"] = gate
+          spec.loader.exec_module(gate)
+          dll = Path("build-msvc/bin/Release/ama_cryptography.dll")
+          exported = gate.pe_export_names(dll)
+          print(f"{dll}: {len(exported)} exports")
+          report = gate.Report()
+          gate.check_exports(report, Path("."), dll)
+          for failure in report.failures:
+              print(f"::error::{failure}")
+          if "ama_secure_stack_wipe" not in exported:
+              print("::error::ama_secure_stack_wipe is not exported by the DLL")
+              sys.exit(1)
+          sys.exit(1 if report.failures else 0)
+          PY
 
   # Python Package Build and Test
   python-package:
@@ -475,7 +700,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install "Cython>=3.3.0" "numpy>=1.24.0,<3.0.0"
+          pip install "Cython>=3.3.2" "numpy>=1.24.0,<3.0.0"
 
       # Pre-build the native C library so the install step can rely on
       # an already-populated ``build/`` directory. Mirrors the
@@ -792,7 +1017,7 @@ jobs:
   # Linting and Code Quality
   lint:
     name: Lint and Format Check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -813,9 +1038,9 @@ jobs:
           # `mypy --strict tests/` types every pytest call as `Any` and its
           # verdict changes with whether pytest happens to be installed.
           # See the longer note in ci.yml::code-quality.
-          pip install "black==26.10.1" "ruff==0.17.3" "mypy==2.4.1" \
-                      "PyYAML==6.0.3" "types-PyYAML==6.0.12.20261030" \
-                      "types-setuptools==84.0.0.20261006" \
+          pip install "black==26.10.1" "ruff==0.17.6" "mypy==2.4.1" \
+                      "PyYAML==6.0.4" "types-PyYAML==6.0.12.20261122" \
+                      "types-setuptools==84.2.0.20261122" \
                       "pytest==9.2.0"
 
       - name: Lint (ruff)
@@ -843,7 +1068,7 @@ jobs:
   # Security Audit
   security:
     name: Security Audit
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -914,7 +1139,7 @@ jobs:
   # The two checks must remain independently required in branch rulesets.
   benchmark-regression:
     name: Benchmark Regression Detection (Wheel Install)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     needs: [c-library]
     steps:
@@ -1019,7 +1244,7 @@ jobs:
   # exactly the class of regression it exists to catch.
   instruction-count-regression:
     name: Instruction Count Regression (A/B)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     needs: [c-library]
     # Retired instruction count is a property of the binary and its input, not
@@ -1043,7 +1268,8 @@ jobs:
     # acknowledgements file records such a move with its cause; the band is
     # not widened for it.
     #
-    # A/B rather than a stored baseline: ubuntu-latest spans two CPU classes
+    # A/B rather than a stored baseline: GitHub's x86-64 fleet (ubuntu-latest when
+    # this was measured, ubuntu-26.04 now) spans two CPU classes
     # about 1.45x apart, and a recorded baseline would fail closed on whichever
     # class did not record it. Both builds are measured on THIS runner in THIS
     # job, so the machine cancels out entirely.
@@ -1217,7 +1443,7 @@ jobs:
 
   docker:
     name: Docker Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     # Job-level env carries only a BOOLEAN, never the secrets themselves.
     # `secrets.*` is not allowed in a step-level `if:`, so the optional-login
@@ -1364,13 +1590,14 @@ jobs:
     needs:
       - c-library
       - c-library-no-native-pqc
+      - c-library-msvc
       - python-package
       - lint
       - security
       - benchmark-regression
       - instruction-count-regression
       - docker
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 3
     steps:
       - name: Fail unless every required job succeeded
