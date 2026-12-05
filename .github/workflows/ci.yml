@@ -1851,40 +1851,47 @@ jobs:
         ARCH=$(lscpu | awk -F: '/^Architecture:/ {gsub(/^ +/, "", $2); print $2}')
         echo "arch=${ARCH}"   >> "$GITHUB_OUTPUT"
         echo "matrix_class=${{ matrix.runner_cpu_class }}" >> "$GITHUB_OUTPUT"
-
-    - name: Build native C library
-      run: |
-        # AMA_ENABLE_AVX512=ON enables the in-house AVX-512 4-way Keccak
-        # kernel on x86-64 hosts (gated on runtime CPUID at dispatch
-        # init, so a no-op on AArch64).  AMA_ENABLE_NATIVE_ARCH=ON adds
-        # -march=native so the benchmark exercises the host's
-        # microarchitecture (AES-NI, BMI2, AVX2, NEON Crypto Extensions
-        # as appropriate) -- less the host's AVX-512, which since
-        # 2026-12-05 CMakeLists.txt takes back out of every translation
-        # unit but the kernel (INVARIANT-6; the step after this one
-        # measures it).  Without these flags the benchmark numbers
-        # reflect the lowest-common-denominator generic C path.
-        cmake -B build \
-          -DAMA_USE_NATIVE_PQC=ON \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DAMA_BUILD_TESTS=OFF \
-          -DAMA_BUILD_EXAMPLES=OFF \
-          -DAMA_ENABLE_AVX512=ON \
-          -DAMA_ENABLE_NATIVE_ARCH=ON
-        cmake --build build -j$(nproc)
+        # Which CPU this run drew, in the log.  The architecture is not the
+        # whole of it: the hosted AArch64 runners are of more than one kind,
+        # -march=native (the harness step below) means a different
+        # instruction set on each, and until 2026-12-05 a verdict of this job
+        # could not be attributed to the CPU that produced it without reading
+        # compiler diagnostics (CHANGELOG, same date).  The harness step's
+        # configure output prints what the compiler's driver made of it.
+        lscpu
 
     - name: Hold the native build to the stack and register harness (INVARIANT-6)
-      # AMA_ENABLE_NATIVE_ARCH gives every translation unit the host's ISA, and
-      # until 2026-12-05 nothing measured what such a library leaves behind:
-      # this lane builds it with AMA_BUILD_TESTS=OFF.  Measured that day on an
-      # AVX-512 host, forty-one entry points returned with input-dependent
-      # bytes in %zmm16-31, the S-box scan kept its input in a frame gcc's
-      # 256-bit vectoriser made, and clang's bitsliced AES wrote 1,904 bytes
-      # below its wipe.  CMakeLists.txt, src/c/ama_aes_bitsliced.c and
-      # src/c/internal/ama_stack_wipe.h hold the three corrections; this step
-      # is what holds them on the compiler and the hosts this lane runs on.
-      # A second build tree, so the library the benchmark times is the one
-      # the step above built and nothing else.
+      # AMA_ENABLE_NATIVE_ARCH gives every translation unit the host's ISA
+      # (-march=native, less the host's AVX-512, which CMakeLists.txt takes
+      # back out of every translation unit but the kernel).  Measured
+      # 2026-12-05 on an AVX-512 host before that: forty-one entry points
+      # returned with input-dependent bytes in %zmm16-31, the S-box scan kept
+      # its input in a frame gcc's 256-bit vectoriser made, and clang's
+      # bitsliced AES wrote 1,904 bytes below its wipe.  CMakeLists.txt,
+      # src/c/ama_aes_bitsliced.c and src/c/internal/ama_stack_wipe.h hold the
+      # three corrections; this step is what holds them on the compiler and
+      # the hosts this lane runs on.
+      #
+      # This is the one place CI builds with that option, and it is NOT what
+      # the benchmark below measures.  (Corrected per AGENTS.md section 6.6
+      # on 2026-12-05.  A step before this one built the whole library with
+      # the option, and its comment said the benchmark figures came from it;
+      # this comment called the tree here "a second build tree, so the
+      # library the benchmark times is the one the step above built".  The
+      # benchmark imports the package, the package loads the copy in its own
+      # directory first, and that copy is setup.py's build with the option
+      # OFF: each run's provenance record has said so, matched by digest.
+      # The library the earlier step built was loaded by nothing.  That step
+      # is gone; the shared library it linked is built here, in the tree
+      # whose tests run.)
+      #
+      # What the option means differs by the CPU the runner drew.  On AArch64
+      # gcc resolves it to a CPU name where it has one and to the default
+      # architecture plus every reported extension where it has not, and in
+      # the second case, with pauth among them, it authenticated every return
+      # address twice: on 2b8b1f7 this step's first binary died of SIGILL.
+      # cmake/ama_pac_ret.cmake reads what the compiler does and corrects it;
+      # the configure output below says which case this run is.
       run: |
         cmake -B build-harness \
           -DAMA_USE_NATIVE_PQC=ON \
@@ -1893,7 +1900,7 @@ jobs:
           -DAMA_BUILD_EXAMPLES=OFF \
           -DAMA_ENABLE_AVX512=ON \
           -DAMA_ENABLE_NATIVE_ARCH=ON
-        cmake --build build-harness --target test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
+        cmake --build build-harness --target ama_cryptography_shared test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
         ./build-harness/bin/test_stack_wipe_coverage
         ./build-harness/bin/test_stack_scrub
 
@@ -1940,6 +1947,18 @@ jobs:
         # against benchmarks/arm-baseline.json.  Without this, both
         # entries default to the x86 baseline and the AArch64 job
         # reports spurious regressions on every PR.
+        #
+        # `--require-build-option AMA_ENABLE_NATIVE_ARCH=OFF`: a floor is a
+        # statement about one build.  The figures here are of the library
+        # `pip install -e` built above -- setup.py's configuration, the one
+        # the wheels have, with its kernels chosen at run time -- and the
+        # baselines were measured on it.  Which library the package loads
+        # is a search order, though, and until 2026-12-05 this job also left
+        # a host-tuned one in ./build, second in that order.  The runner
+        # knows the configuration of what it loaded (the build tree whose
+        # library has the loaded object's digest); with this flag it refuses
+        # to measure anything else, before the first figure, instead of
+        # comparing another library's figures with these floors.
         NICE_PREFIX=""
         if [ "$(nice -n -10 nice 2>/dev/null)" = "-10" ]; then NICE_PREFIX="nice -n -10"; fi
         taskset -c 0 $NICE_PREFIX python benchmarks/benchmark_runner.py \
@@ -1947,6 +1966,7 @@ jobs:
           --baseline "$AMA_MATRIX_BASELINE" \
           --require-runner-class "$AMA_RUNNER_CPU_CLASS" \
           --require-populated-baseline \
+          --require-build-option AMA_ENABLE_NATIVE_ARCH=OFF \
           --output benchmarks/benchmark-results.json \
           --markdown benchmark-report.md
 

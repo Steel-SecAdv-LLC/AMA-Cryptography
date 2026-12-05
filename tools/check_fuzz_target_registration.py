@@ -120,7 +120,22 @@ _PY_HARNESS_RE = re.compile(
 #: ``-fsanitize=fuzzer,address``, and until 2026-12-05 only the second was
 #: seen (review of #434).  Each list item ends at its comma, so the
 #: repetition has one way to match.
-_HAND_BUILD_RE = re.compile(r"\.\./src/c/[\w./-]+\.c\b|-fsanitize=(?:[\w-]+,)*fuzzer")
+#:
+#: The line is read as a shell reads it.  ``-fsanitize="address,fuzzer"``,
+#: ``'-fsanitize=fuzzer'`` and ``-fsanitize=address,"fuzzer"`` are the same
+#: argument vector as the unquoted spelling, and until 2026-12-05 none of
+#: them was seen, because an item was word characters only (second review of
+#: #434).  So the quoting characters are taken out of the line first
+#: (:data:`_SHELL_QUOTING`), and an item is whatever stands between two
+#: commas of one word, which also reads ``-fsanitize=$SANITIZERS,fuzzer``.
+#: An item cannot hold white space: ``-fsanitize=address (see above),fuzzer``
+#: is prose, and the list ended at ``address``.
+_HAND_BUILD_RE = re.compile(r"\.\./src/c/[\w./-]+\.c\b|-fsanitize=(?:[^\s,]*,)*fuzzer")
+
+#: The characters a POSIX shell removes from a word: both quotes and the
+#: backslash.  Deleting them from a line gives the text the compiler would
+#: be handed, for the purpose of recognising an option in it.
+_SHELL_QUOTING = str.maketrans("", "", "\"'\\")
 
 
 def _hand_listed_builds(root: Path) -> dict[str, int]:
@@ -133,7 +148,7 @@ def _hand_listed_builds(root: Path) -> dict[str, int]:
     found: dict[str, int] = {}
     for path in sorted((root / FUZZ_DIR).glob("fuzz_*.c")):
         lines = path.read_text(encoding="utf-8").splitlines()
-        count = sum(1 for line in lines if _HAND_BUILD_RE.search(line))
+        count = sum(1 for line in lines if _HAND_BUILD_RE.search(line.translate(_SHELL_QUOTING)))
         if count:
             found[path.name] = count
     return found

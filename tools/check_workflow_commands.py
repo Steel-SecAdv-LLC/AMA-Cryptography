@@ -122,6 +122,13 @@ What is checked
     whatever token the job was granted, ``contents: write`` included — for six
     hours.  See :func:`check_job_timeouts`.
 
+``cmake build targets``
+    Every name a ``cmake --build ... --target`` gives must be a target the
+    tree's CMake files declare.  A build that names one that does not exist
+    stops there, and the steps after it never run.  ``${{ matrix.x }}`` is
+    resolved through the job's matrix; a name that cannot be read is a
+    finding.  See :func:`check_cmake_build_targets`.
+
 Known limitation, stated plainly
 --------------------------------
 The runner-label set is curated, not queried: GitHub publishes no API that
@@ -349,6 +356,7 @@ class Report:
     gate_required_jobs_checked: int = 0
     skip_chains_checked: int = 0
     job_timeouts_checked: int = 0
+    build_targets_checked: int = 0
 
     @property
     def ok(self) -> bool:
@@ -1866,6 +1874,435 @@ def check_job_timeouts(path: Path, document: Any, report: Report) -> None:
         )
 
 
+#: Commands that declare a build target, and which argument is its name.
+_CMAKE_TARGET_COMMANDS = {"add_executable": 0, "add_library": 0, "add_custom_target": 0}
+
+#: Targets a generated build system defines without the tree naming them.
+#: Read from ``cmake --build <dir> --target help`` on this tree under Ninja
+#: and under Unix Makefiles (CMake 3.28.3 and 4.5.1, 2026-12-05): these four
+#: are in both lists.  A Visual Studio spelling (``ALL_BUILD``, ``INSTALL``)
+#: is absent because no run here measured one; a workflow that needs it adds
+#: it with the measurement.
+_CMAKE_GENERATED_TARGETS = frozenset({"all", "clean", "install", "test"})
+
+_CMAKE_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CMAKE_BRACKET_OPEN_RE = re.compile(r"\[(=*)\[")
+_CMAKE_REFERENCE_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
+
+#: A shell word that ends a ``--target`` list without being an option: a
+#: redirection (``2>&1``, ``>log``) or a lone ``&``.
+_SHELL_REDIRECTION_RE = re.compile(r"^(?:\d*[<>]|&)")
+
+#: What ``${{ ... }}`` is replaced by before a ``run:`` block is tokenized,
+#: so that an expression is one shell word whatever spaces it was written
+#: with.  The delimiter cannot occur in a workflow: YAML has no NUL.
+_EXPRESSION_WORD = "\x00{}\x00"
+_EXPRESSION_WORD_RE = re.compile(r"\x00([^\x00]*)\x00")
+
+
+def _skip_cmake_comment(text: str, index: int) -> int:
+    """The offset just past the comment that starts at ``text[index] == '#'``."""
+    bracket = _CMAKE_BRACKET_OPEN_RE.match(text, index + 1)
+    if bracket:
+        closer = "]" + bracket.group(1) + "]"
+        end = text.find(closer, bracket.end())
+        return len(text) if end < 0 else end + len(closer)
+    end = text.find("\n", index)
+    return len(text) if end < 0 else end
+
+
+def _cmake_arguments(text: str, index: int) -> tuple[list[str], int]:
+    """The arguments of a command whose ``(`` is just before ``index``, and
+    the offset just past its closing ``)``.
+
+    Quoted, bracket and unquoted arguments, comments between them, and the
+    nested parentheses an ``if()`` condition uses (kept as arguments of their
+    own).  Variable references are left as written.
+    """
+    arguments: list[str] = []
+    current: Optional[str] = None
+    depth = 0
+    length = len(text)
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None:
+            arguments.append(current)
+            current = None
+
+    while index < length:
+        char = text[index]
+        opens_bracket = char == "[" and current is None
+        bracket = _CMAKE_BRACKET_OPEN_RE.match(text, index) if opens_bracket else None
+        if char == "#":
+            flush()
+            index = _skip_cmake_comment(text, index)
+        elif char == '"':
+            end = index + 1
+            while end < length and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            current = (current or "") + text[index + 1 : end]
+            index = end + 1
+        elif bracket:
+            closer = "]" + bracket.group(1) + "]"
+            end = text.find(closer, bracket.end())
+            end = length if end < 0 else end
+            arguments.append(text[bracket.end() : end])
+            index = end + len(closer)
+        elif char in " \t\r\n;":
+            flush()
+            index += 1
+        elif char == "(":
+            flush()
+            depth += 1
+            arguments.append("(")
+            index += 1
+        elif char == ")":
+            flush()
+            index += 1
+            if depth == 0:
+                return arguments, index
+            depth -= 1
+            arguments.append(")")
+        elif char == "\\" and index + 1 < length:
+            current = (current or "") + text[index : index + 2]
+            index += 2
+        else:
+            current = (current or "") + char
+            index += 1
+    flush()
+    return arguments, index
+
+
+def cmake_invocations(text: str) -> list[tuple[str, list[str]]]:
+    """``(command, arguments)`` for every command a CMake file invokes, in
+    order, the command name lower-cased (CMake matches it without case)."""
+    found: list[tuple[str, list[str]]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] == "#":
+            index = _skip_cmake_comment(text, index)
+            continue
+        name = _CMAKE_IDENTIFIER_RE.match(text, index)
+        if not name:
+            index += 1
+            continue
+        index = name.end()
+        while index < length and text[index] in " \t":
+            index += 1
+        if index < length and text[index] == "(":
+            arguments, index = _cmake_arguments(text, index + 1)
+            found.append((name.group(0).lower(), arguments))
+    return found
+
+
+def _cmake_tree_files(root: Path) -> list[Path]:
+    """The top-level ``CMakeLists.txt`` and every one it reaches through an
+    ``add_subdirectory`` with a literal directory."""
+    files: list[Path] = []
+    pending = [root / "CMakeLists.txt"]
+    while pending:
+        path = pending.pop(0)
+        if path in files or not path.is_file():
+            continue
+        files.append(path)
+        for command, arguments in cmake_invocations(path.read_text(encoding="utf-8")):
+            if command == "add_subdirectory" and arguments and "${" not in arguments[0]:
+                pending.append(path.parent / arguments[0] / "CMakeLists.txt")
+    return files
+
+
+def _cmake_list_values(invocations: Sequence[tuple[str, list[str]]]) -> dict[str, list[str]]:
+    """``{variable: values}`` for every ``set(NAME a b c)`` and
+    ``list(APPEND NAME a b c)`` whose values are all literal.  A variable set
+    in more than one place holds every value it is given anywhere: a name is
+    being looked up, not a configuration evaluated."""
+    values: dict[str, list[str]] = {}
+    for command, arguments in invocations:
+        if command == "set" and len(arguments) >= 2:
+            name, items = arguments[0], arguments[1:]
+        elif command == "list" and len(arguments) >= 3 and arguments[0] == "APPEND":
+            name, items = arguments[1], arguments[2:]
+        else:
+            continue
+        for keyword in ("CACHE", "PARENT_SCOPE"):
+            if keyword in items:
+                items = items[: items.index(keyword)]
+        if items and not any("${" in item or "$<" in item for item in items):
+            values.setdefault(name, []).extend(items)
+    return values
+
+
+def _foreach_items(arguments: Sequence[str], lists: dict[str, list[str]]) -> Optional[list[str]]:
+    """Every value a ``foreach`` gives its variable, or ``None`` where one of
+    them cannot be read from the files (a ``RANGE``, ``ZIP_LISTS``, a list no
+    ``set`` spells out)."""
+
+    def literal(argument: str) -> Optional[list[str]]:
+        whole = _CMAKE_REFERENCE_RE.fullmatch(argument)
+        if whole:
+            return lists.get(whole.group(1))
+        return None if "${" in argument else [argument]
+
+    rest = list(arguments[1:])
+    if rest[:1] == ["RANGE"]:
+        return None
+    mode = "ITEMS"
+    if rest[:1] == ["IN"]:
+        rest, mode = rest[1:], ""
+    items: list[str] = []
+    for argument in rest:
+        if not mode or (arguments[1:2] == ["IN"] and argument in ("LISTS", "ITEMS")):
+            if argument not in ("LISTS", "ITEMS"):
+                return None
+            mode = argument
+            continue
+        found = lists.get(argument) if mode == "LISTS" else literal(argument)
+        if found is None:
+            return None
+        items.extend(found)
+    return items
+
+
+@dataclass
+class CmakeTargets:
+    """What a static read of the tree's CMake files says can be built."""
+
+    #: Every target name some file declares, under any option.
+    declared: set[str] = field(default_factory=set)
+    #: ``file: name`` for each declaration whose name could not be read.
+    unreadable: list[str] = field(default_factory=list)
+
+
+def cmake_declared_targets(root: Path) -> CmakeTargets:
+    """Every build target the CMake tree under ``root`` can declare.
+
+    Read from the files, with no configure: ``add_executable``,
+    ``add_library`` and ``add_custom_target``; every macro or function that
+    passes one of its own parameters to those as the name (``add_ama_test``,
+    ``add_fuzz_target``), found by reading its body and applied wherever it is
+    called; and the names a ``foreach`` over literal items or over a list a
+    ``set`` spells out gives them.
+
+    The answer is the union over every option: a target declared under
+    ``if(AMA_BUILD_FUZZ)`` is in it whether or not a build enables that.  So
+    this decides "does the tree define such a target at all", and not "does
+    this job's configure produce it".
+
+    A declaration whose name cannot be read is listed in ``unreadable`` and
+    is not in ``declared``.  A workflow that names such a target is then
+    reported, which is the direction to be wrong in.
+    """
+    targets = CmakeTargets()
+    files = _cmake_tree_files(root)
+    parsed = {path: cmake_invocations(path.read_text(encoding="utf-8")) for path in files}
+    everything = [call for path in files for call in parsed[path]]
+    lists = _cmake_list_values(everything)
+
+    # Which commands declare a target, and in which argument.  A macro that
+    # calls another such macro is one too, so repeat until nothing is added.
+    definers = dict(_CMAKE_TARGET_COMMANDS)
+    changed = True
+    while changed:
+        changed = False
+        parameters: Optional[list[str]] = None
+        owner = ""
+        for command, arguments in everything:
+            if command in ("macro", "function") and arguments:
+                owner, parameters = arguments[0].lower(), list(arguments[1:])
+            elif command in ("endmacro", "endfunction"):
+                parameters = None
+            elif parameters is not None and command in definers and owner not in definers:
+                position = definers[command]
+                reference = arguments[position] if position < len(arguments) else ""
+                whole = _CMAKE_REFERENCE_RE.fullmatch(reference)
+                if whole and whole.group(1) in parameters:
+                    definers[owner] = parameters.index(whole.group(1))
+                    changed = True
+
+    for path in files:
+        loops: list[tuple[str, Optional[list[str]]]] = []
+        parameters = None
+        for command, arguments in parsed[path]:
+            if command in ("macro", "function") and arguments:
+                parameters = list(arguments[1:])
+            elif command in ("endmacro", "endfunction"):
+                parameters = None
+            elif command == "foreach" and arguments:
+                loops.append((arguments[0], _foreach_items(arguments, lists)))
+            elif command == "endforeach":
+                if loops:
+                    loops.pop()
+            elif command in definers and definers[command] < len(arguments):
+                names = [arguments[definers[command]]]
+                for variable, items in loops:
+                    reference = "${" + variable + "}"
+                    if items is not None and any(reference in name for name in names):
+                        names = [name.replace(reference, item) for name in names for item in items]
+                for name in names:
+                    references = _CMAKE_REFERENCE_RE.findall(name)
+                    if not references and "$" not in name:
+                        targets.declared.add(name)
+                    elif parameters is None or not set(references) <= set(parameters):
+                        # Inside a macro, a name made of its parameters is
+                        # declared where the macro is called, and read there.
+                        targets.unreadable.append(f"{path.relative_to(root).as_posix()}: {name}")
+    return targets
+
+
+def _build_target_names(tokens: Sequence[str]) -> Optional[list[list[str]]]:
+    """The names after each ``--target`` of a ``cmake --build`` command, or
+    ``None`` when ``tokens`` is not one.
+
+    ``--target`` takes every following word up to the next option, which is
+    how one command builds three targets.  ``-t`` is its short form.
+    """
+    for position, token in enumerate(tokens):
+        if _basename(token) in ("cmake", "cmake.exe") and "--build" in tokens[position + 1 :]:
+            break
+    else:
+        return None
+    groups: list[list[str]] = []
+    names: Optional[list[str]] = None
+    for token in tokens[position + 1 :]:
+        if token in ("--target", "-t"):
+            names = []
+            groups.append(names)
+        elif token.startswith("-") or _SHELL_REDIRECTION_RE.match(token):
+            names = None
+        elif names is not None:
+            names.append(token)
+    return groups
+
+
+def check_cmake_build_targets(path: Path, document: Any, report: Report) -> None:
+    """Every target a ``cmake --build ... --target`` names is one the tree
+    declares.
+
+    Why this exists
+    ---------------
+    On 2026-12-05 the benchmark job's harness step was edited to build the
+    shared library as well, and the edit named it ``ama_cryptography``.  The
+    target is ``ama_cryptography_shared``.  The configure succeeded, the build
+    stopped at ``No rule to make target 'ama_cryptography'``, and the step
+    that was the subject of the commit ran nothing on either architecture
+    (job 145771639598).  Nothing before CI could say so: the name is the
+    library's own, it is in the tree a thousand times, and it is a build
+    target nowhere.
+
+    What is checked, and what is not
+    --------------------------------
+    A literal name must be a target :func:`cmake_declared_targets` reads from
+    the CMake files, or one of the four every generated build system defines.
+    ``${{ matrix.x }}`` is every value the job's matrix gives it.  A name this
+    cannot resolve -- a shell variable, any other expression -- is a finding,
+    not a pass: nothing here is verified by being unreadable.  A ``--target``
+    with no name after it is a finding too.
+
+    The declared set is the union over every CMake option, so a target that
+    exists only under an option this job does not enable is not caught here.
+    :func:`check_cmake_gated_binaries` holds that for the binaries a job runs.
+    """
+    repo_root = path.resolve().parent.parent.parent
+    declared: Optional[CmakeTargets] = None
+
+    for job_id, job in _iter_jobs(document):
+        for _, index, step in _iter_steps({"jobs": {job_id: job}}):
+            run = step.get("run")
+            if not isinstance(run, str) or "--build" not in run:
+                continue
+            words = _EXPRESSION.sub(
+                lambda match: _EXPRESSION_WORD.format("".join(match.group("inner").split())), run
+            )
+            for tokens in _commands(words):
+                groups = _build_target_names(tokens)
+                if not groups:
+                    continue
+                if declared is None:
+                    declared = cmake_declared_targets(repo_root)
+                location = f"jobs.{job_id}.steps[{index}]"
+                for names in groups:
+                    if not names:
+                        report.findings.append(
+                            Finding(
+                                workflow=path.name,
+                                location=location,
+                                message="`cmake --build ... --target` names no target",
+                                remedy="name the targets, or drop `--target` to build `all`.",
+                            )
+                        )
+                    for name in names:
+                        _judge_build_target(path, location, job, name, declared, report)
+
+
+def _judge_build_target(
+    path: Path,
+    location: str,
+    job: dict[str, Any],
+    name: str,
+    declared: CmakeTargets,
+    report: Report,
+) -> None:
+    """One ``--target`` word: resolve it, and report it unless every value it
+    can take is a target."""
+    shown = _EXPRESSION_WORD_RE.sub(lambda match: "${{ " + match.group(1) + " }}", name)
+    expression = _EXPRESSION_WORD_RE.fullmatch(name)
+    candidates: Optional[list[str]]
+    if expression and expression.group(1).startswith("matrix."):
+        candidates = _matrix_values(job, expression.group(1)[len("matrix.") :])
+    elif "\x00" in name or "$" in name or "`" in name:
+        candidates = None
+    else:
+        candidates = [name]
+    if candidates is None:
+        report.findings.append(
+            Finding(
+                workflow=path.name,
+                location=location,
+                message=(
+                    f"`cmake --build ... --target {shown}` names a target that "
+                    f"cannot be read from the workflow"
+                ),
+                remedy=(
+                    "name the target literally, or through a `matrix` dimension "
+                    "whose values are literal. An unreadable name is not verified."
+                ),
+            )
+        )
+        return
+    for candidate in candidates:
+        report.build_targets_checked += 1
+        if candidate in declared.declared or candidate in _CMAKE_GENERATED_TARGETS:
+            continue
+        near = sorted(
+            target for target in declared.declared if candidate in target or target in candidate
+        )
+        hint = f" Declared with a similar name: {', '.join(near[:6])}." if near else ""
+        unreadable = (
+            f" ({len(declared.unreadable)} declaration(s) could not be read: "
+            f"{'; '.join(declared.unreadable[:4])}.)"
+            if declared.unreadable
+            else ""
+        )
+        report.findings.append(
+            Finding(
+                workflow=path.name,
+                location=location,
+                message=(
+                    f"`cmake --build ... --target {candidate}` names a target no "
+                    f"CMake file in this tree declares{unreadable}"
+                ),
+                remedy=(
+                    "name a target that add_executable, add_library or "
+                    "add_custom_target (directly or through the tree's macros) "
+                    f"declares.{hint} The build stops at the first unknown "
+                    "target and runs nothing after it."
+                ),
+            )
+        )
+
+
 #: Non-vacuity floor (H7): the repository ships 14 workflow files.  Pinned so a
 #: deleted or wrong-path workflow set cannot leave the sweep reporting PASS over
 #: nothing -- the same zero-input vacuity the aggregating-gate audit carried.
@@ -1912,6 +2349,7 @@ def sweep(workflows_dir: Path, required: Collection[str] | None = None) -> Repor
         check_gate_jobs_run_their_payload(path, document, report)
         check_skip_propagation(path, document, report)
         check_job_timeouts(path, document, report)
+        check_cmake_build_targets(path, document, report)
 
     # Non-vacuity floor (H7): an empty (or near-empty) workflow directory left
     # this sweep with no findings and reporting PASS -- the same zero-input
@@ -1961,7 +2399,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"{report.pytest_steps_checked} pytest invocation(s), "
         f"{report.gate_required_jobs_checked} gate-required job(s), "
         f"{report.skip_chains_checked} job(s) below a conditional job, "
-        f"{report.job_timeouts_checked} job timeout(s)."
+        f"{report.job_timeouts_checked} job timeout(s), "
+        f"{report.build_targets_checked} cmake build target(s)."
     )
     if report.labels_unresolved:
         # Never counted as verified, and each is a finding below.

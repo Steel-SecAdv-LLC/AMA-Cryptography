@@ -1465,7 +1465,9 @@ fails a floating `*-latest` label the ruleset snapshot does not hold (the
 sixth class, below), compiles every extracted `python -c` payload after
 applying the shell's own double-quote unescaping, rejects POSIX single-quoting in `*_WINDOWS`
 cibuildwheel variables and `shell: cmd` steps, and checks every step using a
-release-creating action for the three properties above. A `${{ ... }}`
+release-creating action for the three properties above. It holds every target
+a `cmake --build ... --target` names to the targets the tree's CMake files
+declare (the seventh class, below). A `${{ ... }}`
 expression counts as neither true nor false there: a step that drives `draft:`
 from the same condition as `prerelease:` has handled the case, and the checker
 does not second-guess a value it cannot evaluate. Both directions are pinned by
@@ -1528,6 +1530,35 @@ holds. The curated label table was re-verified against the runner-images
 README the same day: `macos-14` (every macOS 14 image retired on 2026-11-02)
 moved from supported to retired, and `ubuntu-26.04`, `ubuntu-26.04-arm`,
 `windows-2025-vs2026` and the other current labels were added.
+
+**A seventh class: a build target the tree does not declare.** On 2026-12-05
+the benchmark job's harness step was edited to build the shared library as
+well, under the name `ama_cryptography`. The target is
+`ama_cryptography_shared`. The configure succeeded, the build stopped at `No
+rule to make target 'ama_cryptography'`, and the step ran nothing on either
+architecture (job 145771639598, head `94408c6`). The step had not been
+executed before it was pushed, and nothing short of executing it could have
+said so: the name is the library's own. `check_cmake_build_targets` reads the
+declared targets from the CMake files with no configure -- `add_executable`,
+`add_library` and `add_custom_target`, every macro or function that passes a
+parameter of its own to one of those as the name (`add_ama_test`,
+`add_fuzz_target`), and the names a `foreach` over literal items or over a
+list a `set` spells out gives them -- and fails a `--target` that is none of
+them and none of the four every generated build system defines (`all`,
+`clean`, `install`, `test`; read from `--target help` under Ninja and Unix
+Makefiles). `${{ matrix.x }}` is every value the job's matrix gives it. A
+name it cannot read (a shell variable, any other expression) and a
+declaration it cannot read are both findings, never passes. Measured the
+same day: the CMake files declare 142 names, none of them unreadable, and
+the workflows give 52 to `--target`, 34 of those through the two fuzzing
+matrices. The reader is not
+only tested against itself: one row of `tests/test_workflow_command_checks.py`
+configures this tree and requires every target CMake's File API reports
+(122 under the default options) to be in the set read from the files.
+*Limit, stated:* the declared set is the union over every option, so a
+target that exists only under an option the job does not enable is not
+caught by this class; `check_cmake_gated_binaries` holds that for the
+binaries a job runs.
 
 **Stated limitation.** GitHub publishes no API enumerating available hosted
 labels, so `SUPPORTED_LABELS` is a curated table carrying the date and source
