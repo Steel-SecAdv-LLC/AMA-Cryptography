@@ -71,6 +71,20 @@
  * its return clears the registers.  The rows hold the property; the barrier
  * is one of two things that produce it.
  *
+ * CORRECTED 2026-12-05 (AGENTS.md section 6.6).  The register rows have the
+ * limit the dead-stack rows had: they find a word of a value the row names,
+ * and nothing else.  With the opt-in AVX-512 Keccak kernel compiled in
+ * (AMA_ENABLE_AVX512=ON), twenty-four ML-KEM and ML-DSA entry points
+ * returned with the sponge state in %zmm16-31 and every row here passed,
+ * %zmm16-31 dumped and searched: what the kernel leaves is the permutation's
+ * state after the last call, from which a key is sampled, and no word of the
+ * key itself.  tests/c/test_stack_scrub.c now stores the whole vector
+ * register file after each of its 130 entry points on two sets of inputs
+ * and fails on any byte that differs (THE REGISTERS there, and
+ * tests/c/residue_regfile.h); that is what found it and what holds it.  The
+ * rows here stay for what that check does not read, the general registers,
+ * and as the record of the values that were found.
+ *
  * AARCH64 (added 2026-11-08, after review asked for it).  The same rows dump
  * x0-x18, q0-q31 and, where the kernel reports SVE, z0-z31 at the vector
  * length.  Measured there before the cures (gcc 13.3, qemu-aarch64 8.2):

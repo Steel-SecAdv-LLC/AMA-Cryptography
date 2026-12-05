@@ -387,7 +387,10 @@ endif()
 # Scrubbed entry points (INVARIANT-6): every secret-handling export returns
 # with the stack it used cleared, and with nothing input-dependent in its own
 # frame.  The harness names no secret: it reads what a call leaves below its
-# caller on two different sets of inputs (test_stack_scrub.c).  The library's
+# caller on two different sets of inputs (test_stack_scrub.c), and, with GNU
+# C on x86-64 and AArch64, what it leaves in the vector and mask registers
+# (residue_regfile.h: the whole file, zeroed before the call and stored after
+# it, the same on both inputs or the row fails).  The library's
 # own flags decide which depths apply, and the probe is always -O2, so they
 # reach it as data from an object compiled with the directory's flags
 # (stack_scrub_build.c).  x86-64 and AArch64; every other target skips (77).

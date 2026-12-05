@@ -116,13 +116,26 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
  * Told not to vectorise, the same compiler keeps the five values the scan
  * needs in registers and stores nothing of the input (read from its output
  * for 19.29, 19.44, 19.51 and the current release; the lane that measured
- * the defect holds it).  The directive is cl.exe's own and changes no other
- * compiler's output: gcc and clang vectorise the scan without spilling it
- * and their rows were already clean.
+ * the defect holds it).  That directive is cl.exe's own and changes no other
+ * compiler's output: for the x86-64 baseline and for AArch64, gcc and clang
+ * vectorise the scan without spilling it, and those rows were already clean.
+ *
+ * Not so for gcc where the translation unit has AVX (AMA_ENABLE_NATIVE_ARCH,
+ * the one build that gives it to this file).  Measured 2026-12-05, gcc 13.3
+ * -O3 -march=native: the scan became 256-bit code in a 488-byte aligned
+ * frame with the widened comparison stored in it, and the row reported 27
+ * bytes kept and 124 that differed with the input (gcc 14.2: 35 and 124).
+ * Told not to vectorise this function, both compile the loop the source
+ * says and the row is clean.  __AVX__ is the condition, so the default
+ * build's object is what it was.  clang 18.1 was measured in the same build
+ * and needs nothing: it vectorises the scan there too, and stores none of it.
  *
  * @param x Input byte
  * @return S-box output byte
  */
+#if defined(__AVX__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
+#endif
 uint8_t ama_aes_sbox_consttime(uint8_t x) {
     uint8_t result = 0;
 #if defined(_MSC_VER) && !defined(__clang__)

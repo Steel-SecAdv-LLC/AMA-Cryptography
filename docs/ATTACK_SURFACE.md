@@ -116,7 +116,7 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_keypair_generate` | 5 | — | — | 1 |
 | `ama_kyber_decapsulate` | 7 | 1 | 1 | 1 |
 | `ama_kyber_encapsulate` | 6 | 1 | 1 | 1 |
-| `ama_kyber_keypair` | 6 | 1 | — | 1 |
+| `ama_kyber_keypair` | 7 | 1 | — | 1 |
 | `ama_kyber_keypair_from_seed` | 1 | 1 | 1 | 1 |
 | `ama_lms_pubkey_params` | 1 | 1 | — | 1 |
 | `ama_lms_signature_length` | 1 | 1 | — | 1 |

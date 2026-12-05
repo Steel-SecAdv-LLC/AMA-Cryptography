@@ -92,19 +92,19 @@ Measured as non-empty-allowed `wc -l` over source files in each scope.
 | Scope | Files | Lines |
 |-------|------:|------:|
 | Library Python (`ama_cryptography/*.py`) | 32 | 46,352 |
-| Native C (`src/c/**/*.c`, `include/**/*.h`) | 94 | 58,416 |
-| Library total (Python + C + headers) | 126 | **104,768** |
+| Native C (`src/c/**/*.c`, `include/**/*.h`) | 94 | 58,537 |
+| Library total (Python + C + headers) | 126 | **104,889** |
 | Top-level Python (monitors, benchmarks, demos) | 2 | 1,472 |
-| Tests (`tests/**/*.py`) | 305 | 152,343 |
+| Tests (`tests/**/*.py`) | 305 | 152,512 |
 | Cython (`*.pyx`, `*.pxd`) | 7 | 1,984 |
-| **Whole project** (source + docs + config) | 846 | **527,307** |
+| **Whole project** (source + docs + config) | 847 | **528,826** |
 
 **Library total (the figure that most closely tracks "library size"):
-104,768 lines** across 126 files under `ama_cryptography/`, `src/c/`,
+104,889 lines** across 126 files under `ama_cryptography/`, `src/c/`,
 and `include/`. This supersedes any "11,246 LoC" claim that may have
 appeared externally.
 
-**Whole-project total** (`527,307` lines across Python, C, headers,
+**Whole-project total** (`528,826` lines across Python, C, headers,
 Cython, Markdown, YAML/TOML/JSON config, CMake and Makefiles) is the
 broader figure some external claims may have been referencing. Reproduce
 it with:
@@ -155,7 +155,7 @@ excluded.
 
 ### Scope Composition
 
-The gap between "library" and "whole project" is informative: only **19.9%** of the repository is library code. The rest is tests, docs,
+The gap between "library" and "whole project" is informative: only **19.8%** of the repository is library code. The rest is tests, docs,
 config, vendored vector corpora, and scaffolding — verification
 artifacts outweighing library code is a healthy ratio for a security
 library that takes verification seriously, but the vendored share means
@@ -163,16 +163,16 @@ the whole-project figure overstates hand-written code.
 
 | Scope                                | Lines    | % of whole | Paths                                                   |
 |--------------------------------------|---------:|-----------:|---------------------------------------------------------|
-| Library (Python + C + headers) | 104,768 | 19.9% | `ama_cryptography/` + `src/c/` + `include/` |
-| Tests | 152,343 | 28.9% | `tests/**/*.py` |
+| Library (Python + C + headers) | 104,889 | 19.8% | `ama_cryptography/` + `src/c/` + `include/` |
+| Tests | 152,512 | 28.8% | `tests/**/*.py` |
 | Top-level Python | 1,472 | 0.3% | `*.py` at repo root |
 | Cython | 1,984 | 0.4% | `*.pyx` + `*.pxd` |
-| Everything else (remainder) | 266,740 | 50.6% | `*.md`, `*.yml`, `*.toml`, `*.json`, CMake, Makefile, plus `.c`/`.h`/`.py` outside the scopes above (`tests/c/`, `fuzz/`, `tools/`, `benchmarks/`, `examples/`) |
-| **Whole-project total** | **527,307** | **100%** | sum of the scopes above |
+| Everything else (remainder) | 267,969 | 50.7% | `*.md`, `*.yml`, `*.toml`, `*.json`, CMake, Makefile, plus `.c`/`.h`/`.py` outside the scopes above (`tests/c/`, `fuzz/`, `tools/`, `benchmarks/`, `examples/`) |
+| **Whole-project total** | **528,826** | **100%** | sum of the scopes above |
 
-Test code (28.9%) is roughly 1.5x the size of the library (19.9%) — i.e. the test-to-library ratio is roughly **1.45**, and that
+Test code (28.8%) is roughly 1.5x the size of the library (19.8%) — i.e. the test-to-library ratio is roughly **1.45**, and that
 counts only `tests/**/*.py`; the C test suite under `tests/c/` lands
-in the remainder row. The remainder (50.6%) is dominated by the
+in the remainder row. The remainder (50.7%) is dominated by the
 vendored NIST ACVP and Wycheproof JSON corpora (76,230 lines of `*.json` alone) and by this repository's Markdown, not by config.
 
 ### Reproduction
@@ -238,7 +238,7 @@ git ls-files -z | tr '\0' '\n' \
 | Scope | Count |
 |-------|------:|
 | Python test files under `tests/` matching the static regex | 300 |
-| Syntactic `def test_` matches under `tests/**/*.py` | **7,473** |
+| Syntactic `def test_` matches under `tests/**/*.py` | **7,479** |
 | `test_*.c` files under `tests/c/` (ctest-registered) | 104 |
 | `bench_*.c` files under `tests/c/` (standalone, not in ctest) | 0 |
 | `fuzz_*.c` sources under `fuzz/` | 16 |

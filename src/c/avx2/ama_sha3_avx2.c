@@ -104,8 +104,13 @@ static inline void keccak_x4_unpack(uint64_t states[4][25], int i, __m256i v) {
 
 /* One Keccak-f[1600] round, 4-way: state A in, state E out (never the same
  * array -- the caller alternates two, so no state copy is ever made, which
- * was the last load-to-store-only chain left for clang to move as VMOVAPS). */
-static inline void kx4_round(const __m256i A[25], __m256i E[25], uint64_t rc) {
+ * was the last load-to-store-only chain left for clang to move as VMOVAPS).
+ *
+ * The name ends in _avx2 because tools/check_avx_scoping.py reads a symbol
+ * by its name: gcc 13.3 -O3 keeps this function out of line, and as
+ * `kx4_round` it was 225 YMM instructions in what that gate takes for
+ * portable code.  (The gate passed in CI, on gcc 15.2, with the old name.) */
+static inline void kx4_round_avx2(const __m256i A[25], __m256i E[25], uint64_t rc) {
     __m256i C[5], D[5];
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 25
@@ -170,8 +175,8 @@ void ama_keccak_f1600_x4_avx2(uint64_t states[4][25]) {
 #pragma GCC unroll 1
 #endif
     for (int round = 0; round < 24; round += 2) {
-        kx4_round(S, T, RC[round]);
-        kx4_round(T, S, RC[round + 1]);
+        kx4_round_avx2(S, T, RC[round]);
+        kx4_round_avx2(T, S, RC[round + 1]);
     }
 
     /* Unpack back to separate states */

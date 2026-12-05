@@ -511,6 +511,25 @@ for any of them. Each needs a runner of its kind and, where it has no inline
 assembly, a file of its own; until one is measured it is to be assumed to
 leave what x64 left.
 
+The registers of INVARIANT-6 are measured since 2026-12-05 by the same
+harness (CHANGELOG, same date; `tests/c/residue_regfile.h`): the whole vector
+and mask register file after each of its 130 entry points, on two sets of
+inputs, with GNU C on x86-64 and AArch64. It found the opt-in AVX-512 Keccak
+kernel leaving its state in `%zmm16-31` behind twenty-four entry points, and,
+the first time it was run on an `AMA_ENABLE_NATIVE_ARCH` build, three more
+defects there; all four are remediated. CI measures `%zmm16-31` in one lane
+only, under Intel SDE (`AVX-512 SHA3 4-way KAT`), because no hosted runner is
+sure to have AVX-512; the SVE2 kernels were measured by hand under QEMU at
+128, 256 and 512 bits, and in CI at whatever length a lane's CPU presents.
+What nothing measures, carried forward and unassigned: the registers of a
+library cl.exe builds. That compiler has no `zero_call_used_regs`, so no
+public exit of a Windows wheel clears a register, the harness's register
+check is GNU C inline assembly, and the rule that holds on the other
+platforms is to be assumed not to hold there until an exit that clears them
+exists and is measured. And the general registers are read only by the
+needle rows of `tests/c/test_register_residue.c`, which find the values they
+name and nothing else.
+
 The instruction-count gate measures eighteen operations, none of them
 SLH-DSA, PBKDF2, Argon2id, FROST or a NIST curve. While the library's own
 hash calls still went through the stack-clearing entry points,

@@ -384,8 +384,8 @@ else()
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fomit-frame-pointer")
 
-    # -march=native enables the full ISA of the build host (AVX2, SHA-NI,
-    # AES-NI, BMI2, AVX-512 etc.).  It is appended to the GLOBAL
+    # -march=native enables the ISA of the build host (AVX2, SHA-NI, AES-NI,
+    # BMI2 and the rest; not its AVX-512, below).  It is appended to the GLOBAL
     # CMAKE_C_FLAGS_RELEASE, so it deliberately applies to every TU — a strict
     # superset of the per-file SIMD scoping the default build relies on.  That
     # is intentional and confined to one use: host-tuned benchmark/local builds,
@@ -398,9 +398,73 @@ else()
     # src/c/avx512" and the objdump scoping gate describe the DEFAULT build,
     # which is what ships; this knob is the one documented exception — opt-in,
     # global by design, and never on a release artefact.
+    #
+    # WITHOUT THE HOST'S AVX-512 (INVARIANT-6).  A public entry point clears
+    # its registers on return through zero_call_used_regs("all") (AMA_API),
+    # and on a translation unit that has AVX-512 neither compiler's expansion
+    # of that reaches %zmm16-31: gcc 13.3 emits VZEROALL and KXORW, clang 18.1
+    # VXORPS on %ymm0-15, and the upper sixteen keep what the function left.
+    # Measured 2026-12-05 on an AVX-512 host with -march=native alone (gcc
+    # 13.3, Release): forty-one of the 130 entry points of
+    # tests/c/test_stack_scrub.c returned with input-dependent bytes in
+    # %zmm16-31 -- SHA-256, the AES ones, Argon2id, P-521, ML-KEM, ML-DSA and
+    # the hybrid ones -- and none once the general code could not name those
+    # registers.  So the host's AVX-512 stays where the default build keeps
+    # it: in src/c/avx512, whose kernel clears all thirty-two registers itself
+    # and takes -mavx512f -mavx512vl per file (AMA_ENABLE_AVX512), after these
+    # flags on its command line.  Everything else the host has is enabled.
+    #
+    # Which flags take it away is the compiler's to say, so it is asked.
+    # Measured on that host (AVX10.1, which gcc 14 and clang 18 know and gcc
+    # 13 does not): gcc 13.3 needs -mno-avx512f; gcc 14.2 answers that flag
+    # with a warning and leaves __AVX512F__ defined ("cannot disable AVX10
+    # instructions when AVX10.1-512 is available"), clang 18.1 leaves it
+    # defined without one, and both need -mno-avx10.1 as well, which gcc 13.3
+    # rejects.  Each candidate is compiled with -Werror against the two macros
+    # that mean thirty-two vector registers; the first that leaves neither is
+    # used, and a compiler none of them works for does not configure: it
+    # would build the library the measurement above describes.  (With gcc 14
+    # the AVX-512 kernel's own -mavx512f then draws a warning that
+    # -mno-avx10.1 "cannot disable AVX512 instructions", which is the
+    # intention there.)
     if(AMA_ENABLE_NATIVE_ARCH)
-        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -march=native")
-        message(STATUS "Native arch: -march=native enabled (host-optimized, GLOBAL; benchmark/local only)")
+        set(AMA_NATIVE_ARCH_FLAGS "-march=native")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            include(CheckCSourceCompiles)
+            set(_ama_native_found FALSE)
+            set(_ama_native_index 0)
+            foreach(_ama_native_minus
+                    ""
+                    "-mno-avx512f"
+                    "-mno-avx512f -mno-avx10.1"
+                    "-mno-avx512f -mno-avx10.1-256")
+                set(_ama_native_saved "${CMAKE_REQUIRED_FLAGS}")
+                set(CMAKE_REQUIRED_FLAGS "-march=native ${_ama_native_minus} -Werror")
+                check_c_source_compiles("
+                    #if defined(__AVX512F__) || defined(__AVX10_1__)
+                    #error this translation unit can name the registers AVX-512 adds
+                    #endif
+                    int main(void) { return 0; }" AMA_NATIVE_ARCH_WITHOUT_AVX512_${_ama_native_index})
+                set(CMAKE_REQUIRED_FLAGS "${_ama_native_saved}")
+                if(AMA_NATIVE_ARCH_WITHOUT_AVX512_${_ama_native_index})
+                    string(STRIP "-march=native ${_ama_native_minus}" AMA_NATIVE_ARCH_FLAGS)
+                    set(_ama_native_found TRUE)
+                    break()
+                endif()
+                math(EXPR _ama_native_index "${_ama_native_index} + 1")
+            endforeach()
+            if(NOT _ama_native_found)
+                message(FATAL_ERROR
+                    "AMA_ENABLE_NATIVE_ARCH: ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} "
+                    "leaves AVX-512 or AVX10 enabled for this host under every flag set this "
+                    "file knows.  A library built that way returns from its public entry "
+                    "points with input-dependent bytes in %zmm16-31 (INVARIANT-6).  Build "
+                    "without AMA_ENABLE_NATIVE_ARCH; AMA_ENABLE_AVX512=ON still gives the "
+                    "AVX-512 kernel.")
+            endif()
+        endif()
+        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${AMA_NATIVE_ARCH_FLAGS}")
+        message(STATUS "Native arch: ${AMA_NATIVE_ARCH_FLAGS} enabled (host-optimized, GLOBAL; benchmark/local only)")
     endif()
 
     # -funroll-loops helps the Keccak-f[1600] 24-round permutation loop
@@ -546,6 +610,25 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     string(APPEND AMA_STATIC_CT_KERNEL_FLAGS " -mtune-ctrl=^use_leave")
 endif()
 
+# VZEROUPPER at the end of every AVX kernel, stated -- not left to tuning
+# (INVARIANT-6).  A public entry point clears %xmm0-15 on return (AMA_API,
+# zero_call_used_regs("all") in a baseline translation unit: legacy-SSE
+# PXOR, which leaves bits 128-255 alone), so the upper halves of %ymm0-15
+# are cleared by one thing only, the VZEROUPPER a compiler puts before the
+# return of a function that used them.  That is a tuning default.  Measured
+# 2026-12-05: gcc 13.3 and clang 18.1 both omit it under -mtune=knl, clang
+# under -mtune=btver2 as well, and both emit it again with -mvzeroupper,
+# after -mno-vzeroupper too.  With it off for the whole build
+# (-DCMAKE_C_FLAGS=-mno-vzeroupper, gcc 13.3 -O3, LTO) thirty-two entry
+# points -- Ed25519, Argon2id, FROST, ML-KEM, ML-DSA and the hybrid ones --
+# returned with input-dependent bytes in those halves
+# (tests/c/test_stack_scrub.c, THE REGISTERS; nothing measured them before
+# that date).  This build pins -mtune=generic above, so the default library
+# was not affected; the flag makes the clearing a property of these sources
+# and not of that pin.  Every COMPILE_FLAGS that enables AVX carries it
+# (tests/test_stack_scrub_surface.py).
+set(AMA_AVX_KERNEL_FLAGS "-mvzeroupper")
+
 # AVX2 hand-written intrinsics (x86-64 only)
 if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
@@ -562,7 +645,7 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
         )
         if(NOT MSVC)
             set_source_files_properties(${AMA_AVX2_SOURCES} PROPERTIES
-                COMPILE_FLAGS "-mavx2 -maes -mpclmul")
+                COMPILE_FLAGS "-mavx2 -maes -mpclmul ${AMA_AVX_KERNEL_FLAGS}")
             # PR A — VAES + VPCLMULQDQ AES-GCM YMM kernel.  Adds -mvaes
             # and -mvpclmulqdq on top of the AVX2 baseline.  Targets
             # YMM only; no AVX-512 flag is added (the kernel never
@@ -582,7 +665,7 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
             # kernels follow.
             set_source_files_properties(src/c/avx2/ama_aes_gcm_vaes_avx2.c
                 PROPERTIES COMPILE_FLAGS
-                "-mavx2 -mvaes -mvpclmulqdq -maes -mpclmul ${AMA_STATIC_CT_KERNEL_FLAGS}")
+                "-mavx2 -mvaes -mvpclmulqdq -maes -mpclmul ${AMA_AVX_KERNEL_FLAGS} ${AMA_STATIC_CT_KERNEL_FLAGS}")
         endif()
         message(STATUS "SIMD: AVX2 hand-written intrinsics enabled (9 algorithms incl. VAES AES-GCM and the Ed25519 comb select)")
         # Tell dispatch code that AVX2 implementations are linked in
@@ -616,7 +699,7 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX512)
                 src/c/avx512/ama_sha3_x4_avx512.c
             )
             set_source_files_properties(${AMA_AVX512_SOURCES} PROPERTIES
-                COMPILE_FLAGS "-mavx512f -mavx512vl ${AMA_STATIC_CT_KERNEL_FLAGS}")
+                COMPILE_FLAGS "-mavx512f -mavx512vl ${AMA_AVX_KERNEL_FLAGS} ${AMA_STATIC_CT_KERNEL_FLAGS}")
             add_compile_definitions(AMA_HAVE_AVX512_IMPL)
             message(STATUS "SIMD: AVX-512 SHA3 4-way kernel enabled (in-house, AVX-512F + AVX-512VL)")
         else()

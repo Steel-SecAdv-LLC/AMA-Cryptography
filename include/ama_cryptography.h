@@ -44,7 +44,11 @@ extern "C" {
  * sources compile with -mgeneral-regs-only and cannot name a SIMD register,
  * so each NEON and SVE2 kernel clears its own on return instead:
  * AMA_SIMD_CLEAR_REGS, src/c/internal/ama_simd_clear_regs.h), whatever its
- * callees and libc left there.  The clearing runs at the function's own
+ * callees and libc left there.  On x86-64 that is the low 128 bits of
+ * sixteen registers and no more: the rest of %ymm0-15 is cleared by the
+ * VZEROUPPER each AVX kernel ends with, and %zmm16-31 by the AVX-512 kernel
+ * itself (the same header), because this attribute reaches neither.  The
+ * clearing runs at the function's own
  * return, so the library is built without sibling calls (CMakeLists.txt):
  * a public function ending in a tail call would leave through its callee's
  * return instead, uncleared.  A secret left in one is not in
