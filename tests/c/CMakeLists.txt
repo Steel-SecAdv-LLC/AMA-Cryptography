@@ -776,8 +776,11 @@ if(AMA_USE_NATIVE_PQC)
     # only in a comment.
     add_ama_test(test_kyber_compress test_kyber_compress.c)
     # montgomery_reduce's unsigned-residue form (no CWDE on the secret
-    # residue) held bit-identical to FIPS 203's signed form over every input
-    # domain the library calls it with.  Fails on a dropped correction term.
+    # residue) held bit-identical to FIPS 203's signed form at every input of
+    # its documented domain, |a| <= 2^30 + 1: 2^31 + 3 inputs, none sampled.
+    # About 2 s in a Release build and 33 s under QEMU with UBSan (measured
+    # 2026-12-05; CHANGELOG, same date).
+    # Fails on a dropped correction term, and on a result wrong at one input.
     add_ama_test(test_kyber_montgomery test_kyber_montgomery.c)
     # AMA_TESTING_ASSUME_ADX=1 (testing-mode only) selects the MULX+ADX
     # kernels exactly when CPUID reports BMI2, so the constant-time gates can

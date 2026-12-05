@@ -2617,8 +2617,9 @@ static int16_t montgomery_reduce(int32_t a) {
      * gcc emits as CWDE when u lands in AX, and CWDE is not on Intel's Data
      * Operand Independent Timing list (tools/check_ct_operand.py measured it
      * in poly_basemul).  Bit-identical to the reference for every |a| <= 2^30
-     * + 1 -- every int16 x int16 product, and every caller below -- checked
-     * exhaustively under UBSan; tests/c/test_kyber_montgomery.c holds it. */
+     * + 1 -- every int16 x int16 product, and every caller below:
+     * tests/c/test_kyber_montgomery.c runs all 2^31 + 3 of those inputs, and
+     * the sanitizer lanes run it under UBSan. */
     const uint32_t ul = ((uint32_t)a * 62209u) & 0xFFFFu;
     int32_t t = a - (int32_t)ul * KYBER_Q + (int32_t)(ul >> 15) * (KYBER_Q << 16);
     t >>= 16;
