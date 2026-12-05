@@ -573,6 +573,21 @@ the first `ama_hkdf` showed none that was stable on one input and different
 on the other in five runs of each, and no test can pin that with this
 design.
 
+The AArch64 benchmark floors, carried forward and unassigned (CHANGELOG,
+2026-12-05, "What CI found in the carry change"). The hosted
+`ubuntu-24.04-arm` label has been observed to hold two kinds of CPU: one
+gcc 13.3 names (`neoverse-n2`), on which `benchmarks/arm-baseline.json` was
+measured, and one it does not. The one benchmark run found on the second
+(job 145495866875) passed with every row 9.9% to 104.2% above the floors,
+so there the regression gate fires that much later than its 15 to 25%.
+Floors for it need that CPU's own medians over several runs, and a way for
+the gate to tell which kind it drew; since that date the job prints `lscpu`
+and the driver's reading of `-march=native`, which is what such floors
+would be built from. Until then a pass of that lane on the second kind is
+to be read as a pass against the first kind's floors. What the lane
+measures on either is the library setup.py builds, and since the same date
+the runner refuses any other (`--require-build-option`).
+
 The instruction-count gate measures eighteen operations, none of them
 SLH-DSA, PBKDF2, Argon2id, FROST or a NIST curve. While the library's own
 hash calls still went through the stack-clearing entry points,

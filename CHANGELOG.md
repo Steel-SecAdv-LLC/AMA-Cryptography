@@ -29,6 +29,184 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### What CI found in the carry change: a return address authenticated twice on a CPU gcc does not name, and a benchmark that did not measure the library its lane built — 2026-12-05
+
+**How it was found.** CI on `2b8b1f7`, the commit of the entry below. One
+check was red: `Benchmark Regression Detection (aarch64)` (job
+145743966311). Its harness step built `test_stack_wipe_coverage` with
+`AMA_ENABLE_NATIVE_ARCH=ON` and the binary died of SIGILL before printing a
+line. The same step had passed on `57bbbd9` and `d70cf48`. Neither cause
+below is in what `2b8b1f7` changed; both were there to be found.
+
+**1. A return address authenticated twice (High: a build option that made a
+library no non-leaf function of which returns, and a lane whose verdict was
+the draw of a runner).** `-mbranch-protection=standard` signs the return
+address on entry and authenticates it on the way out, by `AUTIASP` and `RET`
+(hints; every AArch64 CPU) or by the one instruction `RETAA` (Armv8.3). GCC
+decides in two places that ask different questions: the epilogue emits
+`AUTIASP` unless the architecture *level* is 8.3 or later, the return emits
+`RETAA` when the pauth *extension* is on. With the extension on a lower base
+it emits both. `AUTIASP` strips the signature, `RETAA` authenticates an
+address that no longer carries one, and that fails on every CPU with pointer
+authentication. Measured here with `-O2 -mbranch-protection=standard
+-march=armv8-a+pauth`: gcc 12.4, 13.3 and 14.2 emit the pair; with
+`-march=armv8-a` they emit `AUTIASP`/`RET` and with `-march=armv8.3-a`
+`RETAA` alone; clang 18.1 emits `RETAA` alone for all three.
+
+Nobody writes those flags. GCC's driver does, for `-march=native` on a CPU
+it has no name for: the default architecture plus every extension the kernel
+reports. The hosted AArch64 runners are of two kinds. Of the eleven logs of
+this lane read for this entry, eight carry gcc's warning that
+`-mcpu=neoverse-n2+...` conflicts with a per-file `-march=` -- the driver
+named the CPU, which is Armv9 and gets `RETAA` alone -- and all eight
+passed. Three carry none: `f827341`'s, which stopped in the
+assembler (the entry three below); this one; and job 145495866875 (01:50 UTC),
+below. Reproduced: `2b8b1f7` built by gcc 13.3 with the default architecture
+and an SVE2 host's extensions, pauth among them, has `AUTIASP` before 27 of
+the 28 authenticating returns of `test_stack_wipe_coverage` and before all
+150 of `test_stack_scrub`'s; under QEMU 8.2.2 the first test dies of SIGILL
+as the `max` and `neoverse-n2` models (FEAT_FPAC faults at the failed
+authentication) and of SIGSEGV as `neoverse-v1` (the poisoned address faults
+at the return). Without pauth in the flags both tests pass under all three,
+and at SVE vector lengths of 128, 256 and 512 bits.
+
+*Correction, section 6.6.* The entry three below said of the SVE directives
+that "a lane's verdict depended on which machine it drew" and that the
+configuration is now "built on every such lane whatever its CPU". The first
+stayed true for a second reason, and the second was about one target's
+objects: nothing ran a native build on the other CPU until the run on
+`2b8b1f7` did. The entry "Registers measured whole" (same date) said CI's
+benchmark lane "will be [the native AArch64 build's] first measurement";
+its first on that CPU was this failure.
+
+What is changed. `cmake/ama_pac_ret.cmake` reads what the compiler does from
+the assembly of a one-function probe -- `TWICE`, `ONCE`, `UNAUTHENTICATED`
+or `UNSIGNED` -- and consults no version, so a compiler that stops emitting
+the pair stops being corrected. Where `-march=native` reads `TWICE`,
+`CMakeLists.txt` replaces it with what the driver resolved it to (`-###`)
+less `+pauth`: the two hints need no extension, so return addresses stay
+signed and every other extension the host has stays on. Every AArch64 build
+that signs return addresses gets the same reading of its final flags, and
+one that authenticates twice -- `+pauth` in a `CMAKE_C_FLAGS`, a toolchain
+file -- does not configure, with a message that says why. Built through the
+real build with a driver standing in for the unnamed CPU: the correction is
+applied, the two harness tests pass under the three models, and the binary
+has 147 `PACIASP`, 151 `AUTIASP` and no `RETAA`.
+
+`tests/c/pac_ret_epilogue.cmake` (CTest `test_pac_ret_epilogue`) holds it,
+and makes the draw itself: on Linux AArch64 it configures this tree with
+`AMA_ENABLE_NATIVE_ARCH=ON` through a driver that answers `-march=native` as
+an unnamed CPU with pointer authentication is answered, with the compiler
+the tree was configured with, on whatever CPU the lane has. The flags a
+source file then gets (from `compile_commands.json`) must sign the probe
+once and authenticate it once, judged by counting mnemonics and not by the
+classifier under test. Its text rows run on every platform. Ten mutations,
+each run with gcc 13.3 and clang 18.1; every one fails a row under gcc:
+
+| Mutation | Rows failed (gcc 13.3) | clang 18.1 |
+|---|---|---|
+| the correction never applied | the build does not configure (the refusal catches it) | none: nothing to correct |
+| the refusal removed | the refusal row | none: nothing to refuse |
+| both removed | three: two authentications counted, `+pauth` still present, no refusal | none |
+| the correction turns signing off instead | two: no signature counted | none |
+| the classifier keeps directives between instructions | four | three text rows |
+| `+pauth` removal removes nothing | five | three text rows |
+| `+pauth` removed by prefix (`+pauth-lr` too) | one | one |
+| the driver parser reads every line, not the compiler's | two | two |
+| a hint number matched by prefix (290 as 29) | one | one |
+| labels between instructions dropped | one | one |
+
+So the build and refusal rows are PINs on a compiler with the defect and
+SMOKE on one without, and say which they ran as; eleven of the text rows are
+PINs on either; the rest are RANGE.
+
+**2. The benchmark did not measure the library its lane built (High: a lane
+that stated what it measured and measured something else; INVARIANT-53).**
+Job 145495866875 is the question the first finding raises: an earlier run on
+the unnamed CPU, before the harness step existed, that built the whole
+library with `-march=native` and passed all twenty benchmarks. It could not
+have, had it run that library. It did not run it. The benchmark imports the
+package; the package searches its own directory first; `pip install -e` puts
+setup.py's build there, with `AMA_ENABLE_NATIVE_ARCH` and
+`AMA_ENABLE_AVX512` OFF. The run's own provenance has said so all along: for
+run 47530308051, on both runner classes, the measured object is
+`ama_cryptography/libama_cryptography.so`, `-DAMA_ENABLE_AVX512=OFF
+-DAMA_ENABLE_NATIVE_ARCH=OFF (from build/python-cmake)`, matched by digest.
+The step named `Build native C library` configured `./build` with both
+options ON, and its comment said the benchmark figures came from that; the
+library it built was loaded by nothing. The floors were measured on the
+library that is loaded, which is the configuration the wheels have, so the
+figures and the floors agree with each other. The comments did not agree
+with either.
+
+*Corrections, section 6.6.* The entry "Registers measured whole" (same
+date) said "CI's benchmark build sets [`AMA_ENABLE_AVX512`], and is the one
+place a library with it was being run": it was built there and run nowhere; the AVX-512 lane's known-answer
+test under SDE is where the kernel runs. The same entry "corrected" the
+benchmark acknowledgement for `src/c/avx512/ama_sha3_x4_avx512.c` to say the
+package loads `build/lib` first and so "the floored library contains this
+kernel". That correction was wrong and the acknowledgement it replaced had
+the conclusion right; both baseline files now say so, above the sentence
+they retain. `CMakeLists.txt` said the option is set by "the benchmark
+build"; the harness step's comment called its tree "a second build tree, so
+the library the benchmark times is the one the step above built". All are
+amended in place.
+
+What is changed. The unused build is gone; the shared library it linked is
+built in the harness tree, whose tests run, so no configuration lost its
+compile. `benchmarks/benchmark_runner.py --require-build-option NAME=VALUE`
+refuses, before the first figure, to measure a library whose recorded CMake
+configuration (the tree holding the loaded object's digest) does not carry
+that option, or has no recorded configuration at all; the job passes
+`AMA_ENABLE_NATIVE_ARCH=OFF`. A floor is a statement about one build, and
+which library a package loads is a search order's answer: until now a change
+to that order would have compared another library's figures with these
+floors and failed nothing. Seventeen tests in
+`tests/test_benchmark_baseline_infra.py`; seven mutations, all caught (the
+helper answering "nothing unmet": eight rows; `main` without the check: the
+two refusals; an unrecorded configuration parsed as a recorded one, a
+substring in place of a whole argument, unbalanced quoting read as empty:
+one, four and one; the flag dropped from the job, or a second configure put
+back: the workflow row). The two rows in which the run goes on to measure
+failed under none and are SMOKE. The job also prints `lscpu`, and the
+configure output prints what the driver made of `-march=native`, so a
+verdict can be attributed to the CPU that produced it.
+
+**Validation.** No C source changed: the library's objects are those of
+`2b8b1f7`. On the final tree, x86-64, gcc 13.3: ctest 188 of 188, the new
+test among them; pytest 11,772 passed, 33 skipped; black, ruff,
+`mypy --strict` over 452 files, the header gate and the derived-document
+fixpoint clean. AArch64, gcc 13.3 cross under QEMU 8.2.2 with CMake's
+default generator: 187 of 187, the new test's compiler rows running as
+PINs. The new test alone under CMake 3.28.3 and 4.5.1, with Ninja and with
+Makefiles, with gcc 13.3 and with clang 18.1 (SMOKE there), and from a
+MinGW tree, where only its text rows are registered.
+
+**What CI's run of `2b8b1f7` measured that the entry below listed as not
+yet run.** The AArch64 secret-operand job ran every step for the first
+time -- the gcc archive, the clang archive, the adversarial archive and the
+two wheel-image libraries -- 108 verdicts, none failed (job 145744007159);
+the clang archive that failed 3 targets on `d70cf48` passed them with the
+barrier in. Under Wine the harness printed that the processor reports
+`%xmm0-15` in use, and passed (job 145743966024). clang-tidy, CodeQL and
+the instruction-count A/B passed. Of 131 checks, 126 succeeded and 2 were
+skipped when this was written; one macOS job was still running, and the two
+red ones were this entry's benchmark job and the roll-up that reports it.
+
+**Not measured.** What gcc's driver answers on the runner's unnamed CPU: no
+AArch64-hosted gcc could be run here, so the flags in the reproduction are
+GCC's documented fallback and an inference from two logs, not a reading.
+The cure does not rest on the inference -- it reads the assembly, and
+refuses what it cannot correct -- and the lane's next draw of that CPU
+prints the answer. The benchmark figures on that CPU, as floors: job
+145495866875 passed with every row 9.9% to 104.2% above the floors, which
+were measured on the other kind, so there the gate fires that much later
+than its 15 to 25%; `benchmarks/arm-baseline.json` said the fleet is
+homogeneous, and is corrected. Floors for the second kind need its own
+medians (AGENTS.md section 11 carries it). The compiler rows on macOS, where
+they are not registered: Apple clang was not available to run them. gcc 15
+and clang 21 for the pair.
+
 ### What CI found in the select change: a carry clang saves through NZCV on AArch64, thirteen casts, a regular expression, a compiler that is not clang, ten registers an emulator returns — 2026-12-05
 
 **How it was found.** CI on `d70cf48`, the commit of the entry below.
@@ -618,7 +796,9 @@ in `test_stack_scrub.c`. The directives are unchanged since `58b8f70`, and
 the lane had built them on `57bbbd9` and passed; compiled here for any SVE
 target that commit's harness fails the same way (184 errors), so what
 differed between the two runs was the CPU the runner had, not the tree. A
-lane's verdict depended on which machine it drew. Every directive is now
+lane's verdict depended on which machine it drew (and went on depending on
+it for a second reason; the entry "What CI found in the carry change", same
+date). Every directive is now
 written once, behind `__ARM_FEATURE_SVE`: a unit compiled with SVE emits
 none, and names the predicate registers it writes as clobbered, which a unit
 without SVE cannot. `ama_residue_sve_build` compiles the four sources that
@@ -1020,7 +1200,9 @@ build, `tests/c/test_register_residue.c` among them, which stores
 name, and a permutation state is none of them. The default build does not
 compile the kernel (`AMA_ENABLE_AVX512` is OFF and `setup.py` never sets
 it), so no wheel had the defect. CI's benchmark build sets it, and is the
-one place a library with it was being run.
+one place a library with it was being run. (Corrected per section 6.6 in the
+entry "What CI found in the carry change", same date: that library was built
+there and loaded by nothing.)
 
 **Why no exit cleared them.** `AMA_API` is `zero_call_used_regs("all")`. In a
 baseline translation unit that is `PXOR` on `%xmm0-15`. Compiled with
@@ -1166,6 +1348,10 @@ spilling; true of the baseline and of AArch64, not of gcc with AVX. And the
 benchmark acknowledgement for `src/c/avx512/ama_sha3_x4_avx512.c` said the
 benchmark-regression build never sets `AMA_ENABLE_AVX512`; it does
 (`.github/workflows/ci.yml`), and the package loads that library first.
+(Wrong, and corrected per section 6.6 in the entry "What CI found in the
+carry change", same date: the package loads setup.py's build first, with the
+option OFF, and the acknowledgement had been right that no floored object
+contains the kernel.)
 
 **Not measured.** The registers of a library cl.exe builds: it has no such
 attribute, no exit of a Windows wheel clears a register, and the register

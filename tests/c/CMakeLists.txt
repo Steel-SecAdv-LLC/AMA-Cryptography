@@ -513,6 +513,34 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
     endif()
 endif()
 
+# No AArch64 build authenticates a return address twice (GCC does, given the
+# pauth extension on a level below Armv8.3, which is what its driver writes
+# for -march=native on a CPU it has no name for; cmake/ama_pac_ret.cmake).
+# Whether AMA_ENABLE_NATIVE_ARCH built a library that could return used to
+# depend on the CPU a runner drew.  pac_ret_epilogue.cmake holds the reading
+# on text everywhere, and on Linux AArch64 configures this tree through a
+# driver that answers as an unnamed CPU does, with this compiler, on any CPU.
+set(_ama_pac_ret_test_args
+    -DAMA_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DAMA_PAC_RET_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/pac_ret_epilogue)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND _ama_pac_ret_test_args
+        -DAMA_PAC_RET_COMPILER=${CMAKE_C_COMPILER}
+        -DAMA_PAC_RET_GENERATOR=${CMAKE_GENERATOR}
+        -DAMA_PAC_RET_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+        -DAMA_PAC_RET_CROSS=${CMAKE_CROSSCOMPILING})
+    if(CMAKE_C_COMPILER_TARGET)
+        list(APPEND _ama_pac_ret_test_args
+            -DAMA_PAC_RET_COMPILER_TARGET=${CMAKE_C_COMPILER_TARGET}
+            -DAMA_PAC_RET_TARGET_FLAGS=--target=${CMAKE_C_COMPILER_TARGET})
+    endif()
+endif()
+add_test(NAME test_pac_ret_epilogue
+         COMMAND ${CMAKE_COMMAND} ${_ama_pac_ret_test_args}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/pac_ret_epilogue.cmake)
+
 # The two in-house Ed25519 instantiations (fe51 and fe64-mulx) must be
 # byte-identical.  Drives both through the public API under
 # ama_ed25519_set_mulx_override(); skips (77) where the host lacks BMI2+ADX or

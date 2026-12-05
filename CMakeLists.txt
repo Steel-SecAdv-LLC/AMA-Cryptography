@@ -357,6 +357,16 @@ else()
         if(AMA_HAVE_BRANCH_PROTECTION)
             set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mbranch-protection=standard")
             message(STATUS "CFI: AArch64 BTI + PAC-RET (-mbranch-protection=standard)")
+            # What a compiler run outside try_compile needs to aim at the
+            # same target (cmake/ama_pac_ret.cmake reads its assembly).
+            set(AMA_PAC_RET_TARGET_FLAGS "")
+            if(CMAKE_C_COMPILER_TARGET)
+                set(AMA_PAC_RET_TARGET_FLAGS "--target=${CMAKE_C_COMPILER_TARGET}")
+            endif()
+            list(LENGTH CMAKE_OSX_ARCHITECTURES _ama_osx_architectures)
+            if(_ama_osx_architectures EQUAL 1)
+                set(AMA_PAC_RET_TARGET_FLAGS "${AMA_PAC_RET_TARGET_FLAGS} -arch ${CMAKE_OSX_ARCHITECTURES}")
+            endif()
         else()
             message(STATUS "CFI: -mbranch-protection=standard unsupported — AArch64 CFI off")
         endif()
@@ -502,9 +512,14 @@ else()
     # where the numbers must reflect the microarchitecture users run on.
     #
     # AMA_ENABLE_NATIVE_ARCH is OFF by default (see option() above) and is set
-    # ON by exactly one CI lane — the benchmark build in .github/workflows/ci.yml
-    # (AMA_BUILD_TESTS=OFF) — and by NO wheel, sdist, release or static-analysis
-    # path.  So the CHANGELOG's "zero AVX opcodes outside src/c/avx2 /
+    # ON by exactly one CI step — the harness build of the benchmark job in
+    # .github/workflows/ci.yml, which runs what it builds — and by NO wheel,
+    # sdist, release or static-analysis path.  (Corrected per AGENTS.md section
+    # 6.6 on 2026-12-05: this said "the benchmark build", and that job's
+    # comments said its figures came from this flag.  They do not.  The
+    # benchmark measures the library setup.py builds, with this option OFF --
+    # its own provenance record says so, digest-matched -- and the library the
+    # job built with it ON was loaded by nothing; CHANGELOG, same date.)  So the CHANGELOG's "zero AVX opcodes outside src/c/avx2 /
     # src/c/avx512" and the objdump scoping gate describe the DEFAULT build,
     # which is what ships; this knob is the one documented exception — opt-in,
     # global by design, and never on a release artefact.
@@ -581,8 +596,100 @@ else()
                     "AVX-512 kernel.")
             endif()
         endif()
+        # AND WITHOUT A RETURN ADDRESS AUTHENTICATED TWICE.  On AArch64 the
+        # driver turns -march=native into the name of the host's CPU when the
+        # compiler has one for it, and otherwise into the default architecture
+        # plus every extension the kernel reports -- pauth among them.  With
+        # the pauth extension on a base below Armv8.3 and return addresses
+        # signed (-mbranch-protection=standard, above), gcc 12.4, 13.3 and
+        # 14.2 emit AUTIASP and then RETAA: the second authenticates an
+        # address the first has already stripped, and no non-leaf function of
+        # the library returns (cmake/ama_pac_ret.cmake has the mechanism and
+        # the measurements).  On 2b8b1f7 the AArch64 benchmark lane drew a CPU
+        # gcc 13.3 does not name and the first binary it ran died of SIGILL.
+        #
+        # What the compiler does is read from its assembly, not inferred from
+        # its version.  Where it authenticates twice, -march=native is
+        # replaced by what the driver resolved it to, less the one extension:
+        # PACIASP and AUTIASP are hints and need none, so return addresses
+        # stay signed and every other extension the host has stays on.  A
+        # compiler this cannot be done for does not configure.
+        if(AMA_HAVE_BRANCH_PROTECTION)
+            include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ama_pac_ret.cmake")
+            ama_native_arch_query(_ama_native_resolved "${CMAKE_C_COMPILER}" "${AMA_PAC_RET_TARGET_FLAGS}")
+            if(_ama_native_resolved)
+                message(STATUS "Native arch: the driver resolves -march=native to ${_ama_native_resolved}")
+            else()
+                message(STATUS "Native arch: the driver names no -march= or -mcpu= for -march=native")
+            endif()
+            ama_pac_ret_classify_flags(_ama_native_pac "${CMAKE_C_COMPILER}"
+                "${AMA_PAC_RET_TARGET_FLAGS} ${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} -march=native")
+            if(_ama_native_pac STREQUAL "TWICE")
+                ama_native_arch_without_pauth(_ama_native_fixed "${_ama_native_resolved}")
+                if(NOT _ama_native_fixed OR _ama_native_fixed STREQUAL _ama_native_resolved)
+                    message(FATAL_ERROR
+                        "AMA_ENABLE_NATIVE_ARCH: with -march=native this compiler authenticates "
+                        "each return address twice (AUTIASP, then RETAA), and what its driver "
+                        "resolves the flag to ('${_ama_native_resolved}') has no pauth extension "
+                        "to take out.  A library built that way cannot return from a non-leaf "
+                        "function.  Build without AMA_ENABLE_NATIVE_ARCH.  The driver said: "
+                        "${_ama_native_resolved_LOG}")
+                endif()
+                ama_pac_ret_classify_flags(_ama_native_pac_fixed "${CMAKE_C_COMPILER}"
+                    "${AMA_PAC_RET_TARGET_FLAGS} ${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} ${_ama_native_fixed}")
+                if(NOT _ama_native_pac_fixed STREQUAL "ONCE")
+                    message(FATAL_ERROR
+                        "AMA_ENABLE_NATIVE_ARCH: with -march=native this compiler authenticates "
+                        "each return address twice, and without the pauth extension "
+                        "('${_ama_native_fixed}') the probe reads ${_ama_native_pac_fixed}, not "
+                        "ONCE.  ${_ama_native_pac_fixed_LOG}  Build without AMA_ENABLE_NATIVE_ARCH.")
+                endif()
+                message(STATUS
+                    "Native arch: under that this compiler authenticates each return address "
+                    "twice (AUTIASP, then RETAA); building without the pauth extension")
+                set(AMA_NATIVE_ARCH_FLAGS "${_ama_native_fixed}")
+            endif()
+        endif()
         set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${AMA_NATIVE_ARCH_FLAGS}")
         message(STATUS "Native arch: ${AMA_NATIVE_ARCH_FLAGS} enabled (host-optimized, GLOBAL; benchmark/local only)")
+    endif()
+
+    # The same reading for every AArch64 build that signs return addresses,
+    # whatever put its flags there: the driver's answer above, a
+    # CMAKE_C_FLAGS from the command line, a toolchain file.  A build whose
+    # every non-leaf return faults is refused here, where the message can say
+    # why, and not found by the first test that runs.
+    if(AMA_HAVE_BRANCH_PROTECTION)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ama_pac_ret.cmake")
+        set(_ama_pac_ret_flag_sets "${CMAKE_C_FLAGS}")
+        foreach(_ama_pac_ret_config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+            string(TOUPPER "${_ama_pac_ret_config}" _ama_pac_ret_upper)
+            list(APPEND _ama_pac_ret_flag_sets "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${_ama_pac_ret_upper}}")
+        endforeach()
+        list(REMOVE_DUPLICATES _ama_pac_ret_flag_sets)
+        set(_ama_pac_ret_confirmed TRUE)
+        foreach(_ama_pac_ret_flags IN LISTS _ama_pac_ret_flag_sets)
+            ama_pac_ret_classify_flags(_ama_pac_ret "${CMAKE_C_COMPILER}"
+                "${AMA_PAC_RET_TARGET_FLAGS} ${_ama_pac_ret_flags}")
+            if(_ama_pac_ret STREQUAL "TWICE")
+                message(FATAL_ERROR
+                    "With the flags '${_ama_pac_ret_flags}' this compiler authenticates each "
+                    "return address twice (AUTIASP, then RETAA): the second authentication is "
+                    "of an address the first has stripped, and no non-leaf function built this "
+                    "way returns on a CPU with pointer authentication.  GCC does this when the "
+                    "pauth extension is enabled on an architecture level below Armv8.3-A; take "
+                    "+pauth out of -march=, or name a level or a CPU that has it "
+                    "(cmake/ama_pac_ret.cmake).")
+            elseif(NOT _ama_pac_ret STREQUAL "ONCE")
+                set(_ama_pac_ret_confirmed FALSE)
+                message(STATUS
+                    "CFI: PAC-RET not confirmed -- the probe reads ${_ama_pac_ret} with the "
+                    "flags '${_ama_pac_ret_flags}' ${_ama_pac_ret_LOG}")
+            endif()
+        endforeach()
+        if(_ama_pac_ret_confirmed)
+            message(STATUS "CFI: PAC-RET signs each return address and authenticates it once")
+        endif()
     endif()
 
     # -funroll-loops helps the Keccak-f[1600] 24-round permutation loop
