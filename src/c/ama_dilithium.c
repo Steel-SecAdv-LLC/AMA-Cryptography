@@ -591,7 +591,7 @@ static void dil_poly_caddq(dil_poly *a) {
     unsigned int i;
 #if defined(AMA_DIL_ROUNDING_SSE2)
     for (i = 0; i < DIL_N; i += 4) {
-        __m128i *const at = (__m128i *)(void *)&a->coeffs[i];
+        __m128i *const at = (__m128i *)&a->coeffs[i];
         _mm_storeu_si128(at, dil_caddq_x4(_mm_loadu_si128(at)));
     }
 #else
@@ -735,14 +735,14 @@ static void dil_poly_power2round(dil_poly *a1, dil_poly *a0, const dil_poly *a) 
 #if defined(AMA_DIL_ROUNDING_SSE2)
     for (j = 0; j < DIL_N; j += 4) {
         const __m128i f =
-            dil_freeze_x4(_mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[j]));
+            dil_freeze_x4(_mm_loadu_si128((const __m128i *)&a->coeffs[j]));
         /* t = f + 2^(d-1) - 1 is not negative, so the high part is t >> d
          * and the low part, f - (high << d), is (t mod 2^d) - (2^(d-1) - 1). */
         const __m128i half = _mm_set1_epi32((1 << (DIL_D - 1)) - 1);
         const __m128i t = _mm_add_epi32(f, half);
-        _mm_storeu_si128((__m128i *)(void *)&a0->coeffs[j],
+        _mm_storeu_si128((__m128i *)&a0->coeffs[j],
                          _mm_sub_epi32(_mm_and_si128(t, _mm_set1_epi32((1 << DIL_D) - 1)), half));
-        _mm_storeu_si128((__m128i *)(void *)&a1->coeffs[j], _mm_srai_epi32(t, DIL_D));
+        _mm_storeu_si128((__m128i *)&a1->coeffs[j], _mm_srai_epi32(t, DIL_D));
     }
 #else
     for (j = 0; j < DIL_N; ++j) {
@@ -796,9 +796,9 @@ static void dil_poly_decompose(dil_poly *a1, dil_poly *a0, const dil_poly *a,
     for (j = 0; j < DIL_N; j += 4) {
         __m128i lo;
         const __m128i hi = dil_decompose_x4(
-            _mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[j]), &lo, wide);
-        _mm_storeu_si128((__m128i *)(void *)&a0->coeffs[j], lo);
-        _mm_storeu_si128((__m128i *)(void *)&a1->coeffs[j], hi);
+            _mm_loadu_si128((const __m128i *)&a->coeffs[j]), &lo, wide);
+        _mm_storeu_si128((__m128i *)&a0->coeffs[j], lo);
+        _mm_storeu_si128((__m128i *)&a1->coeffs[j], hi);
     }
 #else
     for (j = 0; j < DIL_N; ++j) {
@@ -914,7 +914,7 @@ static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flag
         /* four flag octets to four 32-bit lanes, then 0 or all-ones */
         hinted = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)four), zero), zero);
         hinted = _mm_sub_epi32(zero, hinted);
-        hi = dil_decompose_x4(_mm_loadu_si128((const __m128i *)(const void *)&v->coeffs[j]), &lo,
+        hi = dil_decompose_x4(_mm_loadu_si128((const __m128i *)&v->coeffs[j]), &lo,
                               wide);
         /* +1 where the low part is positive, -1 elsewhere; 0 where no hint */
         step = _mm_sub_epi32(_mm_and_si128(_mm_cmpgt_epi32(lo, zero), _mm_set1_epi32(2)),
@@ -928,7 +928,7 @@ static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flag
             hi = _mm_sub_epi32(hi, _mm_and_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(43)),
                                                  _mm_set1_epi32(44)));
         }
-        _mm_storeu_si128((__m128i *)(void *)&w->coeffs[j], hi);
+        _mm_storeu_si128((__m128i *)&w->coeffs[j], hi);
     }
 #else
     for (j = 0; j < DIL_N; ++j) {
@@ -1096,7 +1096,7 @@ static int dil_polyeta_unpack(dil_poly *r, const uint8_t *a, const dil_params *P
         const __m128i eta = _mm_set1_epi32(P->eta);
         __m128i acc = _mm_setzero_si128();
         for (i = 0; i < DIL_N; i += 4) {
-            const __m128i c = _mm_loadu_si128((const __m128i *)(const void *)&r->coeffs[i]);
+            const __m128i c = _mm_loadu_si128((const __m128i *)&r->coeffs[i]);
             acc = _mm_or_si128(acc, _mm_or_si128(_mm_sub_epi32(eta, c), _mm_add_epi32(c, eta)));
         }
         acc = _mm_srai_epi32(acc, 31);

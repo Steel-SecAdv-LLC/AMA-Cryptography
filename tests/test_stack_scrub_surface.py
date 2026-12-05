@@ -1244,6 +1244,39 @@ def _sve_object_sources() -> set[str]:
     return set(block.group(1).split())
 
 
+def _directives_are_behind_the_sve_guard(text: str) -> bool:
+    """``#if defined(__ARM_FEATURE_SVE)``, the two names defined empty, any
+    further ``#define`` lines, then ``#else`` and the two directives.
+
+    Read a line at a time.  As one regular expression the ``#define`` lines
+    between the two halves were a repetition inside a repetition, and a line
+    that ends in a backslash and is followed by another ``#define`` matched it
+    two ways: exponential backtracking on a file of such lines, which CodeQL
+    reported (py/redos, 2026-12-05) and its severity gate refuses.  The
+    expression also accepted a last ``#define`` that ends in a backslash,
+    which makes the ``#else`` part of that macro; this refuses it.
+    """
+    head = re.search(
+        r'#if defined\(__ARM_FEATURE_SVE\)\n#define (\w+_SVE_ON) ""\n#define (\w+_SVE_OFF) ""\n',
+        text,
+    )
+    if head is None:
+        return False
+    tail = (
+        f'#else\n#define {head.group(1)} ".arch_extension sve\\n\\t"\n'
+        f'#define {head.group(2)} ".arch_extension nosve"\n'
+    )
+    end = text.find(tail, head.end())
+    if end < 0:
+        return False
+    continued = False
+    for line in text[head.end() : end].splitlines():
+        if not continued and not line.startswith("#define "):
+            return False
+        continued = line.endswith("\\")
+    return not continued
+
+
 def test_the_instruments_never_switch_sve_off_in_a_unit_compiled_with_it() -> None:
     """``.arch_extension nosve`` holds for the rest of the file.
 
@@ -1265,15 +1298,9 @@ def test_the_instruments_never_switch_sve_off_in_a_unit_compiled_with_it() -> No
     assert set(owners) == {"residue_regfile.h", "test_register_residue.c"}, sorted(owners)
     for name, (text, found) in owners.items():
         assert len(found) == 2, f"{name}: a statement spells its own directive: {found}"
-        guard = re.search(
-            r"#if defined\(__ARM_FEATURE_SVE\)\n"
-            r'#define (\w+_SVE_ON) ""\n#define (\w+_SVE_OFF) ""\n'
-            r"(?:#define [^\n]*(?:\\\n[^\n]*)*\n)*"
-            r'#else\n#define \1 "\.arch_extension sve\\n\\t"\n'
-            r'#define \2 "\.arch_extension nosve"\n',
-            text,
-        )
-        assert guard, f"{name}: the directives are not behind __ARM_FEATURE_SVE"
+        assert _directives_are_behind_the_sve_guard(
+            text
+        ), f"{name}: the directives are not behind __ARM_FEATURE_SVE"
 
 
 def test_every_source_that_names_sve_is_compiled_once_with_sve_on() -> None:

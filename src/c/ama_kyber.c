@@ -2996,11 +2996,11 @@ static void poly_normalize(int16_t out[KYBER_N], const poly* a) {
 #if defined(AMA_KYBER_NORMALIZE_SSE2)
     const __m128i q = _mm_set1_epi16(KYBER_Q);
     for (i = 0; i < KYBER_N; i += 8) {
-        __m128i c = _mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[i]);
+        __m128i c = _mm_loadu_si128((const __m128i *)&a->coeffs[i]);
         c = _mm_add_epi16(c, _mm_and_si128(_mm_srai_epi16(c, 15), q));   /* [0, 2q-1] */
         c = _mm_sub_epi16(c, q);
         c = _mm_add_epi16(c, _mm_and_si128(_mm_srai_epi16(c, 15), q));   /* [0, q-1] */
-        _mm_storeu_si128((__m128i *)(void *)&out[i], c);
+        _mm_storeu_si128((__m128i *)&out[i], c);
     }
 #else
     for (i = 0; i < KYBER_N; i++) {

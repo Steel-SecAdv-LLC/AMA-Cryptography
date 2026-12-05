@@ -1874,7 +1874,14 @@ static void sc_mont_mul(secp256k1_sc *r, const secp256k1_sc *a, const secp256k1_
         }
         {
             uint128_t s = ADD128(U128_FROM_U64(t[SC_LIMBS]), U128_FROM_U64(carry));
-            t[SC_LIMBS] = LO64(s);
+            /* INVARIANT-12.  The top word goes through the value barrier,
+             * so that it reaches the reduction below in a general register:
+             * clang on AArch64 otherwise held a carry of these additions in
+             * the flags across the reduction, with MRS and MSR of NZCV,
+             * neither of which is on Arm's DIT list.  ama_nistp.c's
+             * nistp_mont_mul_body has the same statement, the measurement
+             * and why it is this word. */
+            t[SC_LIMBS] = ama_ct_value_barrier_u64(LO64(s));
             t[SC_LIMBS + 1] = HI64(s);
         }
 

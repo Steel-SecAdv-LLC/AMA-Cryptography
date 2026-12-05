@@ -481,7 +481,26 @@ void nistp_mont_mul_body(uint64_t *r, const uint64_t *a, const uint64_t *b,
         }
         s = t[nl] + carry;
         t[nl + 1] = (s < carry) ? 1u : 0u;
-        t[nl] = s;
+        /* INVARIANT-12.  The top word goes through the value barrier, so
+         * that it reaches the reduction below as a value in a general
+         * register.  Without it clang (18.1 and 21.1, -O3 with the loops
+         * unrolled, AArch64) joined this addition, the one that ends the
+         * pass and the next pass's into one add-with-carry chain, and held a
+         * carry in the flags across the multiplications between them:
+         * `mrs x16, nzcv`, eighty-six instructions, `msr nzcv, x16`.  The
+         * carry is secret, and MRS and MSR are not on Arm's DIT list.  The
+         * first run of the secret-operand gate on a clang AArch64 archive
+         * found the pair (2026-12-05, in ecdsa, nistp-ecdsa and api-surface);
+         * gcc 13.3 does not.  That step of the gate is what holds this
+         * statement: without the barrier it fails on those three targets
+         * (dudect.yml, secret-operand-check-arm64).
+         *
+         * Here and not on a carry: of seven placements measured on seven
+         * compiler and target pairs, four removed the pair, and this one cost
+         * least (the function is 28 instructions shorter under gcc 13.3 for
+         * x86-64, 4 longer under gcc 15.2, 1 longer under either clang for
+         * AArch64). */
+        t[nl] = ama_ct_value_barrier_u64(s);
 
         /* t = (t + mu * m) / 2^64 */
         mu = t[0] * m0inv;

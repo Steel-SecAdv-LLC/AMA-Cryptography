@@ -816,6 +816,9 @@ fixed tree passes. The AArch64 cures are established from listings only
 here; the two AArch64 steps of `secret-operand-check-arm64` (the clang
 archive, and the adversarial one) are their dynamic measurement, and the
 first place a clang-built AArch64 library is executed under the gate.
+(The clang archive has run once, and what it found is below; the adversarial
+archive and the wheel-image libraries had not run when this was written,
+because the job stops at its first failing step.)
 `tests/test_ct_operand_gate.py` holds the option and both lanes in place
 (eleven mutations of the CMake block and the workflow, each failing a named
 test), and the wheel-image steps of both jobs, their build script, the
@@ -841,13 +844,37 @@ eta minus an unsigned field) and the normalisation in front of
 decapsulation's message decode (`poly_reduce` leaves `[0, q]`, and
 `Compress_1(q) = Compress_1(0)`).
 
+What the AArch64 clang step found on its first run. On `d70cf48` the clang
+archive passed 22 of the 25 targets and failed `ecdsa`, `nistp-ecdsa` and
+`api-surface` on something that is not a select: `mrs x16, nzcv` and
+`msr nzcv, x16` in `nistp_mont_mul` and in secp256k1's `sc_mont_mul`. At
+`-O3` with `-funroll-loops` clang (18.1.3 and 21.1.8) joins the top-word
+carries of the product pass and of the reduction pass into one
+add-with-carry chain and keeps the carry flag across the code between them
+by moving NZCV to a general register and back. The carry is secret, and
+neither instruction is on Arm's DIT list. gcc 13.3 does not do it; clang does
+not at `-O2`, `-O1`, `-Os` or without the unrolling; and the same compiler
+makes the same pair of the 5.0.0 release source. The cure is one
+`ama_ct_value_barrier_u64` on the top word of the product pass in each
+function, which the compiler cannot carry a flag through. Its place was
+measured on seven compiler and target pairs (CHANGELOG, 2026-12-05); it
+makes `secp256k1_ecdsa_sign` 0.16% cheaper under the runner's gcc. That
+step of the gate is the PIN: it is what failed without the barrier. A
+listing is the local check (`clang --target=aarch64-linux-gnu`, the archive
+flags, no `nzcv` in either object at any level or in the adversarial
+build). At `-mcpu=neoverse-n1` and `-mcpu=cortex-a72` clang makes fourteen
+such pairs in `nistp_shamir`, with or without the barrier: that function is
+ECDSA verification's, on public scalars and points.
+
 What this does not measure. cl.exe, which builds the Windows wheels: no
 taint instrument runs on Windows and nothing here reads its output for
 these loops; on that compiler the S-box scan keeps the code it had and the
 barrier is a `volatile` round trip. Apple clang, which builds the macOS
-wheels: Apple tuning does not enable the pass, which is a property of the
-compiler as measured (clang 18.1 `-mcpu=apple-m1`), not something a lane
-here executes. The wheel-image lane is the Linux wheels' compiler only, and
+wheels: Apple tuning does not enable the select pass, which is a property
+of the compiler as measured (clang 18.1 `-mcpu=apple-m1`), not something a
+lane here executes; and upstream clang with that tuning does make the NZCV
+pair above of the 5.0.0 source, so the macOS arm64 wheels are to be assumed
+to hold it until a library Apple clang built is read. The wheel-image lane is the Linux wheels' compiler only, and
 its AArch64 half, like the two clang steps of that job, is first measured
 by CI: nothing on the host these were written on executes AArch64 under
 Memcheck. The twelve targets that need `AMA_TESTING_MODE` are measured on

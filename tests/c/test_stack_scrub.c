@@ -395,9 +395,56 @@ static long scrub_registers_differ(unsigned row) {
     return regfile_differ(g_reg[row], g_reg_now, 0, regfile_used_bytes());
 }
 
+#if defined(REGFILE_KEPT_BYTES)
+/* THE CALLER'S REGISTERS (Windows x64): %xmm6-15 as the last store found
+ * them, against the all-ones the reset left (residue_regfile.h, ON WINDOWS).
+ * Returns how many bytes are not that. */
+static long scrub_kept_registers_changed(void) {
+    long changed = 0;
+    for (size_t i = 0; i < REGFILE_KEPT_BYTES; i++) {
+        changed += g_reg_now[REGFILE_KEPT_AT + i] != 0xff;
+    }
+    return changed;
+}
+
+/* What this processor reports of %xmm0-15 written and all zero again: 1 in
+ * use, 0 initial, -1 where XGETBV with ECX = 1 is not offered.  For the log
+ * alone; no verdict reads it. */
+RESIDUE_NOINLINE static int scrub_sse_in_use_when_zero(void) {
+    unsigned eax, ebx, ecx, edx;
+
+    if (!g_regfile_mask) {
+        return -1;
+    }
+    __cpuid_count(0x0D, 1, eax, ebx, ecx, edx);
+    if (!(eax & 4u)) {
+        return -1;
+    }
+    eax = g_regfile_mask;
+    edx = 0;
+    __asm__ volatile("xrstor64 (%2)\n\tpcmpeqd %%xmm0, %%xmm0\n\tpxor %%xmm0, %%xmm0\n\t"
+                     "movl $1, %%ecx\n\txgetbv"
+                     : "+a"(eax), "+d"(edx)
+                     : "r"(g_regfile_init)
+                     : "rcx", REGFILE_XMM_CLOBBERS);
+    return (int)((eax >> 1) & 1u);
+}
+#endif
+
 static void scrub_registers_verdict(const char *name, unsigned row) {
     long differ = scrub_registers_differ(row);
 
+#if defined(REGFILE_KEPT_BYTES)
+    {
+        long changed = scrub_kept_registers_changed();
+        if (changed) {
+            printf("FAIL %-36s %ld byte(s) of %%xmm6-15, the caller's, are not what the "
+                   "caller left there\n",
+                   name, changed);
+            g_failures++;
+        }
+    }
+#endif
     if (differ) {
         printf("FAIL %-36s %ld byte(s) of %s differ between the two inputs\n", name, differ,
                regfile_description());
@@ -1144,6 +1191,15 @@ int main(void) {
     }
     printf("registers: %s, zeroed before each call and stored after it\n",
            regfile_description());
+#if defined(REGFILE_KEPT_BYTES)
+    {
+        int in_use = scrub_sse_in_use_when_zero();
+        printf("registers: %%xmm6-15 are the caller's here, and are all-ones before each call "
+               "and after it; written and all zero again, this processor reports %%xmm0-15 %s\n",
+               in_use < 0 ? "to nothing that can be read (no XGETBV with ECX = 1)"
+                          : in_use ? "in use" : "initial");
+    }
+#endif
 #else
     printf("registers: not measured on this target\n");
 #endif
@@ -1220,10 +1276,14 @@ int main(void) {
      * must be in the place its kind is read from; then in the first eight
      * bytes the comparison reads and nowhere else; then in the last eight. */
     {
-        static const uint8_t zero[REGFILE_PACKED_BYTES];
+        static uint8_t reset[REGFILE_PACKED_BYTES]; /* the file the reset leaves */
         static const char *const parts[3] = { "every kind", "the first bytes compared",
                                               "the last bytes compared" };
         long left;
+
+#if defined(REGFILE_KEPT_BYTES)
+        memset(reset + REGFILE_KEPT_AT, 0xff, REGFILE_KEPT_BYTES);
+#endif
 
         for (g_regfile_control_part = 0; g_regfile_control_part < 3; g_regfile_control_part++) {
             int every = g_regfile_control_part == REGFILE_CONTROL_EVERY_KIND;
@@ -1253,13 +1313,20 @@ int main(void) {
         SCRUB_REGISTERS_BLANK();
         control_registers_reset();
         regfile_pack(g_reg_now);
-        left = regfile_differ(zero, g_reg_now, 0, REGFILE_PACKED_BYTES);
+        left = regfile_differ(reset, g_reg_now, 0, REGFILE_PACKED_BYTES);
         if (left) {
-            printf("FAIL control: the reset leaves %ld byte(s) of the registers set\n", left);
-            regfile_print_differences(zero, g_reg_now);
+            printf("FAIL control: the reset leaves %ld byte(s) of the registers other than it "
+                   "should\n",
+                   left);
+            regfile_print_differences(reset, g_reg_now);
             return 1;
         }
+#if defined(REGFILE_KEPT_BYTES)
+        printf("ok   control: the reset before each call leaves every register zero, and the "
+               "caller's ten all-ones\n");
+#else
         printf("ok   control: the reset before each call leaves every register zero\n");
+#endif
     }
 #if defined(SCRUB_PUBLIC_EXIT_ROW)
     /* THE PUBLIC EXIT, above: judged as a row is, on both inputs, and not
