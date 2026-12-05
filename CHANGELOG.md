@@ -29,6 +29,36 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The ML-KEM Montgomery test said "every input" and sampled; it now runs every one — 2026-12-05
+
+`tests/c/test_kyber_montgomery.c` holds `montgomery_reduce`'s unsigned-residue
+form (PR #434, no `CWDE` on the secret residue) bit-identical to FIPS 203's
+signed form. Its header said "over every input the library feeds it", and the
+comment on the function in `src/c/ama_kyber.c` said "checked exhaustively".
+The sweep was every `a` in [-2^20, 2^20], the int16 x int16 products on a
+stride of 7 in each factor, and the inverse NTT's `zeta * (c - t)` products on
+strides of 13 and 17: 93,737,395 of the 2,147,483,651 inputs in the documented
+domain `|a| <= 2^30 + 1`. A review comment on PR #441 pointed at the strides.
+
+- **Measured, not argued.** With the reduction made wrong by one at a single
+  input (`a` = 123456791, then -987654321, then 1073741823; one build each),
+  the sampled test printed `93737395 inputs checked, 0 mismatch(es)` and
+  passed all three. A coefficient off by one is a wrong shared secret.
+- **The sweep is the domain now.** One contiguous loop over every `a` with
+  `|a| <= 2^30 + 1`, which contains every int16 x int16 product and every
+  `zeta * (c - t)`. The same three builds fail it, each naming its input, and
+  so does the dropped correction term (1,073,741,825 mismatches). **PIN.**
+  The test also fails if its own loop covers fewer than 2^31 + 3 inputs (a
+  loop one short: `FAIL: the sweep did not cover the domain`; without that
+  count check the short loop passes).
+- **Cost, measured** (gcc 13.3.0, x86-64, this container): 2.0 s in the
+  Release build, 7.6 s at `-O0` under ASan and UBSan, 19 s under QEMU AArch64
+  and 33 s there with UBSan, the last three on a standalone copy of the loop.
+- The header, the comment in `ama_kyber.c` and the registration comment in
+  `tests/c/CMakeLists.txt` now state the sweep that runs. The old header's
+  "every zeta * (c - t)" and the source comment's "exhaustively" are withdrawn
+  (section 6.6); the reduction itself is unchanged and no mismatch was found.
+
 ### The first stack measurement of a cl.exe library: the wipe failed it, and is assembly now — 2026-12-05
 
 The Windows wheels are built by cl.exe, and nothing that measures the stack
