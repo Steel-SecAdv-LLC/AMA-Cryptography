@@ -29,6 +29,64 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The attack-surface inventory counted comments: one exported function had no test — 2026-12-05
+
+**How it was found.** The register work above added a header under
+`tests/c` whose comment names `ama_kyber_keypair()`, and
+`docs/ATTACK_SURFACE.md` reported one more C test referencing that function.
+`tools/measure_attack_surface.py` searched each suite's whole text, so a
+comment was a reference.
+
+**What that had been hiding (High: a gate that could not detect what it
+claims).** The page's verdict, held by `tests/test_attack_surface_map.py`,
+is that no exported entry point is reached by neither a C test nor a fuzz
+harness. Measured with comments and literals blanked, one was:
+`ama_print_dispatch_info`. No C test and no fuzz harness called it; a
+sentence describing it in `tests/c/test_aes_gcm_backend_introspect.c` was
+the credit. Three fuzz credits were of the same kind: `ama_sha256`,
+`ama_hmac_sha256` and `ama_secure_alloc` were "referenced by fuzz" because
+build commands in harness header comments name `ama_sha256.c` and
+`ama_hmac_sha256.c`, and a comment mentions `ama_secure_alloc()`.
+
+**The instrument.** In a C source a reference is now the identifier in
+code: comments and string and character literals are blanked first, in one
+left-to-right scan. Against the page as it stood: nineteen C-test rows and
+four fuzz rows have a lower file count, and "Referenced by Fuzz" is 75, not
+78. The Python sources are still searched whole, and the page says so and
+why: the ctypes layer names symbols in strings, and binds
+`ama_secure_mlock`/`ama_secure_munlock` through a name composed at run time
+that only a docstring spells out. That column feeds no verdict.
+
+**The test the corrected measurement asked for.**
+`tests/c/test_dispatch_info_report.c` captures the report and holds it to
+the accessors it prints from: each tier row to `ama_get_dispatch_info()`,
+the wired-backend row to `ama_aes_gcm_active_backend()` (and it must follow
+the pointer when the scalar slot is forced, while the tier row beside it
+does not move), the banner's "DETECTED", and the frame's alignment. PIN:
+eight mutations of the printer each fail it (a row printing another row's
+field, the wired row printing the tier or a cached label, a narrower field,
+a removed row, a reworded banner or annotation). One limit, stated in the
+file: two rows whose tiers are equal on the host could be swapped without
+this host seeing it. It passes on x86-64 (gcc, and under ASan/UBSan and
+Valgrind) and on AArch64 under QEMU, and compiles under the strict flags
+with gcc 13.3, gcc 14.2, clang 18.1 and MinGW-w64; it has not been run on
+Windows here.
+
+**What holds the rule.** `tests/test_attack_surface_map.py` gained thirteen
+cases: five shapes of mention that are not a reference (a sentence in a
+block comment, a line comment, a build command naming a file, a string
+literal, a comment containing apostrophes), the header that exposed the
+defect, five shapes of real reference a careless scan would lose, token
+separation, and the Python column's stated limit. PIN: with the scan
+disabled seven fail; with any one of its four alternatives removed, or
+headers excluded, or Python blanked too, at least one fails. And with the
+new C test removed, the existing gap gate fails naming
+`ama_print_dispatch_info`.
+
+**Also corrected (INVARIANT-53).** The tool's usage text gave `--check` as
+its default mode and argparse refused the flag. It is accepted now, and a
+test runs both spellings.
+
 ### Registers measured whole: the AVX-512 kernel left its state in `%zmm16-31`, and the native build three more — 2026-12-05
 
 A review comment on PR #434 said that `ama_keccak_f1600_x4_avx512` returns

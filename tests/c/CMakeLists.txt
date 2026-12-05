@@ -117,6 +117,11 @@ add_ama_test(test_sha512_kat test_sha512_kat.c)
 # rather than passing silently (Copilot review #322 follow-up).
 add_ama_test(test_aes_gcm_backend_introspect test_aes_gcm_backend_introspect.c)
 set_tests_properties(test_aes_gcm_backend_introspect PROPERTIES SKIP_RETURN_CODE 77)
+# ama_print_dispatch_info(), captured and held to the accessors it prints
+# from.  No C test and no fuzz harness called it until 2026-12-05, and
+# docs/ATTACK_SURFACE.md said one did: the comment in the test above was
+# the match (tools/measure_attack_surface.py reads code only now).
+add_ama_test(test_dispatch_info_report test_dispatch_info_report.c)
 # Hardware data-independent-timing mode (Intel DOITM / Arm PSTATE.DIT): the
 # runtime half of tools/check_ct_operand.py, checked against probes the test
 # makes itself (CPUID on x86-64, HWCAP_DIT and a direct MRS on AArch64).

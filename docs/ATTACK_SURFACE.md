@@ -14,11 +14,18 @@ Python layer's bindings (`ama_cryptography/`, `src/cython/`).  A
 reference says a suite names the symbol, not that a given run executed
 it; execution is `tools/measure_branch_coverage.py`'s subject.
 
+In a C source a reference is the identifier in code: comments and
+string and character literals are not searched, so a sentence about a
+function, or a build command naming its file, credits nothing.  The
+Python sources are searched whole, because the bindings name a symbol
+in a string as readily as in an attribute; that column feeds no
+verdict.
+
 ## Summary
 
 - Declared / exported entry points: **199**
 - Referenced by C tests: **198**
-- Referenced by Fuzz: **78**
+- Referenced by Fuzz: **75**
 - Referenced by CT gate: **78**
 - Referenced by Python layer: **140**
 - Reached by neither a C test nor a fuzz harness: **0**
@@ -28,13 +35,13 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | Entry point | C tests | Fuzz | CT gate | Python layer |
 |---|---|---|---|---|
 | `ama_aes256_encrypt_block_consttime` | 4 | — | 1 | — |
-| `ama_aes256_gcm_decrypt` | 8 | 1 | 2 | 1 |
+| `ama_aes256_gcm_decrypt` | 7 | 1 | 2 | 1 |
 | `ama_aes256_gcm_encrypt` | 9 | 1 | 2 | 1 |
 | `ama_aes256_key_expansion_consttime` | 4 | — | 1 | — |
-| `ama_aes_gcm_active_backend` | 2 | — | — | — |
+| `ama_aes_gcm_active_backend` | 3 | — | — | — |
 | `ama_aes_sbox_consttime` | 3 | — | 1 | — |
 | `ama_agent_binding_authorize` | 3 | 1 | 1 | 1 |
-| `ama_agent_binding_check` | 4 | 1 | 1 | 1 |
+| `ama_agent_binding_check` | 3 | 1 | 1 | 1 |
 | `ama_agent_binding_context` | 2 | 1 | 1 | 1 |
 | `ama_agent_binding_encode` | 1 | 1 | — | 1 |
 | `ama_agent_binding_init` | 3 | 1 | 1 | 1 |
@@ -42,7 +49,7 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_argon2id_legacy` | 3 | — | 1 | 1 |
 | `ama_argon2id_legacy_verify` | 3 | — | 1 | 1 |
 | `ama_ascon_aead128_decrypt` | 5 | 1 | 2 | 1 |
-| `ama_ascon_aead128_encrypt` | 6 | 1 | 2 | 1 |
+| `ama_ascon_aead128_encrypt` | 5 | 1 | 2 | 1 |
 | `ama_ascon_hash256` | 3 | 1 | 2 | 1 |
 | `ama_base64_decode` | 3 | — | 1 | 1 |
 | `ama_base64_encode` | 3 | — | 1 | 1 |
@@ -50,8 +57,8 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_chacha20poly1305_decrypt` | 5 | 1 | 1 | 1 |
 | `ama_chacha20poly1305_encrypt` | 5 | 1 | 1 | 1 |
 | `ama_consttime_copy` | 2 | 1 | 2 | — |
-| `ama_consttime_lookup` | 3 | 1 | 2 | — |
-| `ama_consttime_memcmp` | 6 | 1 | 3 | 3 |
+| `ama_consttime_lookup` | 2 | 1 | 2 | — |
+| `ama_consttime_memcmp` | 5 | 1 | 3 | 3 |
 | `ama_consttime_swap` | 3 | 1 | 2 | — |
 | `ama_context_free` | 5 | — | — | 1 |
 | `ama_context_init` | 5 | — | — | 1 |
@@ -61,24 +68,24 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_dilithium_invntt_bench` | 1 | — | — | — |
 | `ama_dilithium_invntt_bench_last_dispatch_get` | 1 | — | — | — |
 | `ama_dilithium_invntt_dispatch_slot_wired` | 1 | — | — | — |
-| `ama_dilithium_keypair` | 7 | 1 | — | 2 |
+| `ama_dilithium_keypair` | 6 | 1 | — | 2 |
 | `ama_dilithium_keypair_from_seed` | 2 | 1 | — | 1 |
 | `ama_dilithium_ntt_bench` | 1 | — | — | — |
 | `ama_dilithium_ntt_bench_last_dispatch_get` | 1 | — | — | — |
 | `ama_dilithium_ntt_dispatch_slot_wired` | 1 | — | — | — |
-| `ama_dilithium_sign` | 9 | 1 | — | 2 |
+| `ama_dilithium_sign` | 7 | 1 | — | 2 |
 | `ama_dilithium_sign_ctx` | 2 | — | — | 1 |
 | `ama_dilithium_verify` | 5 | 1 | — | 2 |
 | `ama_dilithium_verify_ctx` | 2 | — | — | 1 |
 | `ama_dispatch_active_slot` | 2 | — | — | — |
-| `ama_dispatch_init` | 7 | — | — | — |
+| `ama_dispatch_init` | 8 | — | — | — |
 | `ama_dispatch_table_is_sealed` | 1 | — | — | — |
 | `ama_ed25519_active_backend` | 7 | — | — | — |
 | `ama_ed25519_active_fold` | 1 | — | — | — |
 | `ama_ed25519_batch_verify` | 5 | — | — | 2 |
 | `ama_ed25519_double_scalarmult_public` | 5 | — | — | — |
 | `ama_ed25519_expand_secret_key` | 3 | — | 1 | 1 |
-| `ama_ed25519_keypair` | 15 | 1 | 2 | 3 |
+| `ama_ed25519_keypair` | 14 | 1 | 2 | 3 |
 | `ama_ed25519_point_add` | 7 | — | — | — |
 | `ama_ed25519_point_from_scalar` | 8 | — | 1 | — |
 | `ama_ed25519_sc_muladd` | 4 | — | — | — |
@@ -92,31 +99,31 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_ed25519_verify` | 14 | 2 | — | 4 |
 | `ama_frost_aggregate` | 1 | 1 | — | 1 |
 | `ama_frost_keygen_trusted_dealer` | 3 | 1 | 1 | 1 |
-| `ama_frost_round1_commit` | 3 | 2 | 1 | 1 |
+| `ama_frost_round1_commit` | 3 | 1 | 1 | 1 |
 | `ama_frost_round2_sign` | 3 | 1 | 1 | 1 |
 | `ama_frost_verify_share` | 2 | 1 | — | 1 |
-| `ama_get_dispatch_info` | 2 | — | — | — |
+| `ama_get_dispatch_info` | 3 | — | — | — |
 | `ama_get_dispatch_table` | 17 | — | — | — |
 | `ama_hkdf` | 6 | 1 | 2 | 3 |
 | `ama_hkdf_agent_bound` | 2 | 1 | 1 | 1 |
 | `ama_hkdf_sha256` | 3 | — | 1 | 1 |
 | `ama_hkdf_sha384` | 2 | — | 1 | 1 |
 | `ama_hkdf_sha512` | 2 | — | 1 | 1 |
-| `ama_hmac_sha256` | 2 | 2 | 1 | 2 |
+| `ama_hmac_sha256` | 2 | — | 1 | 2 |
 | `ama_hmac_sha256_2` | 2 | — | 1 | 1 |
-| `ama_hmac_sha384` | 3 | — | 1 | 1 |
+| `ama_hmac_sha384` | 2 | — | 1 | 1 |
 | `ama_hmac_sha3_256` | 4 | — | 1 | 2 |
-| `ama_hmac_sha512` | 4 | — | 1 | 1 |
+| `ama_hmac_sha512` | 3 | — | 1 | 1 |
 | `ama_hss_pubkey_levels` | 1 | 1 | — | 1 |
 | `ama_hss_verify` | 1 | 1 | — | 1 |
-| `ama_impl_level_name` | 1 | — | — | — |
+| `ama_impl_level_name` | 2 | — | — | — |
 | `ama_integrity_trust_anchor_pubkey_hex` | 1 | — | — | 3 |
 | `ama_kem_decapsulate` | 2 | — | — | 1 |
 | `ama_kem_encapsulate` | 2 | — | — | 1 |
 | `ama_keypair_generate` | 5 | — | — | 1 |
 | `ama_kyber_decapsulate` | 7 | 1 | 1 | 1 |
 | `ama_kyber_encapsulate` | 6 | 1 | 1 | 1 |
-| `ama_kyber_keypair` | 7 | 1 | — | 1 |
+| `ama_kyber_keypair` | 6 | 1 | — | 1 |
 | `ama_kyber_keypair_from_seed` | 1 | 1 | 1 | 1 |
 | `ama_lms_pubkey_params` | 1 | 1 | — | 1 |
 | `ama_lms_signature_length` | 1 | 1 | — | 1 |
@@ -139,7 +146,7 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_ml_kem_keypair` | 5 | — | — | 1 |
 | `ama_ml_kem_keypair_from_seed` | 6 | — | 1 | 1 |
 | `ama_ml_kem_param_set_name` | 3 | — | — | 1 |
-| `ama_ml_kem_privkey_check` | 4 | — | 1 | 1 |
+| `ama_ml_kem_privkey_check` | 3 | — | 1 | 1 |
 | `ama_ml_kem_pubkey_check` | 1 | — | — | 1 |
 | `ama_ml_kem_pubkey_from_privkey` | 4 | — | 1 | 1 |
 | `ama_ml_kem_public_key_bytes` | 6 | — | — | 1 |
@@ -178,13 +185,13 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_secp256k1_pubkey_from_privkey` | 4 | 1 | 1 | 1 |
 | `ama_secp256k1_seckey_tweak_add` | 3 | — | 1 | 2 |
 | `ama_secp256k1_seckey_verify` | 3 | — | 1 | 1 |
-| `ama_secure_alloc` | 2 | 1 | — | — |
+| `ama_secure_alloc` | 2 | — | — | — |
 | `ama_secure_free` | 2 | — | — | — |
-| `ama_secure_memzero` | 17 | 1 | 2 | 5 |
+| `ama_secure_memzero` | 14 | 1 | 2 | 5 |
 | `ama_secure_mlock` | 1 | — | — | 1 |
 | `ama_secure_munlock` | 1 | — | — | 1 |
-| `ama_secure_stack_wipe` | 4 | — | — | — |
-| `ama_sha256` | 3 | 5 | — | 1 |
+| `ama_secure_stack_wipe` | 1 | — | — | — |
+| `ama_sha256` | 2 | — | — | 1 |
 | `ama_sha384` | 2 | — | — | 1 |
 | `ama_sha3_256` | 9 | 4 | 2 | 4 |
 | `ama_sha3_384` | 2 | — | — | 2 |
@@ -196,12 +203,12 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_sha3_init` | 4 | 1 | — | — |
 | `ama_sha3_update` | 4 | 1 | — | — |
 | `ama_sha512` | 2 | — | 1 | 1 |
-| `ama_shake128` | 2 | — | — | 1 |
+| `ama_shake128` | 1 | — | — | 1 |
 | `ama_shake128_inc_absorb` | 5 | 1 | — | — |
 | `ama_shake128_inc_finalize` | 5 | 1 | — | — |
 | `ama_shake128_inc_init` | 5 | 1 | — | — |
 | `ama_shake128_inc_squeeze` | 4 | 1 | — | — |
-| `ama_shake256` | 3 | — | — | 2 |
+| `ama_shake256` | 2 | — | — | 2 |
 | `ama_shake256_inc_absorb` | 5 | 1 | — | — |
 | `ama_shake256_inc_finalize` | 5 | 1 | — | — |
 | `ama_shake256_inc_init` | 5 | 1 | — | — |
@@ -223,6 +230,6 @@ it; execution is `tools/measure_branch_coverage.py`'s subject.
 | `ama_x25519_field_path` | 3 | — | 1 | — |
 | `ama_x25519_get_mulx_override` | 1 | — | — | — |
 | `ama_x25519_key_exchange` | 6 | 1 | 1 | 1 |
-| `ama_x25519_keypair` | 5 | 1 | — | 1 |
+| `ama_x25519_keypair` | 4 | 1 | — | 1 |
 | `ama_x25519_scalarmult_batch` | 3 | — | 1 | 1 |
 | `ama_x25519_set_mulx_override` | 1 | — | — | — |
