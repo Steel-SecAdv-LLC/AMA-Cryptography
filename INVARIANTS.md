@@ -336,10 +336,27 @@ before it returns (`AMA_SIMD_CLEAR_REGS_AVX512`), and `AMA_ENABLE_NATIVE_ARCH`
 gives the host's AVX-512 to no other translation unit; every AArch64 NEON and
 SVE2 kernel clears its own SIMD registers on return (`AMA_SIMD_CLEAR_REGS`),
 because the portable code there is compiled without SIMD registers and
-cannot; and no copy goes through libc's SIMD `memcpy`
+cannot; and no copy the sources write goes through libc's SIMD `memcpy`
 (`src/c/internal/ama_string_ops.h`, `tests/test_no_libc_string_calls.py`).
-A library cl.exe builds has no such attribute and neither test measures its
-registers.
+Three of those are things a callee does, and each was measured failing on
+2026-12-05 in a build the harness had not run in: a compiler that is not
+optimising ends an AVX function without `VZEROUPPER`, `-mvzeroupper` or not;
+clang without optimisation makes a `memcpy` call of a structure assignment,
+which no source wrote; and on Windows the C runtime's own routines left
+`%k1` and `%zmm16` behind Argon2id.  So on x86-64 with GCC or Clang every
+scrubbed entry point **must** also begin its exit by clearing, with what the
+CPU and the operating system were detected to allow, bits 128 and up of
+`%ymm0-15` and `%zmm0-15`, `%zmm16-31` and `%k0-7` (`AMA_REGS_WIPE()`, the
+first act of `AMA_STACK_WIPE_BELOW()`; `src/c/internal/ama_stack_wipe.h`).
+`tests/c/test_regs_wipe.c` calls that routine at every level the host can
+execute and compares the whole register file, and calls an AVX2 and the
+AVX-512 kernel directly to read what each leaves with no exit behind it;
+CI runs it under Intel SDE as a CPU with AVX-512, with AVX2 only and with
+neither, and under Wine as the Windows form.  With the exit in place the
+harness passes with any one of the callee-side rules removed, so it pins the
+property and that test pins the mechanisms.
+A library cl.exe builds has no such attribute and no such exit, and neither
+test measures its registers.
 
 Nor does one return with any of its secret on the stack it used.  A compiler
 spills registers and hoists round keys into slots the source never named, so
@@ -381,6 +398,28 @@ leaf helpers (`ama_consttime_*`, `ama_secure_memzero`,
 `ama_aes_sbox_consttime`) keep their arguments in their own frames like any
 other function compiled that way, and their rows are judged in optimised
 builds only.
+
+The first call a process makes is held to the same rule.  A call through a
+lazily bound slot of the procedure linkage table runs the dynamic linker's
+trampoline, which stores the register file on the stack below the function
+that made the call, deeper than an exit clears: measured 2026-12-05 on a
+program linked lazily against the static archive, 77 bytes of dead stack
+depended on the key after its first `ama_hmac_sha256` had returned, 2.7 KiB
+below the caller.  On ELF the library's objects therefore **must** be
+compiled `-fno-plt` (`CMakeLists.txt`, which refuses a compiler without it),
+so that no call the library makes can enter the trampoline however its
+consumer links; the shared library is also linked `-z now`.
+`tests/c/test_first_call_residue.c` is such a consumer: it forks a fresh
+process for each first call, on two inputs, and fails on a byte of the 64 KiB
+below the caller that differs, after a control that must see the trampoline.
+Six of its rows are entry points whose first call also runs the dispatcher's
+one-time set-up, which leaves some 600 bytes as deep as 29 KiB below the
+caller and **must not** leave one that depends on the input; without the
+flag two of them did, 25 and 29 KiB down.  That is judged with the
+auto-tuner off, where the set-up is deterministic; with it on the set-up
+times its kernels and the test's design cannot judge it.
+Linux, x86-64 and AArch64; Mach-O binds through its own stubs and is measured
+by nothing.
 
 ## INVARIANT-7 — No Cryptographic Fallbacks, Ever
 
@@ -1963,6 +2002,13 @@ excluded because SPHINCS+ is too slow for CI, with the reason recorded beside
 it), but such a target must still be in both build lanes so OSS-Fuzz keeps
 running it. The checker distinguishes a *deliberate, documented* exclusion
 from silent drift.
+
+A harness's header names the CMake target as its build and nothing else. A
+compiler command there with the library's translation units listed by hand
+is refused (a `../src/c/*.c` source or a `-fsanitize=fuzzer` invocation):
+thirteen headers carried one, no lane ran any of them, and twelve no longer
+linked on the tree they were written for when that was measured on
+2026-12-05.
 
 **The Python lane, and why it exists.** `ama_cryptography/_asn1.py` and
 `key_formats.py` are hostile-input parsers in exactly the sense the seventeen C

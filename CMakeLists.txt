@@ -150,6 +150,38 @@ else()
     # built image for a tail call.
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-optimize-sibling-calls")
 
+    # No procedure linkage table (ELF): a call the library makes into libc
+    # loads its target from a GOT slot the loader fills when the image is
+    # mapped, and never goes through a lazily bound one (INVARIANT-6).
+    #
+    # The first call through a lazily bound slot runs the dynamic linker's
+    # trampoline (_dl_runtime_resolve_xsavec on x86-64), which stores the
+    # register file on the stack below the function that made the call:
+    # 2.3 to 2.9 KiB below it on an AVX-512 host, under depths of 1,024 and
+    # 2,048 bytes that the exit of an entry point clears.  The shared library
+    # is linked -z now and has no such slot.  The static archive is linked
+    # by its consumer, and a consumer that binds lazily -- the linker's own
+    # default -- gave the library one for every libc function it calls.
+    # Measured 2026-12-05 (gcc 13.3, Release, glibc 2.39, a program whose
+    # first call into the archive is ama_hmac_sha256, run on two keys):
+    # 77 bytes of the dead stack differed between them, 2,721 to 2,896 bytes
+    # below the caller, after the call had returned; with this flag, none,
+    # and the consumer's only lazily bound slots are its own
+    # (tests/c/test_first_call_residue.c holds it).  The linker cannot be
+    # told from here, so the objects are.  Required, not probed for: every
+    # GCC and Clang this file otherwise accepts has it.
+    if(NOT WIN32 AND NOT APPLE)
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag(-fno-plt AMA_HAVE_NO_PLT)
+        if(NOT AMA_HAVE_NO_PLT)
+            message(FATAL_ERROR
+                "The compiler rejected -fno-plt: without it a lazily bound consumer "
+                "of the static library saves secret-bearing registers to dead stack "
+                "on the first call through each libc import (INVARIANT-6)")
+        endif()
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-plt")
+    endif()
+
     # x86-64 ISA baseline, pinned -- not inherited from the compiler.
     #
     # Every ISA extension this build uses is enabled PER FILE (the kernels
@@ -414,6 +446,14 @@ else()
     # and takes -mavx512f -mavx512vl per file (AMA_ENABLE_AVX512), after these
     # flags on its command line.  Everything else the host has is enabled.
     #
+    # Since the same date a scrubbed entry point clears %zmm16-31 itself as
+    # it leaves (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE
+    # REACHES), and with the host's AVX-512 given back to the general code
+    # the harness passes all 130 rows (39 fail with that exit removed too).
+    # The rule above stays: the exit is at the scrubbed entry points, and
+    # this keeps those registers out of every other function's reach as
+    # well.  What it costs is in CHANGELOG.md (AES-256-GCM, 8 to 9%).
+    #
     # Which flags take it away is the compiler's to say, so it is asked.
     # Measured on that host (AVX10.1, which gcc 14 and clang 18 know and gcc
     # 13 does not): gcc 13.3 needs -mno-avx512f; gcc 14.2 answers that flag
@@ -627,6 +667,18 @@ endif()
 # was not affected; the flag makes the clearing a property of these sources
 # and not of that pin.  Every COMPILE_FLAGS that enables AVX carries it
 # (tests/test_stack_scrub_surface.py).
+#
+# "One thing only" was true until 2026-12-05 and is corrected here (AGENTS.md
+# section 6.6).  The flag does nothing in a build that does not optimise:
+# gcc 13.3 and 15.2 with no -O end an AVX function with `leave; ret`, and on
+# CI's strict-warning build three Argon2id entry points returned with
+# input-dependent bytes in the upper half of %ymm1.  Every scrubbed entry
+# point now begins its exit with a VZEROUPPER of its own
+# (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE REACHES), so
+# the halves are cleared twice in an optimised build and once in the other.
+# With that exit in place the harness passes with this flag turned to
+# -mno-vzeroupper; what fails then is tests/c/test_regs_wipe.c, which calls
+# an AVX2 kernel directly and reads the register file at its return.
 set(AMA_AVX_KERNEL_FLAGS "-mvzeroupper")
 
 # AVX2 hand-written intrinsics (x86-64 only)

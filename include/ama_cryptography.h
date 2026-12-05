@@ -47,8 +47,13 @@ extern "C" {
  * callees and libc left there.  On x86-64 that is the low 128 bits of
  * sixteen registers and no more: the rest of %ymm0-15 is cleared by the
  * VZEROUPPER each AVX kernel ends with, and %zmm16-31 by the AVX-512 kernel
- * itself (the same header), because this attribute reaches neither.  The
- * clearing runs at the function's own
+ * itself (the same header), because this attribute reaches neither.  A
+ * compiler that is not optimising emits no such VZEROUPPER, and one makes a
+ * libc memcpy call, whose AVX-512 form copies through %ymm16-31, of a
+ * structure assignment; so every secret-handling entry point also clears
+ * all of it once more as it leaves, with what the CPU was detected to have
+ * (AMA_REGS_WIPE, src/c/internal/ama_stack_wipe.h, GCC and Clang).  The
+ * attribute's clearing runs at the function's own
  * return, so the library is built without sibling calls (CMakeLists.txt):
  * a public function ending in a tail call would leave through its callee's
  * return instead, uncleared.  A secret left in one is not in

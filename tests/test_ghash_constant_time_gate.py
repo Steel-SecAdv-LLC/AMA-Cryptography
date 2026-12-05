@@ -579,6 +579,12 @@ class TestAnUnoptimizedLibraryIsNotAMeasurement:
         historical failure, an unoptimized archive, and a probe that answered
         for its own translation unit reads 1 there.  The ``-O2`` row is the
         non-vacuity control.
+
+        ``src/c/ama_cpuid.c`` is linked into the same relocatable object
+        because ``ama_consttime.c`` does not link alone: its stack wipe reads
+        ``ama_regs_wipe_level()`` there.  With one unit the probe could not be
+        built, both rows read ``None``, and that is the answer this function
+        also gives for a library that exports no probe at all.
         """
         import shutil
         import subprocess
@@ -594,8 +600,10 @@ class TestAnUnoptimizedLibraryIsNotAMeasurement:
                 "-DAMA_TESTING_MODE",
                 f"-I{REPO_ROOT / 'include'}",
                 f"-I{REPO_ROOT / 'src' / 'c'}",
-                "-c",
+                "-r",
+                "-nostdlib",
                 str(REPO_ROOT / "src" / "c" / "ama_consttime.c"),
+                str(REPO_ROOT / "src" / "c" / "ama_cpuid.c"),
                 "-o",
                 str(obj),
             ],

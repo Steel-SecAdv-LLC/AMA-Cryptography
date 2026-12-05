@@ -221,6 +221,46 @@ class TestTheDudectHarnessMakefileBuildsWhatItSaysItBuilds:
                 f"(last -O wins with gcc).  CFLAGS = {cflags!r}"
             )
 
+    def test_the_utility_harness_lists_the_cpuid_unit(self) -> None:
+        """``ama_consttime.c`` does not link alone, and the list has to say so.
+
+        ``ama_secure_stack_wipe()`` clears the vector and mask registers
+        first, and reads how far it may go from ``ama_regs_wipe_level()`` in
+        ``ama_cpuid.c``.  The first build after that change failed in this
+        Makefile with an undefined reference; this is the assertion that runs
+        on every platform, the build below is the measurement.
+        """
+        srcs = self._assignment("CONSTTIME_SRC")
+        for src in ("ama_consttime.c", "ama_cpuid.c"):
+            assert src in srcs, f"{src} is not in CONSTTIME_SRC = {srcs!r}"
+
+    def test_both_harnesses_link_from_the_makefile(self, tmp_path: Path) -> None:
+        """Measured, not read: ``make all`` with the binaries sent elsewhere.
+
+        The source lists are kept by hand, so a dependency the library gains
+        is a link failure here and nowhere else in the suite -- CMake builds
+        every translation unit and cannot see it.  Without ``ama_cpuid.c`` in
+        ``CONSTTIME_SRC`` this fails on ``ama_regs_wipe_level``.
+        """
+        if sys.platform != "linux" or shutil.which("make") is None or shutil.which("cc") is None:
+            pytest.skip("tools/constant_time/Makefile is built on Linux with make and cc")
+        binaries = {name: tmp_path / name.lower() for name in ("DUDECT_HARNESS", "DUDECT_CRYPTO")}
+        result = subprocess.run(
+            [
+                "make",
+                "-C",
+                str(self.HARNESS_MAKEFILE.parent),
+                *(f"{name}={path}" for name, path in binaries.items()),
+                "all",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
+        for path in binaries.values():
+            assert path.is_file() and path.stat().st_size > 0, f"{path.name} was not linked"
+
 
 class TestTheBenchmarksMakefileBuildsWithoutAPrebuiltLibrary:
     """``make -C benchmarks benchmark_c_raw`` on a tree with no ``build/``.

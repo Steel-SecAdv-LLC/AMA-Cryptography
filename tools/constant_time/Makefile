@@ -48,8 +48,18 @@ INCLUDE_DIR = ../../include
 DUDECT_HARNESS = dudect_harness
 DUDECT_CRYPTO  = dudect_crypto
 
-# Source files needed by each harness
-CONSTTIME_SRC = $(SRC_DIR)/ama_consttime.c
+# Source files needed by each harness.
+#
+# ama_cpuid.c is here because ama_secure_stack_wipe() begins by clearing the
+# vector and mask registers (AMA_REGS_WIPE, INVARIANT-6), and how far that
+# clear may go is read from the CPUID cache behind the platform once-primitive
+# (ama_regs_wipe_level, INVARIANT-15).  ama_consttime.c alone no longer links:
+# the first build after that change failed here with an undefined reference
+# to ama_regs_wipe_level.  tests/test_makefile_targets.py builds both
+# harnesses from this file, so a dependency these lists lack fails a test
+# and not only the lane that runs `make`.
+CONSTTIME_SRC = $(SRC_DIR)/ama_consttime.c \
+                $(SRC_DIR)/ama_cpuid.c
 
 # All sources needed for the crypto-primitive harness.  ama_aes_bitsliced.c
 # provides the constant-time S-box that ama_aes_gcm.c uses when

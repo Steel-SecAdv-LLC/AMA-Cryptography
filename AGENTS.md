@@ -66,7 +66,7 @@ the SHA3-256 KAT, and `hybrid_combiner`'s test-only HKDF reference).
 | `src/c/dispatch/` | Runtime backend selection |
 | `include/` | Public C ABI; every exported symbol is declared here |
 | `ama_cryptography/` | Python package: crypto_api, key_management, posture, monitoring |
-| `tests/c/`, `tests/` | 105 C test suites, 300 Python test modules |
+| `tests/c/`, `tests/` | 107 C test suites, 300 Python test modules |
 | `tools/check_*.py` | Gate scripts that enforce the invariants |
 
 Design constraints governing all changes:
@@ -517,10 +517,19 @@ and mask register file after each of its 130 entry points, on two sets of
 inputs, with GNU C on x86-64 and AArch64. It found the opt-in AVX-512 Keccak
 kernel leaving its state in `%zmm16-31` behind twenty-four entry points, and,
 the first time it was run on an `AMA_ENABLE_NATIVE_ARCH` build, three more
-defects there; all four are remediated. CI measures `%zmm16-31` in one lane
-only, under Intel SDE (`AVX-512 SHA3 4-way KAT`), because no hosted runner is
-sure to have AVX-512; the SVE2 kernels were measured by hand under QEMU at
-128, 256 and 512 bits, and in CI at whatever length a lane's CPU presents.
+defects there; all four are remediated. The same day CI ran it for the first
+time on a library that was not optimised (the strict-warning lanes) and it
+failed there on both compilers, and its first run on the Windows x64 build a
+GNU compiler makes failed too, under Wine: what clears those registers was
+three things a callee does, and an unoptimised compiler, a libc and a C
+runtime each left one undone. Every scrubbed entry point now clears them
+itself as it leaves (`AMA_REGS_WIPE()`; CHANGELOG, same date), and
+`tests/c/test_regs_wipe.c` drives that routine and the kernels' own clears
+directly. CI measures `%zmm16-31` in one lane only, under Intel SDE
+(`AVX-512 SHA3 4-way KAT`, which also runs the exit as a Haswell and as a
+Nehalem), because no hosted runner is sure to have AVX-512; the SVE2 kernels
+were measured by hand under QEMU at 128, 256 and 512 bits, and in CI at
+whatever length a lane's CPU presents.
 What nothing measures, carried forward and unassigned: the registers of a
 library cl.exe builds. That compiler has no `zero_call_used_regs`, so no
 public exit of a Windows wheel clears a register, the harness's register
@@ -529,6 +538,29 @@ platforms is to be assumed not to hold there until an exit that clears them
 exists and is measured. And the general registers are read only by the
 needle rows of `tests/c/test_register_residue.c`, which find the values they
 name and nothing else.
+
+The first call of a process, carried forward and unassigned on one platform
+(CHANGELOG, 2026-12-05). A call through a lazily bound slot runs the dynamic
+linker's trampoline, which stores the register file on dead stack deeper
+than an exit clears; on ELF the library is compiled `-fno-plt` so that none
+of its calls can, and `tests/c/test_first_call_residue.c` holds that on
+Linux, x86-64 (a PIN: five of its fourteen rows fail without the flag) and
+AArch64 (where the same removal failed no row under QEMU, so the rows are
+SMOKE there and only the control is evidence that the trampoline is seen). Mach-O binds through
+`dyld` stubs, `-fno-plt` is an ELF option, and nothing measures what a first
+call leaves there; it needs the test's fork-and-compare run on a macOS host
+with a library built for a deployment target that still binds lazily. The
+same test holds what one-time initialisation leaves: six of its rows are
+entry points whose first call runs the dispatcher's set-up inside it, which
+leaves 615 to 646 non-zero bytes down to 25 to 29 KiB below the caller,
+under wipes of 8 KiB and less, and none of them may depend on the input
+(without `-fno-plt` two of those rows fail, on bytes the trampoline stored
+inside the set-up). That is with `AMA_DISPATCH_NO_AUTOTUNE` set, where the
+set-up is deterministic. With the auto-tuner running it leaves up to 2,700
+bytes that vary from run to run on one input (a process id and timings);
+the first `ama_hkdf` showed none that was stable on one input and different
+on the other in five runs of each, and no test can pin that with this
+design.
 
 The instruction-count gate measures eighteen operations, none of them
 SLH-DSA, PBKDF2, Argon2id, FROST or a NIST curve. While the library's own

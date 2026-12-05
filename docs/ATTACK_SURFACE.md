@@ -36,7 +36,7 @@ verdict.
 |---|---|---|---|---|
 | `ama_aes256_encrypt_block_consttime` | 4 | — | 1 | — |
 | `ama_aes256_gcm_decrypt` | 7 | 1 | 2 | 1 |
-| `ama_aes256_gcm_encrypt` | 9 | 1 | 2 | 1 |
+| `ama_aes256_gcm_encrypt` | 10 | 1 | 2 | 1 |
 | `ama_aes256_key_expansion_consttime` | 4 | — | 1 | — |
 | `ama_aes_gcm_active_backend` | 3 | — | — | — |
 | `ama_aes_sbox_consttime` | 3 | — | 1 | — |
@@ -45,17 +45,17 @@ verdict.
 | `ama_agent_binding_context` | 2 | 1 | 1 | 1 |
 | `ama_agent_binding_encode` | 1 | 1 | — | 1 |
 | `ama_agent_binding_init` | 3 | 1 | 1 | 1 |
-| `ama_argon2id` | 4 | 1 | — | 1 |
+| `ama_argon2id` | 5 | 1 | — | 1 |
 | `ama_argon2id_legacy` | 3 | — | 1 | 1 |
 | `ama_argon2id_legacy_verify` | 3 | — | 1 | 1 |
 | `ama_ascon_aead128_decrypt` | 5 | 1 | 2 | 1 |
 | `ama_ascon_aead128_encrypt` | 5 | 1 | 2 | 1 |
 | `ama_ascon_hash256` | 3 | 1 | 2 | 1 |
 | `ama_base64_decode` | 3 | — | 1 | 1 |
-| `ama_base64_encode` | 3 | — | 1 | 1 |
+| `ama_base64_encode` | 4 | — | 1 | 1 |
 | `ama_base64_encoded_len` | 1 | — | — | 1 |
 | `ama_chacha20poly1305_decrypt` | 5 | 1 | 1 | 1 |
-| `ama_chacha20poly1305_encrypt` | 5 | 1 | 1 | 1 |
+| `ama_chacha20poly1305_encrypt` | 6 | 1 | 1 | 1 |
 | `ama_consttime_copy` | 2 | 1 | 2 | — |
 | `ama_consttime_lookup` | 2 | 1 | 2 | — |
 | `ama_consttime_memcmp` | 5 | 1 | 3 | 3 |
@@ -69,7 +69,7 @@ verdict.
 | `ama_dilithium_invntt_bench_last_dispatch_get` | 1 | — | — | — |
 | `ama_dilithium_invntt_dispatch_slot_wired` | 1 | — | — | — |
 | `ama_dilithium_keypair` | 6 | 1 | — | 2 |
-| `ama_dilithium_keypair_from_seed` | 2 | 1 | — | 1 |
+| `ama_dilithium_keypair_from_seed` | 3 | 1 | — | 1 |
 | `ama_dilithium_ntt_bench` | 1 | — | — | — |
 | `ama_dilithium_ntt_bench_last_dispatch_get` | 1 | — | — | — |
 | `ama_dilithium_ntt_dispatch_slot_wired` | 1 | — | — | — |
@@ -94,7 +94,7 @@ verdict.
 | `ama_ed25519_set_avx2_fold_override` | 1 | — | 1 | — |
 | `ama_ed25519_set_mulx_override` | 3 | — | — | — |
 | `ama_ed25519_sha512` | 4 | — | — | — |
-| `ama_ed25519_sign` | 15 | 1 | 2 | 4 |
+| `ama_ed25519_sign` | 16 | 1 | 2 | 4 |
 | `ama_ed25519_sign_expanded` | 3 | — | 1 | 1 |
 | `ama_ed25519_verify` | 14 | 2 | — | 4 |
 | `ama_frost_aggregate` | 1 | 1 | — | 1 |
@@ -104,15 +104,15 @@ verdict.
 | `ama_frost_verify_share` | 2 | 1 | — | 1 |
 | `ama_get_dispatch_info` | 3 | — | — | — |
 | `ama_get_dispatch_table` | 17 | — | — | — |
-| `ama_hkdf` | 6 | 1 | 2 | 3 |
+| `ama_hkdf` | 7 | 1 | 2 | 3 |
 | `ama_hkdf_agent_bound` | 2 | 1 | 1 | 1 |
 | `ama_hkdf_sha256` | 3 | — | 1 | 1 |
 | `ama_hkdf_sha384` | 2 | — | 1 | 1 |
 | `ama_hkdf_sha512` | 2 | — | 1 | 1 |
-| `ama_hmac_sha256` | 2 | — | 1 | 2 |
+| `ama_hmac_sha256` | 3 | — | 1 | 2 |
 | `ama_hmac_sha256_2` | 2 | — | 1 | 1 |
 | `ama_hmac_sha384` | 2 | — | 1 | 1 |
-| `ama_hmac_sha3_256` | 4 | — | 1 | 2 |
+| `ama_hmac_sha3_256` | 5 | — | 1 | 2 |
 | `ama_hmac_sha512` | 3 | — | 1 | 1 |
 | `ama_hss_pubkey_levels` | 1 | 1 | — | 1 |
 | `ama_hss_verify` | 1 | 1 | — | 1 |
@@ -124,7 +124,7 @@ verdict.
 | `ama_kyber_decapsulate` | 7 | 1 | 1 | 1 |
 | `ama_kyber_encapsulate` | 6 | 1 | 1 | 1 |
 | `ama_kyber_keypair` | 6 | 1 | — | 1 |
-| `ama_kyber_keypair_from_seed` | 1 | 1 | 1 | 1 |
+| `ama_kyber_keypair_from_seed` | 2 | 1 | 1 | 1 |
 | `ama_lms_pubkey_params` | 1 | 1 | — | 1 |
 | `ama_lms_signature_length` | 1 | 1 | — | 1 |
 | `ama_lms_signing_available` | 1 | — | — | 1 |
@@ -172,7 +172,7 @@ verdict.
 | `ama_nistp_sig_der_max_len` | 2 | — | — | 1 |
 | `ama_nistp_sig_der_to_raw` | 2 | 1 | — | 1 |
 | `ama_nistp_sig_raw_to_der` | 2 | 1 | — | 1 |
-| `ama_pbkdf2_hmac_sha256` | 2 | — | 1 | 1 |
+| `ama_pbkdf2_hmac_sha256` | 3 | — | 1 | 1 |
 | `ama_pbkdf2_hmac_sha512` | 3 | — | 1 | 1 |
 | `ama_print_dispatch_info` | 1 | — | — | — |
 | `ama_random_bytes` | 1 | — | — | 3 |
@@ -182,7 +182,7 @@ verdict.
 | `ama_secp256k1_ecdsa_verify_ex` | — | 1 | — | 1 |
 | `ama_secp256k1_point_mul` | 3 | 1 | 1 | — |
 | `ama_secp256k1_pubkey_decompress` | 1 | — | — | 1 |
-| `ama_secp256k1_pubkey_from_privkey` | 4 | 1 | 1 | 1 |
+| `ama_secp256k1_pubkey_from_privkey` | 5 | 1 | 1 | 1 |
 | `ama_secp256k1_seckey_tweak_add` | 3 | — | 1 | 2 |
 | `ama_secp256k1_seckey_verify` | 3 | — | 1 | 1 |
 | `ama_secure_alloc` | 2 | — | — | — |
@@ -190,10 +190,10 @@ verdict.
 | `ama_secure_memzero` | 14 | 1 | 2 | 5 |
 | `ama_secure_mlock` | 1 | — | — | 1 |
 | `ama_secure_munlock` | 1 | — | — | 1 |
-| `ama_secure_stack_wipe` | 1 | — | — | — |
+| `ama_secure_stack_wipe` | 2 | — | — | — |
 | `ama_sha256` | 2 | — | — | 1 |
 | `ama_sha384` | 2 | — | — | 1 |
-| `ama_sha3_256` | 9 | 4 | 2 | 4 |
+| `ama_sha3_256` | 10 | 4 | 2 | 4 |
 | `ama_sha3_384` | 2 | — | — | 2 |
 | `ama_sha3_512` | 3 | 1 | — | 1 |
 | `ama_sha3_512_final` | 3 | — | — | — |
@@ -229,7 +229,7 @@ verdict.
 | `ama_version_string` | 1 | — | — | — |
 | `ama_x25519_field_path` | 3 | — | 1 | — |
 | `ama_x25519_get_mulx_override` | 1 | — | — | — |
-| `ama_x25519_key_exchange` | 6 | 1 | 1 | 1 |
+| `ama_x25519_key_exchange` | 7 | 1 | 1 | 1 |
 | `ama_x25519_keypair` | 4 | 1 | — | 1 |
 | `ama_x25519_scalarmult_batch` | 3 | — | 1 | 1 |
 | `ama_x25519_set_mulx_override` | 1 | — | — | — |

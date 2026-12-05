@@ -66,13 +66,25 @@
  * for GCC and Clang only; the kernel refuses to compile without it.
  *
  * X86-64: WHAT IS LOAD-BEARING.  Measured by removal, gcc 13.3 and clang
- * 18.1 alike: without the statement twenty-four entry points fail the
- * register check; with %xmm0-15 cleared and not %xmm16-31, the same
- * twenty-four; with any one of the upper sixteen left out, the same again.
- * With only %xmm16-31 cleared every row passes: the lower sixteen are
- * cleared twice, here and by the entry point's exit with the kernel's
- * VZEROUPPER.  They stay here because the kernel is the one place that
- * knows what it used, and so that it does not rest on its callers' exits.
+ * 18.1 alike, before the public exit cleared anything above bit 127:
+ * without the statement twenty-four entry points failed the register
+ * check; with %xmm0-15 cleared and not %xmm16-31, the same twenty-four;
+ * with any one of the upper sixteen left out, the same again.  With only
+ * %xmm16-31 cleared every row passed: the lower sixteen are cleared twice,
+ * here and by the entry point's exit with the kernel's VZEROUPPER.
+ *
+ * CORRECTED THE SAME DAY (AGENTS.md section 6.6).  A scrubbed entry point
+ * now clears %zmm16-31 and %k0-7 itself as it leaves (AMA_REGS_WIPE,
+ * src/c/internal/ama_stack_wipe.h), and with that in place the same
+ * removal fails no row of the harness: 0 of 130 with the statement gone,
+ * 24 and the exit's own row with both gone (gcc 13.3 Release).  So the
+ * property is held twice, and the harness pins the property.  The
+ * statement stays, because the kernel is the one place that knows what it
+ * used and so that it does not rest on its callers' exits, and it is
+ * pinned on its own by tests/c/test_regs_wipe.c, which calls the kernel
+ * with no exit behind it: with the statement removed that test reports
+ * %xmm0-15 and %zmm16-23, and with two registers left out of the macro,
+ * those two.
  * Thirty-two instructions on a permutation of some 570 ns: 570-585 ns a
  * call with them against 560-579 without (gcc 13.3, the kernel's own flags,
  * best of fifteen runs of two million, three times each, on the shared

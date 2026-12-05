@@ -28,6 +28,7 @@ import pytest
 
 from tools.check_fuzz_target_registration import (
     _cmake_targets,
+    _hand_listed_builds,
     _ossfuzz_targets,
     _sources,
     _workflow_documented_exclusions,
@@ -196,6 +197,68 @@ def test_missing_from_oss_fuzz_is_reported(tmp_path: Path) -> None:
     assert len(failures) == 1
     assert "oss-fuzz/build.sh" in failures[0]
     assert "fuzz_b" in failures[0]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        " *         fuzz_a.c ../src/c/ama_sha3.c ../src/c/ama_consttime.c \\",
+        " *   clang -fsanitize=fuzzer,address -O1 -g -I../include fuzz_a.c",
+        " *         ../src/c/dispatch/ama_dispatch.c -o fuzz_a",
+    ],
+)
+def test_a_hand_listed_compile_command_in_a_harness_is_reported(tmp_path: Path, line: str) -> None:
+    """A command nothing runs stops linking with nothing to say so.
+
+    Thirteen headers carried one; twelve no longer linked on the tree they
+    were written for.  Each line of the shape is refused on its own.
+    """
+    root = _tree(
+        tmp_path,
+        harnesses=["fuzz_a", "fuzz_b"],
+        cmake=["fuzz_a", "fuzz_b"],
+        workflow=["fuzz_a", "fuzz_b"],
+        ossfuzz=["fuzz_a", "fuzz_b"],
+    )
+    source = root / "fuzz" / "fuzz_a.c"
+    body = source.read_text(encoding="utf-8")
+    source.write_text(f"/*\n * Build (standalone):\n{line}\n */\n{body}", encoding="utf-8")
+    failures = audit(root)
+    assert len(failures) == 1, failures
+    assert failures[0].startswith("fuzz/fuzz_a.c: 1 line(s) of a hand-kept compile command")
+    assert "--target fuzz_a`" in failures[0]
+
+
+def test_prose_naming_a_library_source_is_not_a_compile_command(tmp_path: Path) -> None:
+    """The control: the rule reads a command's shape, not a file name."""
+    root = _tree(
+        tmp_path,
+        harnesses=["fuzz_a"],
+        cmake=["fuzz_a"],
+        workflow=["fuzz_a"],
+        ossfuzz=["fuzz_a"],
+    )
+    source = root / "fuzz" / "fuzz_a.c"
+    body = source.read_text(encoding="utf-8")
+    source.write_text(
+        "/*\n * Harness for the verifier (src/c/ama_lms.c).\n"
+        " *   cmake --build build-fuzz --target fuzz_a\n */\n" + body,
+        encoding="utf-8",
+    )
+    assert audit(root) == []
+
+
+def test_no_harness_in_the_repository_carries_a_hand_listed_compile_command() -> None:
+    """A header that says how to build names the CMake target, and its own."""
+    assert _hand_listed_builds(REPO_ROOT) == {}
+    documented = {
+        path.stem: path.read_text(encoding="utf-8")
+        for path in sorted((REPO_ROOT / "fuzz").glob("fuzz_*.c"))
+        if "cmake --build" in path.read_text(encoding="utf-8")
+    }
+    assert documented, "no harness documents its build; the rule would be vacuous"
+    wrong = sorted(stem for stem, text in documented.items() if f"--target {stem}\n" not in text)
+    assert wrong == [], f"header names another harness's target: {wrong}"
 
 
 def test_missing_from_cmake_is_reported(tmp_path: Path) -> None:

@@ -29,6 +29,213 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### Registers at the public exit: three builds the harness had not run in, and a process's first call — 2026-12-05
+
+**How it was found.** CI on `57bbbd9`, the commit that measured the registers
+whole (the entry "Registers measured whole" below). Four lanes were red, and
+each was the first run of `tests/c/test_stack_scrub.c` somewhere it had not
+run: the two strict-warning lanes, which build the library without
+optimisation; the MinGW lane, which runs it under Wine (job 145566907424,
+ten rows); and cppcheck 2.19 (job 145566907273). The first-call defect
+further down was found afterwards, by measuring what this fix itself added.
+
+**What was measured (Critical: INVARIANT-6).** `AMA_API`'s
+`zero_call_used_regs("all")` clears the low 128 bits of `%xmm0-15`. Every
+other vector register was held by something a callee does, and each of the
+three was found undone:
+
+- gcc 13.3 without optimisation ends an AVX function with `leave; ret`,
+  `-mvzeroupper` or not. The three Argon2id entry points returned with 16
+  input-dependent bytes in the upper half of `%ymm1`.
+- clang 18.1 without optimisation makes a libc `memcpy` call of every
+  structure assignment, 59 of them in `ama_secp256k1.c`, none of which a
+  source wrote, and glibc's EVEX `memcpy` copies through `%ymm16-31`. Four
+  secp256k1 entry points returned with 55 input-dependent bytes in `%zmm16`
+  and `%zmm17`. Control: with `GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX512VL,-AVX512F`
+  they did not.
+- On the Windows x64 build (MinGW gcc 13 under Wine 9.0) the three Argon2id
+  entry points returned with input-dependent bytes in `%k1` and `%zmm16`.
+
+The optimised ELF library, which is what the wheels and the Linux lanes
+build, passed all 130 rows before and after; the harness had simply never
+been run on the other three.
+
+**The remedy: the exit clears them itself.** Every scrubbed entry point now
+begins its exit with `AMA_REGS_WIPE()`, the first act of
+`AMA_STACK_WIPE_BELOW()` at all 102 sites (`src/c/internal/ama_stack_wipe.h`).
+It calls `ama_regs_wipe_avx512(level)`, a frameless assembly routine in
+`src/c/ama_consttime.c` that executes `VZEROUPPER`, clears `%k0-7` and zeroes
+`%zmm16-31`, each only if the level allows it, and writes none of
+`%xmm0-15` (the low halves of `%xmm6-15` are the caller's on Windows). The
+level is what this CPU and operating system let a program execute, read by
+`ama_regs_wipe_level()` behind the same once-primitive as every other CPUID
+answer (INVARIANT-15), and it is the CPU's capability, not the library's
+dispatch choice, because libc picks its routines from the CPU. Both symbols
+are local to the shared library; the ABI test failed on them until
+`cmake/ama_exports.map` said so.
+
+**What is load-bearing (section 6.3; gcc 13.3 Release, an AVX-512 host).**
+Each callee-side rule removed alone, then with the exit made a no-op:
+
+| Removed | exit in place | exit removed too |
+|---|---|---|
+| the AVX-512 kernel's own clear | 0 of 130 rows fail | 24 entry points and the exit row |
+| `-mvzeroupper` on the AVX kernels | 0 | 34 and the exit row |
+| `-march=native` kept the host's AVX-512 | 0 | 39 and the exit row |
+| nothing else | - | the exit row alone |
+
+So an optimised build holds the property twice and an unoptimised one by the
+exit alone. The three callee-side rules stay. **Corrected (section 6.6):**
+the "Registers measured whole" entry below calls two harness results a PIN
+of a callee-side rule ("without the statement the twenty-four rows fail",
+"thirty-four rows fail"). Both were true when written and are not now: with
+the exit in place neither removal fails a row. The harness pins the
+property; the mechanisms have a test of their own, next.
+
+**`tests/c/test_regs_wipe.c` (new).** It calls the routine at every level
+the host can execute (eight on an AVX-512 host) with the whole register file
+loaded, and compares the file afterwards with exactly what that level owes;
+it checks the level against CPUID and XCR0 read in the test; and it calls an
+AVX2 and the AVX-512 four-way Keccak kernel directly, with no exit behind
+them, to read what each kernel itself leaves. **PIN**, ten mutations of the
+routine and the detection (M1-M10): the exit a no-op, no `VZEROUPPER`,
+`%zmm23` skipped on either path, `%k3` not cleared, the level never setting
+the VL or the AVX-512 bit, the level always 0, `VZEROALL` in place of
+`VZEROUPPER` (which would write the caller's `%xmm6-15`) each fail it or the
+harness's exit row on gcc Release, gcc unoptimised and clang unoptimised;
+the level always 7 passes on this host and fails under SDE as a Haswell,
+which is why CI runs it there. Three more for the kernels' rows (K1-K3): the
+AVX-512 kernel's clear removed (753 bytes), the macro leaving `%xmm22-23`
+(64 bytes), the AVX kernels built `-mno-vzeroupper` (78 bytes) each fail the
+kernel row; by the table above the first and the third fail no row of the
+harness. CI runs it under Intel SDE as a Sapphire
+Rapids, a Haswell and a Nehalem, requiring 8, 2 and 1 levels and the kernel
+rows, and under Wine as the Windows form.
+
+**Three corrections to the instrument on Windows.** Of the ten rows the
+MinGW lane failed, three were the defect above. Four were Wine: after a
+system call it returned `%xmm6-15` from a stale save when the SSE state was
+still in its initial configuration, so the reset now writes one register to
+put the component in use (`tests/c/residue_regfile.h`). Three were the
+probe: it was link-time optimised against the static archive, the entry
+points were inlined into it, and their epilogues were no longer in what was
+measured; a probe is now always compiled `-fno-lto` (`tests/c/CMakeLists.txt`).
+And the new row that judges the exit loads the input into every register,
+and on Windows `%xmm6-15` are the caller's to keep: the row clears its own
+there. Removal matrix (W1-W4): the reset write removed, four rows
+fail; the exit row keeping `%xmm6-15`, that row; the exit a no-op, the exit
+row and the three Argon2id rows; LTO restored failed one run in two, so it
+is held structurally instead.
+
+**The first call of a process (Critical, and older than this change).**
+The exit's clear reads its level through `pthread_once`, so every scrubbed
+exit now makes a call into libc where some made none. Measuring what that
+call leaves found something the harness cannot see, because it calls each
+entry point twice in one process: the first call through a lazily bound PLT
+slot runs the dynamic linker's trampoline (`_dl_runtime_resolve_xsavec`),
+which stores the register file on the stack below the caller, deeper than
+the wipe that follows. On `57bbbd9`, in a program linked lazily against the
+static archive whose first library call was `ama_hmac_sha256`, 77 bytes of
+dead stack differed between two keys after the call returned, 2,721 to
+2,896 bytes below the caller under a wipe of 2,048. The exit's new call
+would have added `ama_base64_encode` to that. The shared library is linked
+`-z now` and was never affected; the archive is linked by its consumer.
+The library's objects are now compiled `-fno-plt` on ELF (`CMakeLists.txt`,
+which refuses a compiler without it), so their calls into libc go through
+GOT slots the loader fills at start-up and none can reach the trampoline,
+however the consumer links.
+
+**`tests/c/test_first_call_residue.c` (new)** is such a consumer, linked
+`-z lazy`. For each of fourteen entry points it forks three children that
+make the call as the first thing they do with the library, on input 0, on
+input 0 again and on input 1, and compares the 64 KiB below the caller: the
+two runs on one input must agree byte for byte, and no byte may differ
+between the inputs. A control makes a lazily bound call of its own with a
+word of the input in `%xmm0` and must *see* the trampoline, or the run
+fails. Six rows are entry points whose first call also runs the
+dispatcher's one-time set-up, which leaves 615 to 646 non-zero bytes as deep
+as 29,304 bytes below the caller; none depended on the input in 25 runs.
+**PIN on x86-64** (F1-F3, three runs each): without `-fno-plt` five rows
+fail (`ama_hmac_sha256` 108 bytes, `ama_sha3_256` 77, `ama_base64_encode`,
+and two of the set-up rows, `ama_chacha20poly1305_encrypt` 16 bytes 25.8 KiB
+down and `ama_argon2id` 15 bytes 29.5 KiB down, stored by the trampoline
+inside the set-up); without the flag and with the exit making no call, four
+(all but `ama_base64_encode`, which is how the exit's own contribution is
+told apart); linked without lazy binding, the control fails. **SMOKE on
+AArch64**: under QEMU the same removal failed no row, and only the control
+shows the trampoline is seen there. The Linux `C Library` lanes run it by
+name and require the control's line and the fourteen rows, because under
+ctest its skip is a pass (INVARIANT-47); eight mutations of that step and
+of the lines it reads each fail `tests/test_stack_scrub_surface.py`. Four
+corrections to this instrument on the way, each a false failure traced to
+the test and not the library: a process id in a scratch register, the
+parent's vector state, the parent's GOT pointer pushed by the trampoline
+(the child now enters through a stub that zeroes every general register),
+and the test's own input flag in a register an entry point saved (both
+inputs are now written to one address before the stub).
+
+**Not measured.** Mach-O binds through `dyld` stubs, `-fno-plt` is an ELF
+option, and nothing measures a first call there. With the dispatcher's
+auto-tuner running (the default; the test turns it off), the set-up times
+its kernels and leaves up to 2,700 bytes that vary from run to run; the
+first `ama_hkdf` showed none stable on one input and different on the other
+in five runs of each, which is a measurement and not a pin. A library
+cl.exe builds has no exit that clears a register. AGENTS.md section 11
+carries all three.
+
+**cppcheck 2.19 (High: a gate red on a correct file).**
+`src/c/avx512/ama_sha3_x4_avx512.c` refused to compile without its
+register-clearing macro by testing `#if !defined(AMA_SIMD_CLEAR_REGS_AVX512)`.
+An analyser that enumerates configurations defines such a name itself to
+get past the `#error`, as an object where the header defines a function,
+and cppcheck 2.19 under `--force` then reported the statement using it as
+a syntax error (2.13 does not). The refusal now states the header's own
+condition. The object is byte-identical (objdump, gcc 13.3), and a test
+holds the two conditions together. cppcheck 2.19 itself could not be run
+here: 2.13 is what this host has, and it is clean with CI's command; the
+observation of 2.19 is CI's.
+
+**Smaller.** CodeQL's note on `tests/test_attack_surface_map.py` (a module
+imported both ways) is resolved by reading the docstring through
+`sys.modules`. `tests/c/residue_regfile.h` compiles nothing in an
+instrumented build, where its users skip: an ASan build of this tree had
+eight unused-function warnings from it.
+
+**A link dependency this change made, and three source lists kept by hand
+(High: a build that stopped; found by `pytest tests/` before the push).**
+`ama_secure_stack_wipe()` clears the registers too, so `src/c/ama_consttime.c`
+now needs `ama_regs_wipe_level()` from `src/c/ama_cpuid.c` to link. CMake
+builds every translation unit and saw nothing; three places name sources by
+hand. `tools/constant_time/Makefile` failed to link `dudect_harness`
+(undefined `ama_regs_wipe_level`), which two CI lanes build: `ama_cpuid.c`
+is in its list, and `tests/test_makefile_targets.py` now runs `make all`
+there with the binaries sent to a scratch directory (**PIN**: with the unit
+removed it and the assertion on the list both fail). The scaffold of
+`tests/test_ghash_constant_time_gate.py` compiled that one unit as its
+"library", the probe could not be built, and both rows read `None`: it links
+both units into one relocatable object (gcc 13.3, gcc 14.2, clang 18.1, and
+MinGW under Wine by hand: 0 at `-O0`, 1 at `-O2`). And thirteen fuzz harness
+headers carried a `clang -fsanitize=fuzzer` command listing translation
+units. Run with a stub driver against `57bbbd9`, **twelve of the thirteen
+did not link there either** (undefined `ama_get_dispatch_table`,
+`ama_hmac_sha256_inner`, the hybrid-signature references of `ama_core.c`,
+a kernel compiled without its ISA flag); this change broke the thirteenth.
+Nothing ran them. The headers now name the CMake target, which built all
+seventeen harnesses on this tree, and `tools/check_fuzz_target_registration.py`
+refuses a hand-kept compile command in a harness (INVARIANT-33, INVARIANT-53;
+three mutations of the rule each fail `tests/test_fuzz_target_registration.py`).
+
+**Cost.** `benchmarks/measure_instruction_counts.py` (callgrind, N=10, an
+AVX-512 x86-64 host dispatching the AVX2 tier, Release with LTO), `57bbbd9`
+against this tree. gcc 14.2: the exit's clear adds 24 to 28 instructions a
+call (`aes_256_gcm_encrypt` 4,622 to 4,648, +0.56%, the largest relative
+move of the eighteen operations); ML-KEM and ML-DSA fell by 116 to 284, their
+libc calls having lost a PLT stub each; everything within 0.56%. gcc 13.3:
+the same, except `x25519_scalarmult` +1.18% (1,014,402 to 1,026,398): that
+compiler laid out the 21 KiB inlined ladder with a frame 32 bytes smaller
+and other spill slots, and gcc 14.2 moved it by 24 instructions. CI measures
+with gcc 15.2, which this host does not have.
+
 ### The attack-surface inventory counted comments: one exported function had no test — 2026-12-05
 
 **How it was found.** The register work above added a header under
@@ -132,7 +339,10 @@ emit an instruction that names a register above 15.
   says which registers were measured.
 - **PIN, by removal** (gcc 13.3 and clang 18.1): without the statement the
   twenty-four rows fail; with `%xmm0-15` cleared and not `%xmm16-31`, the
-  same twenty-four; with `%xmm23` alone left out, the same. With only
+  same twenty-four; with `%xmm23` alone left out, the same. (Corrected the
+  same day, section 6.6: true when measured, and not since the public exit
+  clears these registers too. The removal now fails no row of the harness
+  and fails `tests/c/test_regs_wipe.c`; the entry above has the matrix.) With only
   `%xmm16-31` cleared every row passes, so the lower sixteen are cleared
   twice (here, and by the entry point's exit with the kernel's
   `VZEROUPPER`) and the header says so.
@@ -157,7 +367,9 @@ ML-DSA and the hybrid ones. The build pins `-mtune=generic`, so the shipped
 library was not affected (its 636 functions are unchanged by this, below);
 every AVX kernel's flags now carry `-mvzeroupper`, after which the same
 `-mno-vzeroupper` build passes all 130. **PIN:** with the kernels' own flag
-turned to `-mno-vzeroupper`, thirty-four rows fail.
+turned to `-mno-vzeroupper`, thirty-four rows fail. (Corrected the same day,
+section 6.6: with the public exit's clear in place none does, and the
+kernel row of `tests/c/test_regs_wipe.c` fails instead.)
 
 **The native build (`AMA_ENABLE_NATIVE_ARCH`), never measured before.** CI's
 benchmark lane builds it with `AMA_BUILD_TESTS=OFF`. Run on it for the first
