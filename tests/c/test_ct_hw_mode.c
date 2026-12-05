@@ -17,13 +17,26 @@
  *           MSR is unreadable from user mode), any other part
  *           NOT_IMPLEMENTED, and enable() must change neither: the library
  *           cannot set DOITM and must never claim ENABLED.
- *   AArch64 getauxval(AT_HWCAP) & HWCAP_DIT and a direct MRS of DIT
- *           (S3_3_C4_C2_5, bit 24).  Without FEAT_DIT both calls report
- *           NOT_IMPLEMENTED.  With it, status() must match the register
- *           before and after, and enable() must leave bit 24 set and report
- *           ENABLED.
+ *   AArch64 the system's own statement of FEAT_DIT and a direct MRS of DIT
+ *           (S3_3_C4_C2_5, bit 24).  The statement is
+ *           getauxval(AT_HWCAP) & HWCAP_DIT on Linux and the integer
+ *           hw.optional.arm.FEAT_DIT on an Apple system.  Without FEAT_DIT
+ *           both calls report NOT_IMPLEMENTED.  With it, status() must
+ *           match the register before and after, and enable() must leave
+ *           bit 24 set and report ENABLED.  An Apple system that does not
+ *           know the name has said nothing, and both calls must report
+ *           UNKNOWN; the register is not read there.
  *
  * Elsewhere the functions must answer UNKNOWN, and the test checks that.
+ *
+ * WHAT HOLDS THE APPLE HALF.  The Linux half was run under QEMU with and
+ * without FEAT_DIT, and three planted defects fail it
+ * (docs/constant-time-testing.md).  The decision and the register access are
+ * the same code on both systems; only the statement differs, and the name it
+ * is asked for is the same string here and in the library.  A wrong name
+ * would therefore be UNKNOWN twice and pass.  The macOS arm64 jobs do not
+ * accept that: they require this test's ENABLED line (ci-build-test.yml),
+ * every Apple Silicon Mac implementing FEAT_DIT.
  */
 
 #include "ama_cryptography.h"
@@ -42,6 +55,10 @@
 #endif
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
+#endif
+#if defined(__aarch64__) && defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
 #endif
 
 static int g_failures = 0;
@@ -117,13 +134,30 @@ int main(void) {
         CHECK(after != AMA_CT_HW_MODE_ENABLED && before != AMA_CT_HW_MODE_ENABLED,
               "the library never claims DOITM is ENABLED: it cannot read the control");
     }
-#elif defined(__aarch64__) && defined(__linux__) && defined(HWCAP_DIT) && \
-    (defined(__GNUC__) || defined(__clang__))
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && \
+    ((defined(__linux__) && defined(HWCAP_DIT)) || defined(__APPLE__))
     {
+#if defined(__APPLE__)
+        int value = 0;
+        size_t size = sizeof value;
+        const int answered =
+            sysctlbyname("hw.optional.arm.FEAT_DIT", &value, &size, NULL, 0) == 0 &&
+            size == sizeof value;
+        const int implemented = answered && value != 0;
+        printf("  probe: hw.optional.arm.FEAT_DIT %s (%d)\n", answered ? "answered" : "not known",
+               value);
+#else
+        const int answered = 1;
         const int implemented = (getauxval(AT_HWCAP) & (unsigned long)HWCAP_DIT) != 0;
         printf("  probe: HWCAP_DIT=%d\n", implemented);
+#endif
         CHECK(strcmp(control, "arm-pstate-dit") == 0, "control() is arm-pstate-dit");
-        if (!implemented) {
+        if (!answered) {
+            CHECK(before == AMA_CT_HW_MODE_UNKNOWN,
+                  "status() is UNKNOWN where the system does not say (got %s)", mode_name(before));
+            CHECK(ama_ct_hw_mode_enable() == AMA_CT_HW_MODE_UNKNOWN,
+                  "enable() is UNKNOWN where the system does not say");
+        } else if (!implemented) {
             CHECK(before == AMA_CT_HW_MODE_NOT_IMPLEMENTED, "status() is NOT_IMPLEMENTED (got %s)",
                   mode_name(before));
             CHECK(ama_ct_hw_mode_enable() == AMA_CT_HW_MODE_NOT_IMPLEMENTED,

@@ -760,6 +760,10 @@ int ama_cpuid_has_arm_aes(void) { return 0; }
  *   - HWCAP_DIT is taken from the C library's own <sys/auxv.h>; where that
  *     header does not define it the probe is not compiled and the answer is
  *     UNKNOWN, rather than a bit position written here.
+ *   - Apple, "Writing ARM64 code for Apple platforms", Enable DIT for
+ *     constant-time cryptographic operations: the system reports the feature
+ *     as the integer hw.optional.arm.FEAT_DIT, and user code sets the bit
+ *     with MSR.
  * ============================================================================ */
 
 #include "../include/ama_dispatch.h"
@@ -817,11 +821,32 @@ const char *ama_ct_hw_mode_control(void) {
     return ct_mode_is_intel(&max_leaf) ? "intel-doitm" : "none";
 }
 
-#elif (defined(__aarch64__) && defined(__linux__) && defined(HWCAP_DIT) && \
-       (defined(__GNUC__) || defined(__clang__)))
+#elif (defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && \
+       ((defined(__linux__) && defined(HWCAP_DIT)) || defined(__APPLE__)))
 
+/* Whether FEAT_DIT is implemented: 1, 0, or -1 where the system does not
+ * say.  Linux says in AT_HWCAP.  An Apple system says by name, and one that
+ * does not know the name has not said the control is absent: the answer
+ * there is UNKNOWN and nothing is written, an MSR of a PSTATE field the core
+ * does not implement being UNDEFINED.
+ *
+ * Until 2026-12-05 the Apple build had no probe and answered UNKNOWN to
+ * everything, while the header said enable() sets DIT "where FEAT_DIT is
+ * implemented" and docs/constant-time-testing.md told every AArch64
+ * deployment to call it and check for ENABLED: on the one AArch64 platform a
+ * wheel is built for besides Linux, that check could not pass. */
 static int ct_mode_dit_implemented(void) {
+#if defined(__APPLE__)
+    int value = 0;
+    size_t size = sizeof value;
+    if (sysctlbyname("hw.optional.arm.FEAT_DIT", &value, &size, NULL, 0) != 0 ||
+        size != sizeof value) {
+        return -1;
+    }
+    return value != 0;
+#else
     return (getauxval(AT_HWCAP) & (unsigned long)HWCAP_DIT) != 0;
+#endif
 }
 
 static uint64_t ct_mode_dit_read(void) {
@@ -831,7 +856,11 @@ static uint64_t ct_mode_dit_read(void) {
 }
 
 static int ct_mode_aarch64(void) {
-    if (!ct_mode_dit_implemented()) {
+    const int implemented = ct_mode_dit_implemented();
+    if (implemented < 0) {
+        return AMA_CT_HW_MODE_UNKNOWN;
+    }
+    if (implemented == 0) {
         return AMA_CT_HW_MODE_NOT_IMPLEMENTED;
     }
     return ((ct_mode_dit_read() >> 24) & 1u) ? AMA_CT_HW_MODE_ENABLED : AMA_CT_HW_MODE_DISABLED;
@@ -840,7 +869,7 @@ static int ct_mode_aarch64(void) {
 int ama_ct_hw_mode_status(void) { return ct_mode_aarch64(); }
 
 int ama_ct_hw_mode_enable(void) {
-    if (ct_mode_dit_implemented()) {
+    if (ct_mode_dit_implemented() > 0) {
         uint64_t v = ct_mode_dit_read() | ((uint64_t)1u << 24);
         __asm__ volatile("msr S3_3_C4_C2_5, %0" : : "r"(v) : "memory");
     }
@@ -851,9 +880,10 @@ const char *ama_ct_hw_mode_control(void) { return "arm-pstate-dit"; }
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
-/* AArch64 without a probe this file can compile (macOS, Windows on Arm, a C
+/* AArch64 without a probe this file can compile (Windows on Arm, where
+ * cl.exe has no inline assembly and the system names no such feature; a C
  * library whose <sys/auxv.h> lacks HWCAP_DIT): the control may exist, but
- * whether it does is not known here. */
+ * whether it does is not known here, and nothing is written. */
 int ama_ct_hw_mode_status(void) { return AMA_CT_HW_MODE_UNKNOWN; }
 int ama_ct_hw_mode_enable(void) { return AMA_CT_HW_MODE_UNKNOWN; }
 const char *ama_ct_hw_mode_control(void) { return "arm-pstate-dit"; }

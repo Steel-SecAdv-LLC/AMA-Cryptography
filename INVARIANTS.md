@@ -349,9 +349,17 @@ Where the library itself calls such a primitive it calls the inner function,
 which clears nothing, so that one public call clears the stack once
 (`src/c/internal/ama_scrubbed_inner.h`; the same test fails on a call that
 does not).  All of this is measured on Linux, x86-64 and AArch64, on macOS
-arm64, and on the Windows x64 build a GNU compiler makes, which CI runs under
-Wine.  A library built by MSVC takes the same code and is measured by
-nothing: the tests need inline assembly that compiler does not have on x64.
+arm64, on the Windows x64 build a GNU compiler makes, which CI runs under
+Wine, and on the x64 library cl.exe makes, which is what the Windows wheels
+carry.  That last build has no inline assembly, so the tests take what they
+need of the machine from `tests/c/residue_win64.asm`, and its wipe is
+assembly too (`src/c/ama_stack_wipe_win64.asm`): written in C it left a
+return address under every depth and unwritten bytes above it, on the first
+run that ever measured it (2026-12-05).  Any other MSVC target (ARM64,
+32-bit x86, an unoptimised build) still takes that C and is measured by
+nothing.  `tests/c/test_stack_wipe_guard.c` holds the wipe to a fault on the
+guard page when the stack is too small for the depth, on Linux and on both
+Windows builds.
 One limit is stated where it is measured: in an unoptimised build the six
 leaf helpers (`ama_consttime_*`, `ama_secure_memzero`,
 `ama_aes_sbox_consttime`) keep their arguments in their own frames like any
@@ -807,8 +815,9 @@ the wiring; each class was shown to fail by a planted defect.
 **Limit, stated.** The vendor lists hold only in the vendor's timing mode
 (Intel DOITM, Arm PSTATE.DIT). The library reports that mode
 (`ama_ct_hw_mode_status`, `tests/c/test_ct_hw_mode.c`) and can set
-PSTATE.DIT for the calling thread; it cannot set or read DOITM, which needs
-privilege. SVE2 is not analysed (Valgrind implements no SVE), and the gate
+PSTATE.DIT for the calling thread on Linux and on Apple arm64, where the
+system reports the feature to user code, and not on Windows on Arm; it
+cannot set or read DOITM, which needs privilege. SVE2 is not analysed (Valgrind implements no SVE), and the gate
 says nothing about power, electromagnetic, acoustic, fault, speculative or
 frequency-scaling channels.
 

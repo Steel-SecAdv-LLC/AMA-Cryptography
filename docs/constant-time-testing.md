@@ -622,9 +622,12 @@ what it can see (`include/ama_dispatch.h`):
 * `ama_ct_hw_mode_status()` — ENABLED / DISABLED / NOT_IMPLEMENTED /
   UNKNOWN for the calling thread; `ama_ct_hw_mode_control()` names the
   control (`arm-pstate-dit`, `intel-doitm`, `none`).
-* `ama_ct_hw_mode_enable()` — on AArch64 Linux with FEAT_DIT (HWCAP_DIT) it
-  sets PSTATE.DIT for the calling thread, which EL0 may do, and returns
-  ENABLED. Elsewhere it changes nothing.
+* `ama_ct_hw_mode_enable()` — where the system reports FEAT_DIT to user
+  code, which is AArch64 Linux (HWCAP_DIT) and Apple arm64
+  (`hw.optional.arm.FEAT_DIT`), it sets PSTATE.DIT for the calling thread,
+  which EL0 may do, and returns ENABLED. Elsewhere it changes nothing; on
+  an AArch64 system with no probe here (Windows on Arm) it returns UNKNOWN
+  whether or not the core has the feature.
 
 On x86-64 the library cannot know: DOITM is enumerated in
 `IA32_ARCH_CAPABILITIES` and controlled by `IA32_UARCH_MISC_CTL`, both MSRs,
@@ -635,14 +638,18 @@ does not, and every non-Intel part, reports NOT_IMPLEMENTED.
 `MRS` probe; it was run on x86-64 and, under QEMU, on AArch64 with and
 without FEAT_DIT, and each of three planted defects (x86 enable claiming
 ENABLED, AArch64 enable not writing DIT, the HWCAP guard removed) makes it
-fail.
+fail. The Apple build shares that code and differs in the probe alone; the
+macOS arm64 CI jobs run the test and require its ENABLED line, so a probe
+that asked for the wrong name fails there.
 
 **Deployment requirement.** Where the guarantee matters:
 
 * **AArch64:** call `ama_ct_hw_mode_enable()` on every thread that performs
   secret-dependent operations, and check that it returned
   `AMA_CT_HW_MODE_ENABLED`. On a core without FEAT_DIT there is no vendor
-  timing statement for any instruction.
+  timing statement for any instruction. A return of
+  `AMA_CT_HW_MODE_UNKNOWN` (Windows on Arm) means the library set nothing:
+  the deployment sets PSTATE.DIT itself or does not have the guarantee.
 * **Intel x86-64:** DOITM must be enabled by privileged software (the OS or
   hypervisor writing `IA32_UARCH_MISC_CTL[0]` on every logical processor);
   the library cannot assume or verify that privilege. On parts that do not

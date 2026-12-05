@@ -119,18 +119,25 @@ int ama_consttime_memcmp(const void* a, const void* b, size_t len) {
  *     array's address and clobbers memory, so the compiler must assume the
  *     array is read.  Nothing measures such a build (the stack tests run on
  *     x86-64 and AArch64), and an unoptimised one leaves the helper's frame.
- *   - MSVC (x64 and ARM64 have no inline asm): until 2026-09-24 this branch
- *     was `memset` followed by `_ReadWriteBarrier()`.  That intrinsic orders
- *     memory accesses across the point of the call; it does not make the
- *     array's address escape, so nothing in it obliges the optimiser to keep
- *     a store to an array no one can read.  (clang in MSVC mode happens to
- *     keep it; cl.exe's behaviour is not documented and could not be measured
- *     here.)  The write goes through a `volatile` pointer to `memset`:
- *     reading a volatile object is an observable side effect whose value the
- *     compiler cannot know, so it cannot know which function it is calling,
- *     and an unknown callee handed `frame`'s address may read it.  This is
- *     the construction OpenSSL's OPENSSL_cleanse uses for the same reason,
- *     and it keeps `memset`'s wide-store path.
+ *   - cl.exe for x64: none of this file.  The frame functions and the
+ *     exported wipe are assembly there (src/c/ama_stack_wipe_win64.asm,
+ *     which says what the C below left when it was first measured on that
+ *     build, 2026-12-05: a return address 72 bytes under every depth and
+ *     sixteen bytes at the top that nothing wrote).
+ *   - any other MSVC target (ARM64, 32-bit x86, clang in MSVC mode): until
+ *     2026-09-24 this branch was `memset` followed by `_ReadWriteBarrier()`.
+ *     That intrinsic orders memory accesses across the point of the call; it
+ *     does not make the array's address escape, so nothing in it obliges the
+ *     optimiser to keep a store to an array no one can read.  The write goes
+ *     through a `volatile` pointer to `memset`: reading a volatile object is
+ *     an observable side effect whose value the compiler cannot know, so it
+ *     cannot know which function it is calling, and an unknown callee handed
+ *     `frame`'s address may read it.  This is the construction OpenSSL's
+ *     OPENSSL_cleanse uses for the same reason, and it keeps `memset`'s
+ *     wide-store path.  It keeps the write.  It is also a call, and on x64
+ *     that call's return address was what stayed under the depth; nothing
+ *     measures these targets, no wheel is built for them, and the same is
+ *     to be expected of them until something does.
  * A wide store, in every branch: the volatile word loop `ama_secure_memzero`
  * uses was measured at 90-127 ns for the exported 4 KiB wipe against 29 ns
  * for `memset` and a barrier, on a 16-byte AEAD call the difference between
@@ -141,6 +148,11 @@ int ama_consttime_memcmp(const void* a, const void* b, size_t len) {
 _Static_assert(AMA_SCRUB_EXPORTED_WIPE_BYTES == AMA_STACK_WIPE_BYTES,
                "the pasteable depth of ama_secure_stack_wipe() is the public one");
 
+#if defined(AMA_STACK_WIPE_IS_ASSEMBLED)
+/* cl.exe for x64: the frame functions and ama_secure_stack_wipe() are
+ * src/c/ama_stack_wipe_win64.asm, and there is no cap (ama_stack_wipe.h).
+ * Nothing between here and ama_secure_memzero() is compiled. */
+#else
 #if defined(_MSC_VER)
 static void *(*const volatile ama_stack_wipe_memset)(void *, int, size_t) = memset;
 /* Opaque callee (see above): the call and the frame it is handed are both
@@ -273,10 +285,16 @@ AMA_STACK_WIPE_FRAME(196608)
  * time; they are being cleared, not kept.)  Three of the fifteen reach all
  * the frame function leaves on this build, its saved %rdi, its canary and
  * the probe's %rcx; the rest are margin for a toolchain that lays its frame
- * out differently, and no test tells twelve from none.  MSVC has no inline
- * assembly on x64: there it is the scalars in C, fifteen of them, and the
- * home area through _AddressOfReturnAddress().  Nothing measures that build;
- * the stack tests need GNU C.
+ * out differently, and no test tells twelve from none.
+ *
+ * cl.exe for x64 has no inline assembly and no cap.  Until 2026-12-05 its
+ * cap was fifteen scalars in C and the home area through
+ * _AddressOfReturnAddress(), written from the convention and never run.
+ * Run, it missed: cl.exe lays a frame's padding directly under the return
+ * address, so the scalars sat sixteen bytes lower than a GNU compiler puts
+ * them and the words they were for (__chkstk's return address and its saved
+ * %r11) were the ones left.  The frame functions of that build are assembly
+ * that leaves nothing for a cap to clear (src/c/ama_stack_wipe_win64.asm).
  */
 #if defined(_WIN64) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #if defined(__CET__)
@@ -311,19 +329,6 @@ __asm__("\t.text\n"
         "\tmovq\t%rax, -112(%rsp)\n"
         "\tmovq\t%rax, -120(%rsp)\n"
         "\tret\n");
-#elif defined(_MSC_VER) && defined(_M_X64)
-#include <intrin.h>
-AMA_SCRUBBED_BODY void ama_stack_wipe_cap(void) {
-    volatile uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0, w7 = 0;
-    volatile uint64_t w8 = 0, w9 = 0, w10 = 0, w11 = 0, w12 = 0, w13 = 0, w14 = 0;
-    volatile uint64_t *home = (volatile uint64_t *)_AddressOfReturnAddress() + 1;
-    home[0] = 0;
-    home[1] = 0;
-    home[2] = 0;
-    home[3] = 0;
-    (void)w0; (void)w1; (void)w2; (void)w3; (void)w4; (void)w5; (void)w6; (void)w7;
-    (void)w8; (void)w9; (void)w10; (void)w11; (void)w12; (void)w13; (void)w14;
-}
 #else
 AMA_SCRUBBED_BODY void ama_stack_wipe_cap(void) {
     volatile uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0, w5 = 0, w6 = 0;
@@ -354,15 +359,17 @@ AMA_API void ama_secure_stack_wipe(void) {
      *     is true only of a build that keeps frame pointers.
      * tests/c/test_stack_wipe_coverage.c holds every build it runs in to
      * this, and failed the AArch64 Release build until the frame address was
-     * taken there too.  Nothing measures MSVC, which keeps the named word. */
+     * taken there too.  For cl.exe on x64 this function kept a named word in
+     * the padding's place; measured 2026-12-05, cl.exe put the word in the
+     * home area above the return address and left the padding where it was.
+     * There the function is assembly and has no frame
+     * (src/c/ama_stack_wipe_win64.asm). */
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__aarch64__))
     __asm__ __volatile__("" : : "r"(__builtin_frame_address(0)));
-#elif defined(_M_X64)
-    volatile uint64_t own = 0;
-    (void)own;
 #endif
     AMA_STACK_WIPE_BELOW(AMA_SCRUB_EXPORTED_WIPE_BYTES);
 }
+#endif /* AMA_STACK_WIPE_IS_ASSEMBLED */
 
 void ama_secure_memzero(void* ptr, size_t len) {
     volatile uint8_t* vptr = (volatile uint8_t*)ptr;

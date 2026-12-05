@@ -33,11 +33,15 @@ endmacro()
 # a probe is always -O2 were untrue there.  The first probe that could tell
 # was test_stack_scrub.c (tests/c/residue_frame.h, THE CALLING FRAME'S STACK
 # POINTER).
+# On Windows a GNU build links the test archive: its DLL exports what a
+# generated .def names, and the probes were written against the archive
+# there.  An MSVC build links the DLL, which exports every AMA_API
+# declaration and is the artefact the Windows wheels carry.
 macro(add_ama_residue_probe test_name test_source)
     add_executable(${test_name} ${test_source})
     if(${ARGC} GREATER 2)
         target_link_libraries(${test_name} ${ARGV2})
-    elseif(AMA_BUILD_SHARED AND NOT WIN32)
+    elseif(AMA_BUILD_SHARED AND (NOT WIN32 OR CMAKE_C_COMPILER_ID STREQUAL "MSVC"))
         target_link_libraries(${test_name} ama_cryptography_shared)
     else()
         target_link_libraries(${test_name} ama_cryptography_test)
@@ -47,6 +51,16 @@ macro(add_ama_residue_probe test_name test_source)
     target_compile_options(${test_name} PRIVATE
         $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_ID:AppleClang>>:-O2 -fno-stack-protector>)
 endmacro()
+
+# MSVC has no inline assembly on x64, so there the two stack tests take what
+# they need of the machine from residue_win64.asm, which ml64 assembles
+# (tests/c/residue_frame.h, WITHOUT INLINE ASSEMBLY).  cl.exe only: clang-cl
+# has GNU C inline assembly and takes the form every other compiler does.
+set(AMA_RESIDUE_WIN64_MASM OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    enable_language(ASM_MASM)
+    set(AMA_RESIDUE_WIN64_MASM ON)
+endif()
 
 # Core tests
 add_ama_test(test_consttime test_consttime.c)
@@ -380,6 +394,9 @@ endif()
 add_library(ama_stack_scrub_build OBJECT stack_scrub_build.c)
 add_ama_residue_probe(test_stack_scrub test_stack_scrub.c)
 target_sources(test_stack_scrub PRIVATE $<TARGET_OBJECTS:ama_stack_scrub_build>)
+if(AMA_RESIDUE_WIN64_MASM)
+    target_sources(test_stack_scrub PRIVATE residue_win64.asm)
+endif()
 # The frame pointer stays a frame pointer in the harness's own functions, so
 # that what an entry point saves of it is a stack address in both passes
 # (test_stack_scrub.c, SCRUB_NORMALISE_REGISTERS).
@@ -396,9 +413,12 @@ endif()
 # (test_stack_wipe_coverage.c).  The test archive, because the wipe's parts
 # are not exported from the shared library.
 add_ama_residue_probe(test_stack_wipe_coverage test_stack_wipe_coverage.c ama_cryptography_test)
+if(AMA_RESIDUE_WIN64_MASM)
+    target_sources(test_stack_wipe_coverage PRIVATE residue_win64.asm)
+endif()
 # The same wipe on a stack too small for it: it faults on the guard page and
 # has written nothing beyond it (test_stack_wipe_guard.c).  Linux, x86-64 and
-# AArch64; every other target skips (77).
+# AArch64, and Windows x64; every other target skips (77).
 add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c ama_cryptography_test)
 find_package(Threads REQUIRED)
 target_link_libraries(test_stack_wipe_guard Threads::Threads)
