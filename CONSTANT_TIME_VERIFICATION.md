@@ -229,7 +229,7 @@ and the Python suite pass on the repaired tree.
 
 ### Declassification points and barriers that cannot silently fail
 
-- `tools/check_ct_markers.py` pins the 54 declassification points and 72
+- `tools/check_ct_markers.py` pins the 54 declassification points and 85
   optimizer barriers per file, fails any write to a declassified object later
   in its block (the parameter's own `const` decides whether a call writes),
   and requires the argument comment the header asks for.  A point moved
@@ -245,6 +245,54 @@ and the Python suite pass on the repaired tree.
   a no-op, `--target consttime --taint` printed PASSED.  It now runs a canary
   -- a branch on a value the library derived from a tainted byte -- before
   trusting a clean run, and the same mutation reports INCONCLUSIVE (exit 2).
+
+### A mask is a select, and a select may be a branch (2026-12-05)
+
+A barrier hides how a mask was computed; it does not stop the compiler
+recognising the mask as a comparison and choosing how to emit it. Three
+configurations held a branch on a secret that the gate's two ordinary builds
+did not show: clang 18.1 on x86-64 compiled the software AES S-box scan to a
+compare with the key byte and a jump wherever the loop was not vectorised,
+and clang 18.1 for AArch64 (generic, Neoverse and Cortex-A72 tuning)
+compiled ML-DSA's Decompose and the base64 encoder's range masks to
+conditional branches on signing's `w` and on the octets of a private key.
+What was done about it, in `docs/constant-time-testing.md` ("The
+adversarial build"):
+
+- `AMA_CT_ADVERSARIAL_CODEGEN` builds the library, with clang, so that every
+  select the compiler forms is a conditional jump, and the secret-operand
+  gate runs all its targets on that build as well, on x86-64 and on AArch64.
+  Its first run failed 11 of 25 targets on 119 sites in 13 functions.
+- Each site is cured in the code: a barrier on the mask as it is used, or,
+  where a loop runs over a whole polynomial or table on x86-64, SSE2
+  intrinsics with no select in them (the AES S-box scan; ML-DSA's
+  conditional add of q, Power2Round, Decompose, UseHint and range gate;
+  ML-KEM's normalisation).
+- The AArch64 lane, which ran the gate on the gcc archive only, runs it on
+  the clang archive too.
+- Each SSE2 loop is a second implementation of its function and is held to
+  the function's definition on every input
+  (`tests/c/test_ml_dsa_rounding.c`, `tests/c/test_kyber_compress.c`,
+  `tests/c/test_aes_bitsliced.c`).
+- The gates also run on the libraries the Linux wheels' compiler makes (GCC
+  14 in `manylinux_2_28`, built in the image the pinned cibuildwheel uses),
+  on x86-64 and on AArch64: the shared library the wheel ships, for the
+  targets a shared object can take (thirteen on x86-64, twelve on
+  AArch64), and that compiler's
+  `AMA_TESTING_MODE` archive for all of them. That compiler, and no other
+  measured, used MOVHPS, which Intel's list does not name, on secret 64-bit
+  words in two places: on two limbs of X25519's inversion chain, on this
+  branch's pushed head only (`main` and the 5.0.0 release commit, built the
+  same way, pass the X25519 targets); and on the Keccak state in SHA3-512's
+  absorb, in `main` and in 5.0.0 as well, from the second block of a secret
+  message on, which no driver had hashed. `src/c/ama_x25519.c` and
+  `src/c/ama_sha3.c` are compiled with the vectoriser off, and the `hkdf`
+  taint driver gives a multi-block secret to every public hash and XOF.
+
+Not measured: what cl.exe makes of the scalar forms, and the Windows wheels
+it builds, under any taint instrument; a gcc build with every conditional
+forced to a branch (no such option was found); Apple clang, which builds the
+macOS wheels, as executed code.
 
 ### Review of AI-assisted code that handles secret material
 

@@ -66,7 +66,7 @@ the SHA3-256 KAT, and `hybrid_combiner`'s test-only HKDF reference).
 | `src/c/dispatch/` | Runtime backend selection |
 | `include/` | Public C ABI; every exported symbol is declared here |
 | `ama_cryptography/` | Python package: crypto_api, key_management, posture, monitoring |
-| `tests/c/`, `tests/` | 107 C test suites, 304 Python test modules |
+| `tests/c/`, `tests/` | 109 C test suites, 304 Python test modules |
 | `tools/check_*.py` | Gate scripts that enforce the invariants |
 
 Design constraints governing all changes:
@@ -525,9 +525,16 @@ three things a callee does, and an unoptimised compiler, a libc and a C
 runtime each left one undone. Every scrubbed entry point now clears them
 itself as it leaves (`AMA_REGS_WIPE()`; CHANGELOG, same date), and
 `tests/c/test_regs_wipe.c` drives that routine and the kernels' own clears
-directly. CI measures `%zmm16-31` in one lane only, under Intel SDE
-(`AVX-512 SHA3 4-way KAT`, which also runs the exit as a Haswell and as a
-Nehalem), because no hosted runner is sure to have AVX-512; the SVE2 kernels
+directly. Asking for the level at every exit means the first CPU detection
+of a process can run there, with a secret-handling call's residue in the
+caller-saved registers: clang's `<cpuid.h>` read one of them with XCHG, the
+secret-operand gate's clang lane found it, and detection issues CPUID in a
+statement of its own on x86-64 (CHANGELOG, same date). CI measures `%zmm16-31` in one lane only, under Intel SDE
+(`AVX-512 SHA3 4-way KAT`, which also runs the exit as a Haswell; the exit
+as a Nehalem, the level that clears nothing, runs in a job of its own on
+Ubuntu 24.04, because Ubuntu 26.04's C runtime is built for x86-64-v3 and no
+process on that image can be a CPU without AVX), because no hosted runner is
+sure to have AVX-512; the SVE2 kernels
 were measured by hand under QEMU at 128, 256 and 512 bits, and in CI at
 whatever length a lane's CPU presents.
 What nothing measures, carried forward and unassigned: the registers of a
@@ -546,7 +553,11 @@ than an exit clears; on ELF the library is compiled `-fno-plt` so that none
 of its calls can, and `tests/c/test_first_call_residue.c` holds that on
 Linux, x86-64 (a PIN: five of its fourteen rows fail without the flag) and
 AArch64 (where the same removal failed no row under QEMU, so the rows are
-SMOKE there and only the control is evidence that the trampoline is seen). Mach-O binds through
+SMOKE there and only the control is evidence that the trampoline is seen;
+corrected per section 6.6 on 2026-12-05: those rows were first run where BTI
+is not enforced, and under a C runtime that carries the BTI note the test's
+two assembly functions died of SIGILL until each began with a landing pad,
+so the AArch64 QEMU lanes are where that is measured). Mach-O binds through
 `dyld` stubs, `-fno-plt` is an ELF option, and nothing measures what a first
 call leaves there; it needs the test's fork-and-compare run on a macOS host
 with a library built for a deployment target that still binds lazily. The
@@ -569,6 +580,36 @@ SLH-DSA-SHAKE-128s key generation cost 24% more instructions (callgrind,
 gcc 14.2) and no gate moved. `tests/test_stack_scrub_surface.py` now fails
 on that cause; nothing measures the effect, for that operation or the others
 named here.
+
+The secret-select class of INVARIANT-12, carried forward and unassigned
+where no instrument reaches (CHANGELOG, 2026-12-05;
+`docs/constant-time-testing.md`, "The adversarial build"). A mask written as
+arithmetic is a select to the optimiser, and whether a select is emitted as
+a conditional move, a vector operation or a branch is the compiler's choice,
+made again by every version. Three configurations of one source held a
+branch on a secret that the gate's builds did not show, and two more
+findings were made by CI's compilers and two by the wheels' and by no
+other; one of those two, an unlisted instruction on SHA3-512's state from
+the second block of a secret message on, was in the 5.0.0 release commit as
+that compiler builds it, behind a path no driver took. What holds the
+property since: the gate on the runner's gcc and clang, on x86-64 and
+AArch64; a clang build with every select forced to a branch
+(`AMA_CT_ADVERSARIAL_CODEGEN`), on both; the gate on the shared library and
+on the testing archive the Linux wheels' compiler makes, built in the image
+the pinned cibuildwheel uses, on both; and a driver that hashes a
+multi-block secret through every public hash. What nothing measures: a
+target that needs `AMA_TESTING_MODE` on the object a wheel ships, under any
+compiler (those twelve are measured on an archive built without LTO); a
+secret-handling path no driver takes, which is what the SHA3-512 finding
+was, and for which the remedy is the driver; a library cl.exe builds
+(no taint instrument runs on Windows; the Windows wheels are its), a
+library Apple clang builds as executed code (the macOS wheels are its;
+upstream clang 18.1 with Apple tuning does not run the pass that made the
+AArch64 branches, which is a measurement of that compiler), and gcc with
+every conditional forced to a branch, for which no option was found. Until
+one is measured, a mask that passes here is to be read as passing under the
+compilers named, and a compiler bump in a lane or in the wheel image is a
+change to what this invariant rests on: the lane is re-run, not assumed.
 
 ---
 

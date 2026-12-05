@@ -109,7 +109,18 @@
  * -fno-plt the C that calls them loads their addresses from the GOT, and
  * for two local symbols of one section the AArch64 linker made one GOT slot
  * (binutils 2.42).  The first AArch64 run entered the control where it
- * meant to enter the stub. */
+ * meant to enter the stub.
+ *
+ * A LANDING PAD FIRST, on AArch64.  The build is compiled
+ * -mbranch-protection=standard, and where every object and the C runtime
+ * carry the BTI note the executable's pages are mapped PROT_BTI: an
+ * indirect call -- which is what a GOT-loaded address makes -- must then
+ * land on `bti c`, and these two functions are the only ones in the program
+ * that no compiler wrote.  Without it the first child died of SIGILL
+ * ("FAIL control: a child did not return its stack": Ubuntu 26.04's
+ * toolchain under QEMU, 2026-12-05; 24.04's C runtime carries no note, so
+ * nothing was enforced where this was first run).  `hint #34` is `bti c` in
+ * the encoding every assembler accepts, and a no-op on a CPU without BTI. */
 #if defined(__x86_64__)
 __asm__(".text\n"
         "\t.globl first_call_control_lazy\n"
@@ -131,6 +142,7 @@ __asm__(".text\n"
         "\t.hidden first_call_control_lazy\n"
         "\t.type first_call_control_lazy, %function\n"
         "first_call_control_lazy:\n"
+        "\thint #34\n"
         "\tstp x29, x30, [sp, #-16]!\n"
         "\tmov x29, sp\n"
         "\tfmov d0, x0\n"
@@ -182,6 +194,7 @@ __asm__(".text\n"
         "\t.hidden first_call_child_enter\n"
         "\t.type first_call_child_enter, %function\n"
         "first_call_child_enter:\n"
+        "\thint #34\n"
         "\tmov x2, #0\n\tmov x3, #0\n\tmov x4, #0\n\tmov x5, #0\n\tmov x6, #0\n\tmov x7, #0\n"
         "\tmov x8, #0\n"
         "\tmov x9, #0\n\tmov x10, #0\n\tmov x11, #0\n\tmov x12, #0\n\tmov x13, #0\n"

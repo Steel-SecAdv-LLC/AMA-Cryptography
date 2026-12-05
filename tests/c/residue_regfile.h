@@ -500,6 +500,30 @@ static int regfile_control_missing(const uint8_t *packed, const uint8_t *p) {
 #endif
 #endif
 
+/* NAMING SVE TO THE ASSEMBLER.  A translation unit compiled without SVE
+ * switches the extension on for the instructions below and off again after
+ * them.  One compiled WITH it -- -march=native on an SVE host, which is what
+ * an AMA_ENABLE_NATIVE_ARCH build is there -- must not switch it off:
+ * `.arch_extension nosve` holds for the rest of the file, the compiler
+ * vectorises this file's own loops with SVE, and the assembler then refuses
+ * them ("selected processor does not support `whilelo p0.b,wzr,w26'": 208
+ * such errors from gcc 13.3 at -O3 -march=armv9-a).  In such a unit the
+ * compiler also has a use for the predicate registers, so the statement that
+ * writes them names them as clobbered, which a unit without SVE cannot. */
+#if defined(__ARM_FEATURE_SVE)
+#define REGFILE_A64_SVE_ON ""
+#define REGFILE_A64_SVE_OFF ""
+#define REGFILE_A64_P_CLOBBERED                                                    \
+    : : : "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10",       \
+          "p11", "p12", "p13", "p14", "p15"
+#define REGFILE_A64_P0_P15_CLOBBERED , "p0", "p15"
+#else
+#define REGFILE_A64_SVE_ON ".arch_extension sve\n\t"
+#define REGFILE_A64_SVE_OFF ".arch_extension nosve"
+#define REGFILE_A64_P_CLOBBERED
+#define REGFILE_A64_P0_P15_CLOBBERED
+#endif
+
 /* The registers, in the order they are stored: q0-q31; then z0-z31 whole, a
  * vector length apiece (256 bytes at the most the architecture allows); then
  * p0-p15, an eighth of that apiece.  Without SVE only the first is used. */
@@ -543,14 +567,14 @@ static size_t g_regfile_vl; /* bytes in a z register; 0 without SVE */
  * cannot be named as clobbered in a function compiled without SVE, and need
  * not be: the compiler has no use for them there. */
 #define REGFILE_A64_ZERO_P                                                         \
-    ".arch_extension sve\n\t"                                                      \
+    REGFILE_A64_SVE_ON                                                             \
     "pfalse p0.b\n\tpfalse p1.b\n\tpfalse p2.b\n\tpfalse p3.b\n\t"                 \
     "pfalse p4.b\n\tpfalse p5.b\n\tpfalse p6.b\n\tpfalse p7.b\n\t"                 \
     "pfalse p8.b\n\tpfalse p9.b\n\tpfalse p10.b\n\tpfalse p11.b\n\t"               \
     "pfalse p12.b\n\tpfalse p13.b\n\tpfalse p14.b\n\tpfalse p15.b\n\t"             \
-    ".arch_extension nosve"
+    REGFILE_A64_SVE_OFF
 #define REGFILE_A64_STORE_ZP                                                       \
-    ".arch_extension sve\n\t"                                                      \
+    REGFILE_A64_SVE_ON                                                             \
     "str z0, [%0, #0, mul vl]\n\tstr z1, [%0, #1, mul vl]\n\t"                     \
     "str z2, [%0, #2, mul vl]\n\tstr z3, [%0, #3, mul vl]\n\t"                     \
     "str z4, [%0, #4, mul vl]\n\tstr z5, [%0, #5, mul vl]\n\t"                     \
@@ -575,11 +599,11 @@ static size_t g_regfile_vl; /* bytes in a z register; 0 without SVE */
     "str p10, [%1, #10, mul vl]\n\tstr p11, [%1, #11, mul vl]\n\t"                 \
     "str p12, [%1, #12, mul vl]\n\tstr p13, [%1, #13, mul vl]\n\t"                 \
     "str p14, [%1, #14, mul vl]\n\tstr p15, [%1, #15, mul vl]\n\t"                 \
-    ".arch_extension nosve"
+    REGFILE_A64_SVE_OFF
 #define REGFILE_A64_RESET_P()                         \
     do {                                              \
         if (g_regfile_vl) {                           \
-            __asm__ volatile(REGFILE_A64_ZERO_P);     \
+            __asm__ volatile(REGFILE_A64_ZERO_P REGFILE_A64_P_CLOBBERED); \
         }                                             \
     } while (0)
 #define REGFILE_A64_SNAPSHOT_ZP()                                                 \
@@ -618,7 +642,7 @@ static int regfile_set_up(void) {
 #if defined(REGFILE_A64_SVE)
     if (getauxval(AT_HWCAP) & HWCAP_SVE) {
         uint64_t vl;
-        __asm__ volatile(".arch_extension sve\n\trdvl %0, #1\n\t.arch_extension nosve"
+        __asm__ volatile(REGFILE_A64_SVE_ON "rdvl %0, #1\n\t" REGFILE_A64_SVE_OFF
                          : "=r"(vl));
         if (vl < 16u || vl > 256u || (vl & 15u) != 0) {
             printf("FAIL set-up: an SVE vector length of %lu byte(s) is outside the dump\n",
@@ -703,15 +727,15 @@ __attribute__((noinline)) static void regfile_control_build(const uint8_t *p) {
  * values through is zeroed first. */
 #if defined(REGFILE_A64_SVE)
 #define REGFILE_CONTROL_LOAD_SVE()                                                     \
-    __asm__ volatile(".arch_extension sve\n\t"                                         \
+    __asm__ volatile(REGFILE_A64_SVE_ON                                                \
                      "ldr z0, [%0]\n\tldr z31, [%1]\n\t"                              \
                      "ldr p0, [%2]\n\tldr p15, [%3]\n\t"                              \
-                     ".arch_extension nosve"                                           \
+                     REGFILE_A64_SVE_OFF                                               \
                      :                                                                 \
                      : "r"(g_regfile_control.z0), "r"(g_regfile_control.z31),          \
                        "r"(g_regfile_control.p0), "r"(g_regfile_control.p15),          \
                        "m"(g_regfile_control)                                          \
-                     : "v0", "v31")
+                     : "v0", "v31" REGFILE_A64_P0_P15_CLOBBERED)
 #else
 #define REGFILE_CONTROL_LOAD_SVE() ((void)0)
 #endif

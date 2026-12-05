@@ -354,6 +354,14 @@ if(AMA_USE_NATIVE_PQC)
     # FIPS 204 Algorithm 21: every non-canonical hint encoding is refused.
     # Three of its four rejections were executed by no suite until this test.
     add_ama_test(test_ml_dsa_hint_encoding test_ml_dsa_hint_encoding.c)
+    # The conditional add of q, Power2Round and Decompose as key generation,
+    # signing and verification run them (SSE2 on x86-64) against the scalar
+    # helpers that define them, on every input value.
+    add_ama_test(test_ml_dsa_rounding test_ml_dsa_rounding.c)
+    # FIPS 204 Algorithm 25: a private key with a coefficient of s1 or s2
+    # outside [-eta, eta] is refused by the check, the derivation and both
+    # signers.  No suite gave that gate a malformed key until this test.
+    add_ama_test(test_ml_dsa_skdecode test_ml_dsa_skdecode.c)
 endif()
 add_ama_test(test_ed25519 test_ed25519.c)
 # The expanded signing form (INVARIANT-51 verified at key load): RFC 8032
@@ -465,6 +473,44 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(AMA_USE_NATIVE_PQC)
     target_compile_definitions(test_first_call_residue PRIVATE AMA_FIRST_CALL_PQC_GROUP=1)
+endif()
+# The register instruments once more, compiled WITH SVE (AArch64 Linux, GNU
+# C and clang): objects only, never linked and never run.  Their inline
+# assembly names SVE to the assembler, and whether it does so correctly
+# depends on whether the unit itself is compiled with SVE -- which no lane
+# chose.  It happened by itself under AMA_ENABLE_NATIVE_ARCH on a runner
+# whose CPU has SVE: the instruments ended each such statement with
+# `.arch_extension nosve`, gcc 13.3 had vectorised the file's own loops with
+# SVE, and the assembler refused all of it (116 errors in the benchmark
+# lane's harness build on 2026-12-05).  The run before it had built the same
+# directives and passed: compiled for any SVE target that commit's harness
+# fails the same way (184 errors, gcc 13.3), so what differed was the CPU
+# -march=native found, not the tree.  This target is that build on
+# every AArch64 host, whatever its CPU: -O3 so that the vectoriser has
+# something to emit, and the flag last so that it holds.
+# tests/test_stack_scrub_surface.py holds the list to the sources that name
+# SVE to the assembler.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_library(ama_residue_sve_build OBJECT
+        test_stack_scrub.c
+        test_regs_wipe.c
+        test_first_call_residue.c
+        test_register_residue.c)
+    target_link_libraries(ama_residue_sve_build PRIVATE ama_cryptography_test)
+    target_compile_options(ama_residue_sve_build PRIVATE
+        -O3 -fno-stack-protector -fno-lto -fno-omit-frame-pointer -march=armv8-a+sve)
+    if(AMA_USE_NATIVE_PQC)
+        target_compile_definitions(ama_residue_sve_build PRIVATE
+            AMA_STACK_SCRUB_PQC_GROUP=1
+            AMA_FIRST_CALL_PQC_GROUP=1
+            AMA_REGISTER_RESIDUE_PQC_GROUP=1)
+    endif()
+    if(AMA_AES_CONSTTIME)
+        target_compile_definitions(ama_residue_sve_build PRIVATE
+            AMA_STACK_SCRUB_AES_CONSTTIME=1)
+    endif()
 endif()
 
 # The two in-house Ed25519 instantiations (fe51 and fe64-mulx) must be

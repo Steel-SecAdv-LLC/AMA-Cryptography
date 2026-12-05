@@ -284,8 +284,18 @@ static int g_have_sve;
     "stp q28, q29, [x19, #608]\n\tstp q30, q31, [x19, #640]\n\t"
 
 #if defined(RESIDUE_SVE_DUMP)
+/* SVE is named to the assembler only in a unit compiled without it, and is
+ * switched off again only there: tests/c/residue_regfile.h, NAMING SVE TO THE
+ * ASSEMBLER, has the measurement.  These statements write no register. */
+#if defined(__ARM_FEATURE_SVE)
+#define A64_SVE_ON ""
+#define A64_SVE_OFF ""
+#else
+#define A64_SVE_ON ".arch_extension sve\n\t"
+#define A64_SVE_OFF ".arch_extension nosve"
+#endif
 #define A64_DUMP_Z                                                         \
-    ".arch_extension sve\n\tadd x0, x19, #672\n\t"                                 \
+    A64_SVE_ON "add x0, x19, #672\n\t"                                             \
     "str z0, [x0, #0, mul vl]\n\tstr z1, [x0, #1, mul vl]\n\t"              \
     "str z2, [x0, #2, mul vl]\n\tstr z3, [x0, #3, mul vl]\n\t"              \
     "str z4, [x0, #4, mul vl]\n\tstr z5, [x0, #5, mul vl]\n\t"              \
@@ -302,7 +312,7 @@ static int g_have_sve;
     "str z26, [x0, #26, mul vl]\n\tstr z27, [x0, #27, mul vl]\n\t"          \
     "str z28, [x0, #28, mul vl]\n\tstr z29, [x0, #29, mul vl]\n\t"          \
     "str z30, [x0, #30, mul vl]\n\tstr z31, [x0, #31, mul vl]\n\t"          \
-    ".arch_extension nosve"
+    A64_SVE_OFF
 
 /* The call, then the dump as the very next instructions. */
 #define CALL_THEN_DUMP(rc, call)                                                   \
@@ -365,8 +375,7 @@ static void detect_registers(void) {
     g_have_sve = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
     if (g_have_sve) {
         uint64_t vl;
-        __asm__ volatile(".arch_extension sve\n\trdvl %0, #1\n\t.arch_extension nosve"
-                         : "=r"(vl));
+        __asm__ volatile(A64_SVE_ON "rdvl %0, #1\n\t" A64_SVE_OFF : "=r"(vl));
         g_sve_vl = (size_t)vl;
         if (g_sve_vl == 0 || g_sve_vl > 256) {
             printf("FAIL SVE vector length %zu bytes is outside the dump\n", g_sve_vl);

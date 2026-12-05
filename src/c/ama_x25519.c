@@ -999,7 +999,11 @@ static AMA_SCRUBBED_BODY ama_error_t ama_x25519_scalarmult_batch_body(
             lane_or |= ama_ct_value_barrier_u64(w);
         }
         /* lane_zero_mask: 0xFF if lane_or == 0, else 0x00. */
-        const uint64_t nonzero = (lane_or | (0u - lane_or)) >> 63;
+        /* Through the barrier, so the mask below is arithmetic on a value
+         * the compiler knows nothing about and not `lane_or == 0 ? 0xFF : 0`
+         * (a select, which with every CMOV forced to a branch was a branch
+         * on the shared secret). */
+        const uint64_t nonzero = ama_ct_value_barrier_u64((lane_or | (0u - lane_or)) >> 63);
         uint8_t lane_zero_mask = (uint8_t)(0u - (uint8_t)(1u - nonzero));
         batch_zero_mask |= lane_zero_mask;
     }

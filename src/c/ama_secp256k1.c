@@ -1787,7 +1787,12 @@ static int sc_is_zero(const secp256k1_sc *a) {
      * Timing list (tools/check_ct_operand.py). */
     for (i = 0; i < SC_LIMBS; i++)
         acc |= ama_ct_value_barrier_u64(a->v[i]);
-    return acc == 0;
+    /* The verdict as arithmetic, through the barrier, and not `acc == 0`:
+     * every caller folds it into a flag it declassifies before branching,
+     * and a comparison here lets the compiler branch on the scalar first
+     * (reported in secp256k1_ecdsa_sign_scalars and the tweak-add with
+     * every CMOV forced to a branch). */
+    return (int)(1u ^ (unsigned)ama_ct_value_barrier_u64((acc | ((uint64_t)0 - acc)) >> 63));
 }
 
 /* Constant-time compare: 1 when a < b, else 0. */

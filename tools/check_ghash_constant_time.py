@@ -2711,7 +2711,26 @@ int main(void) {
  * secret KEY.  In HKDF the IKM is HMAC's message (Extract is keyed by the
  * salt, Expand by the digest-sized PRK), so a long IKM never reached HMAC's
  * longer-than-a-block key path (the key hashed first); the direct calls do,
- * for every block size (64, 128 and 136 bytes). */
+ * for every block size (64, 128 and 136 bytes).
+ *
+ * Then every public hash and XOF entry point over a 400-byte secret as its
+ * MESSAGE, one-shot and incremental.  Four hundred bytes is more than two
+ * blocks of the widest rate (SHAKE128's 168), so each absorb loop runs a
+ * second time on a state the first block made secret and the padded last
+ * block is XORed into one too, and the incremental calls split it at 77,
+ * inside a block of every rate.  Until 2026-12-05 no driver did: the hashes
+ * were reached as the KDFs and the signature schemes call them, and
+ * ama_sha3_512 only ever saw one block.  The compiler that builds the Linux
+ * wheels loaded that function's state two lanes at a time with MOVHPS,
+ * which Intel's list does not name, and the instruction met a secret only
+ * from the second block on (CMakeLists.txt, at the per-source options of
+ * src/c/ama_sha3.c). */
+#define RC_OK(call)                             \
+    do {                                        \
+        rc = (call);                            \
+        UNTAINT(&rc, sizeof rc);                \
+        if (rc != AMA_SUCCESS) return 1;        \
+    } while (0)
 int main(void) {
     uint8_t ikm[64], okm[96], salt[32], info[24];
     static uint8_t big[300];
@@ -2748,8 +2767,44 @@ int main(void) {
     rc = ama_hmac_sha512(big, sizeof big, info, sizeof info, okm);
     UNTAINT(&rc, sizeof rc);
     if (rc != AMA_SUCCESS) return 1;
+    {
+        static uint8_t msg[400];
+        uint8_t dg[64], xof[200];
+        ama_sha3_ctx ctx;
+        for (unsigned i = 0; i < (unsigned)sizeof msg; i++) msg[i] = (uint8_t)(i * 113u + 7u);
+        TAINT(msg, sizeof msg);
+        RC_OK(ama_sha3_256(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_384(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_512(msg, sizeof msg, dg));
+        RC_OK(ama_shake128(msg, sizeof msg, xof, sizeof xof));
+        RC_OK(ama_shake256(msg, sizeof msg, xof, sizeof xof));
+        ama_sha256(dg, msg, sizeof msg);
+        RC_OK(ama_sha384(msg, sizeof msg, dg));
+        RC_OK(ama_sha512(msg, sizeof msg, dg));
+        ama_ed25519_sha512(msg, sizeof msg, dg);
+        RC_OK(ama_ascon_hash256(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_init(&ctx));
+        RC_OK(ama_sha3_update(&ctx, msg, 77));
+        RC_OK(ama_sha3_update(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_sha3_final(&ctx, dg));
+        RC_OK(ama_sha3_512_init(&ctx));
+        RC_OK(ama_sha3_512_update(&ctx, msg, 77));
+        RC_OK(ama_sha3_512_update(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_sha3_512_final(&ctx, dg));
+        RC_OK(ama_shake256_inc_init(&ctx));
+        RC_OK(ama_shake256_inc_absorb(&ctx, msg, 77));
+        RC_OK(ama_shake256_inc_absorb(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_shake256_inc_finalize(&ctx));
+        RC_OK(ama_shake256_inc_squeeze(&ctx, xof, sizeof xof));
+        RC_OK(ama_shake128_inc_init(&ctx));
+        RC_OK(ama_shake128_inc_absorb(&ctx, msg, 77));
+        RC_OK(ama_shake128_inc_absorb(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_shake128_inc_finalize(&ctx));
+        RC_OK(ama_shake128_inc_squeeze(&ctx, xof, sizeof xof));
+        okm[1] = (uint8_t)(dg[0] ^ xof[0]);
+    }
     static volatile uint8_t sink;
-    sink = (uint8_t)(sink ^ okm[0]);
+    sink = (uint8_t)(sink ^ okm[0] ^ okm[1]);
     return 0;
 }
 """,

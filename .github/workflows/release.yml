@@ -686,9 +686,18 @@ jobs:
           # requires this on every cibuildwheel step; verify-reproducible-wheel
           # below mirrors it.
           CIBW_BUILD_FRONTEND: "pip; args: --no-build-isolation"
-          # MANYLINUX BASELINE: manylinux_2_28 has GCC 12 baseline (the
-          # INVARIANT-8 minimum), AVX-512 intrinsics, and is supported
-          # by every modern pip.
+          # MANYLINUX BASELINE: manylinux_2_28 compiles with its own GCC 14
+          # (gcc-toolset-14: 14.2.1 20250110, Red Hat 14.2.1-11, in the
+          # image this cibuildwheel pin resolves it to), above the
+          # INVARIANT-8 minimum of GCC 12, has AVX-512 intrinsics, and is
+          # supported by every modern pip.  Corrected 2026-12-05: this
+          # comment said the image "has GCC 12 baseline", and the compiler
+          # that builds the wheels was one no constant-time lane had run.
+          # dudect.yml's secret-operand-check jobs now build the shared
+          # library and the testing archive in this image and hold them to
+          # the gates; a move of the cibuildwheel pin or of these two images
+          # fails tests/test_ct_operand_gate.py until that lane is moved
+          # with it.
           CIBW_MANYLINUX_X86_64_IMAGE: "manylinux_2_28"
           CIBW_MANYLINUX_AARCH64_IMAGE: "manylinux_2_28"
           # WINDOWS WHEEL REPAIR: disabled on purpose.

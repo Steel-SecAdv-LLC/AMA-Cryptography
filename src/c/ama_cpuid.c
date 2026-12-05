@@ -225,6 +225,58 @@ static int xcr0_has_avx512_state(void) {
     return (xcr0 & avx512_bits) == avx512_bits;
 }
 
+#if !defined(_MSC_VER)
+/* CPUID, with %rbx an ordinary output of the statement on x86-64.
+ *
+ * <cpuid.h> is not used there.  clang's saves %rbx itself, by exchanging it
+ * with whichever register receives the result: `xchg %rbx,%rsi; cpuid;
+ * xchg %rbx,%rsi`.  The first exchange READS that register, which nothing in
+ * this function has written -- it holds what the caller's last computation
+ * left.  Detection runs once, wherever the first getter is called, and since
+ * a scrubbed entry point's exit asks for ama_regs_wipe_level() that can be
+ * the exit of a secret-handling call: the secret-operand gate's clang lane
+ * (clang 21.1, 2026-12-05) found the six exchanges of this function
+ * consuming secp256k1 scalar-multiplication residue, and XCHG is not on
+ * Intel's DOIT list (INVARIANT-12).  clang 18.1 emits the same six.  Written
+ * this way the compiler keeps %rbx as it keeps any callee-saved register,
+ * with a PUSH or a MOV of %rbx itself, and no instruction here reads a
+ * register it did not write.  gcc's header already has this form on x86-64.
+ *
+ * On 32-bit x86 %ebx can be the PIC register and the header's handling of
+ * that is kept. */
+static void ama_x86_cpuid(unsigned leaf, unsigned sub, unsigned out[4]) {
+#if defined(__x86_64__)
+    unsigned a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    out[3] = d;
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(leaf, sub, a, b, c, d);
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    out[3] = d;
+#endif
+}
+
+/* A basic leaf, or zeros where the CPU's maximum basic leaf is below it:
+ * Intel documents that a leaf above the maximum returns the data of the
+ * highest one, which would be decoded as feature bits.  Returns 1 when the
+ * leaf was read. */
+static int ama_x86_cpuid_basic(unsigned leaf, unsigned sub, unsigned out[4]) {
+    ama_x86_cpuid(0, 0, out);
+    if (out[0] < leaf) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return 0;
+    }
+    ama_x86_cpuid(leaf, sub, out);
+    return 1;
+}
+#endif /* !_MSC_VER */
+
 static void detect_x86_features(void) {
 #ifdef _MSC_VER
     int info[4];
@@ -232,7 +284,7 @@ static void detect_x86_features(void) {
      * the maximum returns the data of the highest basic leaf, so reading
      * leaf 7 on a CPU whose maximum is below 7 would decode AVX2/BMI/ADX/
      * SHA/VAES bits out of unrelated data.  The GCC/Clang path is safe by
-     * construction (__get_cpuid_count returns 0 below the maximum); this
+     * construction (ama_x86_cpuid_basic returns 0 below the maximum); this
      * branch had no equivalent guard. */
     __cpuid(info, 0);
     const int max_basic_leaf = info[0];
@@ -275,9 +327,11 @@ static void detect_x86_features(void) {
     has_avx512_zmm_state_cached =
         (osxsave && has_avx_osxsave_cached) ? xcr0_has_avx512_state() : 0;
 #else
-    unsigned int eax, ebx, ecx, edx;
+    unsigned int regs[4];
+    unsigned int ebx, ecx;
     int osxsave = 0;
-    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+    if (ama_x86_cpuid_basic(1, 0, regs)) {
+        ecx = regs[2];
         has_aes_ni_cached    = (ecx >> 25) & 1;
         has_pclmulqdq_cached = (ecx >> 1)  & 1;
         has_ssse3_cached     = (ecx >> 9)  & 1;
@@ -297,7 +351,9 @@ static void detect_x86_features(void) {
      *   ECX bit 9  — VAES         (PR A — independent of AVX-512)
      *   ECX bit 10 — VPCLMULQDQ   (PR A — independent of AVX-512)
      * Only read XCR0 when OSXSAVE is set; otherwise XGETBV #UDs. */
-    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+    if (ama_x86_cpuid_basic(7, 0, regs)) {
+        ebx = regs[1];
+        ecx = regs[2];
         has_avx2_cached       = (ebx >> 5)  & 1;
         has_bmi1_cached       = (ebx >> 3)  & 1;
         has_bmi2_cached       = (ebx >> 8)  & 1;
@@ -805,12 +861,7 @@ static void ct_mode_cpuid(unsigned leaf, unsigned sub, unsigned out[4]) {
         out[i] = (unsigned)regs[i];
     }
 #else
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    __cpuid_count(leaf, sub, a, b, c, d);
-    out[0] = a;
-    out[1] = b;
-    out[2] = c;
-    out[3] = d;
+    ama_x86_cpuid(leaf, sub, out);
 #endif
 }
 

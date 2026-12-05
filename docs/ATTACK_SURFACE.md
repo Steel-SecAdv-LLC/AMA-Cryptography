@@ -26,7 +26,7 @@ verdict.
 - Declared / exported entry points: **199**
 - Referenced by C tests: **198**
 - Referenced by Fuzz: **75**
-- Referenced by CT gate: **78**
+- Referenced by CT gate: **99**
 - Referenced by Python layer: **140**
 - Reached by neither a C test nor a fuzz harness: **0**
 
@@ -93,7 +93,7 @@ verdict.
 | `ama_ed25519_scalarmult_public` | 9 | — | 1 | — |
 | `ama_ed25519_set_avx2_fold_override` | 1 | — | 1 | — |
 | `ama_ed25519_set_mulx_override` | 3 | — | — | — |
-| `ama_ed25519_sha512` | 4 | — | — | — |
+| `ama_ed25519_sha512` | 4 | — | 1 | — |
 | `ama_ed25519_sign` | 16 | 1 | 2 | 4 |
 | `ama_ed25519_sign_expanded` | 3 | — | 1 | 1 |
 | `ama_ed25519_verify` | 14 | 2 | — | 4 |
@@ -130,15 +130,15 @@ verdict.
 | `ama_lms_signing_available` | 1 | — | — | 1 |
 | `ama_lms_verify` | 1 | 1 | — | 1 |
 | `ama_ml_dsa_keypair` | 5 | — | — | 1 |
-| `ama_ml_dsa_keypair_from_seed` | 5 | — | 1 | 1 |
+| `ama_ml_dsa_keypair_from_seed` | 6 | — | 1 | 1 |
 | `ama_ml_dsa_param_set_name` | 4 | — | — | 1 |
-| `ama_ml_dsa_privkey_check` | 4 | — | 1 | 1 |
-| `ama_ml_dsa_pubkey_from_privkey` | 5 | — | 1 | 1 |
-| `ama_ml_dsa_public_key_bytes` | 4 | — | — | 1 |
-| `ama_ml_dsa_secret_key_bytes` | 2 | — | — | 1 |
-| `ama_ml_dsa_sign_ctx` | 5 | — | 1 | 1 |
-| `ama_ml_dsa_sign_hedged` | 2 | — | 1 | 1 |
-| `ama_ml_dsa_signature_bytes` | 3 | — | — | 1 |
+| `ama_ml_dsa_privkey_check` | 5 | — | 1 | 1 |
+| `ama_ml_dsa_pubkey_from_privkey` | 6 | — | 1 | 1 |
+| `ama_ml_dsa_public_key_bytes` | 5 | — | — | 1 |
+| `ama_ml_dsa_secret_key_bytes` | 3 | — | — | 1 |
+| `ama_ml_dsa_sign_ctx` | 6 | — | 1 | 1 |
+| `ama_ml_dsa_sign_hedged` | 3 | — | 1 | 1 |
+| `ama_ml_dsa_signature_bytes` | 4 | — | — | 1 |
 | `ama_ml_dsa_verify_ctx` | 4 | — | — | 1 |
 | `ama_ml_kem_ciphertext_bytes` | 3 | — | — | 1 |
 | `ama_ml_kem_decapsulate` | 4 | — | 1 | 1 |
@@ -191,28 +191,28 @@ verdict.
 | `ama_secure_mlock` | 1 | — | — | 1 |
 | `ama_secure_munlock` | 1 | — | — | 1 |
 | `ama_secure_stack_wipe` | 2 | — | — | — |
-| `ama_sha256` | 2 | — | — | 1 |
-| `ama_sha384` | 2 | — | — | 1 |
+| `ama_sha256` | 2 | — | 1 | 1 |
+| `ama_sha384` | 2 | — | 1 | 1 |
 | `ama_sha3_256` | 10 | 4 | 2 | 4 |
-| `ama_sha3_384` | 2 | — | — | 2 |
-| `ama_sha3_512` | 3 | 1 | — | 1 |
-| `ama_sha3_512_final` | 3 | — | — | — |
-| `ama_sha3_512_init` | 3 | — | — | — |
-| `ama_sha3_512_update` | 3 | — | — | — |
-| `ama_sha3_final` | 4 | 1 | — | — |
-| `ama_sha3_init` | 4 | 1 | — | — |
-| `ama_sha3_update` | 4 | 1 | — | — |
+| `ama_sha3_384` | 2 | — | 1 | 2 |
+| `ama_sha3_512` | 3 | 1 | 1 | 1 |
+| `ama_sha3_512_final` | 3 | — | 1 | — |
+| `ama_sha3_512_init` | 3 | — | 1 | — |
+| `ama_sha3_512_update` | 3 | — | 1 | — |
+| `ama_sha3_final` | 4 | 1 | 1 | — |
+| `ama_sha3_init` | 4 | 1 | 1 | — |
+| `ama_sha3_update` | 4 | 1 | 1 | — |
 | `ama_sha512` | 2 | — | 1 | 1 |
-| `ama_shake128` | 1 | — | — | 1 |
-| `ama_shake128_inc_absorb` | 5 | 1 | — | — |
-| `ama_shake128_inc_finalize` | 5 | 1 | — | — |
-| `ama_shake128_inc_init` | 5 | 1 | — | — |
-| `ama_shake128_inc_squeeze` | 4 | 1 | — | — |
-| `ama_shake256` | 2 | — | — | 2 |
-| `ama_shake256_inc_absorb` | 5 | 1 | — | — |
-| `ama_shake256_inc_finalize` | 5 | 1 | — | — |
-| `ama_shake256_inc_init` | 5 | 1 | — | — |
-| `ama_shake256_inc_squeeze` | 4 | 1 | — | — |
+| `ama_shake128` | 1 | — | 1 | 1 |
+| `ama_shake128_inc_absorb` | 5 | 1 | 1 | — |
+| `ama_shake128_inc_finalize` | 5 | 1 | 1 | — |
+| `ama_shake128_inc_init` | 5 | 1 | 1 | — |
+| `ama_shake128_inc_squeeze` | 4 | 1 | 1 | — |
+| `ama_shake256` | 2 | — | 1 | 2 |
+| `ama_shake256_inc_absorb` | 5 | 1 | 1 | — |
+| `ama_shake256_inc_finalize` | 5 | 1 | 1 | — |
+| `ama_shake256_inc_init` | 5 | 1 | 1 | — |
+| `ama_shake256_inc_squeeze` | 4 | 1 | 1 | — |
 | `ama_sign` | 4 | — | — | 1 |
 | `ama_slhdsa_keygen` | 4 | — | — | 1 |
 | `ama_slhdsa_keygen_from_seed` | 5 | — | 1 | 1 |

@@ -162,6 +162,20 @@ uint32_t ama_kyber_compress_d_for_test(uint32_t x_normalized, unsigned d);
  * definition; see tests/c/test_kyber_montgomery.c. */
 int16_t ama_kyber_montgomery_reduce_for_test(int32_t a);
 
+/* poly_normalize (every coefficient from [-q, 2q-1] to [0, q-1]), the loop
+ * the shipped unit runs before it encodes or compresses a polynomial, and
+ * whether this build's form of it is SSE2; see tests/c/test_kyber_compress.c. */
+int ama_kyber_normalize_is_sse2_for_test(void);
+void ama_kyber_normalize_for_test(int16_t out[256], const int16_t in[256]);
+
+/* One polynomial through the shipped unit's own encoders: ByteEncode_12 for
+ * bits == 12 (384 octets), Compress_d then ByteEncode_d for bits in
+ * {4, 5, 10, 11} (32 * bits octets).  Returns the octets written; 0, with
+ * `out` untouched, for any other width or a missing buffer.  The encoders
+ * canonicalise their input first, and until 2026-12-05 no test gave either
+ * one a coefficient outside [0, q-1]; see tests/c/test_kyber_compress.c. */
+size_t ama_kyber_encode_for_test(uint8_t out[384], const int16_t in[256], int bits);
+
 /**
  * Shrink SampleNTT's INITIAL XOF window, so the continuation path can be
  * reached deterministically.
@@ -317,6 +331,19 @@ int32_t ama_dilithium_test_invntt_bound_get(void);
 int ama_dilithium_test_make_hint(ama_ml_dsa_param_set_t ps, int32_t a0, int32_t a1);
 void ama_dilithium_test_make_hint_edge_arm(int armed);
 unsigned int ama_dilithium_test_make_hint_edge_hits(void);
+
+/* The polynomial-level conditional add of q (operation 0), Power2Round (1),
+ * Decompose (2) and UseHint (3), as the library runs them (SSE2 loops where
+ * the build has them; `ama_dilithium_test_rounding_is_sse2` says which), on
+ * one polynomial.  `high` receives the result, or the high part; `low` the
+ * low part of Power2Round and Decompose; `hints` (one octet a coefficient,
+ * 0 or 1) is read by UseHint only, `ps` by Decompose and UseHint only.
+ * Returns 0, or -1 for an unknown operation, an unknown parameter set where
+ * one is read, or a missing buffer.  Testing archive only. */
+int ama_dilithium_test_rounding_is_sse2(void);
+int ama_dilithium_test_rounding(ama_ml_dsa_param_set_t ps, int operation,
+                                const int32_t in[256], const uint8_t hints[256],
+                                int32_t high[256], int32_t low[256]);
 
 /* --- src/c/ama_slhdsa.c -------------------------------------------------- */
 
