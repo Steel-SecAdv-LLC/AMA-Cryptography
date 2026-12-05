@@ -104,9 +104,11 @@ declares, `ama_secure_stack_wipe` among them.
 
 **The entry points, measured on that build for the first time (a second
 finding, Critical, INVARIANT-6).**  `test_stack_scrub` had never produced a
-verdict on a cl.exe library.  Of its 131 rows 130 passed: every wrapped
+verdict on a cl.exe library.  Of its 130 rows 129 passed: every wrapped
 entry point clears its depth and leaves nothing that varies with its
-input, at the depths measured on Linux.  One failed:
+input, at the depths measured on Linux.  (This entry, and the message of
+the commit that carried it, first said 130 of 131: the count had taken in
+a line of the other test.  Corrected per section 6.6.)  One failed:
 `ama_aes_sbox_consttime`, which takes a secret byte by value and is not
 wrapped, kept a 96-byte frame and left eighteen bytes of it differing with
 the input.  cl.exe vectorises the 256-entry scan, the Windows convention
@@ -127,7 +129,10 @@ entry where the vectorised loop took 62 per eight, in this function, on
 this compiler, which reaches it only from the table-scan key schedule (the
 AES-NI path has its own).  No other compiler's output changes.  The row
 that failed is what holds it (PIN: red without the directive, in the run
-above).
+above).  Measured with it, run 47463918132, job 145496491420, head
+`44d8d9d`, the same compiler: `ama_aes_sbox_consttime used 8 of 0, own
+frame 8 byte(s), input-independent`, and `130 entry point(s): cleared, and
+input-independent`.
 
 **Still measured by nothing.**  MSVC for ARM64, 32-bit x86, clang in MSVC
 mode and unoptimised builds takes the C form that failed here.
@@ -193,8 +198,11 @@ illegal instruction on the core without the feature, and undetected on the
 core with it, where the test must not read the register); enable writing
 nothing; a wrong name in the library.  A wrong name in the library and the
 test alike would be UNKNOWN twice and pass, so the macOS arm64 jobs
-require the test's ENABLED line.  Not established until those jobs have
-run: that the hosted runner's virtual machine reports the feature.
+require the test's ENABLED line.  Measured there, run 47463918132, jobs
+145496491572 (clang) and 145496491641 (gcc), head `44d8d9d`: `probe:
+hw.optional.arm.FEAT_DIT answered (1)`, `status() matches DIT bit 24 = 0
+before enable`, `enable() leaves DIT bit 24 set in PSTATE`, `enable()
+reports ENABLED`.
 
 **A gate that read a quoted `|` as the end of a command (High: a gate that
 could not detect what it claims).**

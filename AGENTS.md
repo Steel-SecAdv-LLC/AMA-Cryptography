@@ -500,9 +500,10 @@ thirteen verdicts of `tests/c/test_stack_wipe_coverage.c`: the wipe left a
 return address 72 bytes under every depth and sixteen bytes at the top that
 nothing wrote. On that compiler the wipe is now assembly
 (`src/c/ama_stack_wipe_win64.asm`; CHANGELOG, 2026-12-05). The first run of
-`tests/c/test_stack_scrub.c` there passed 130 of 131 entry points and found
-the 131st, `ama_aes_sbox_consttime`, leaving its input in a frame the
-vectoriser made; the scan is no longer vectorised on cl.exe. What is still
+`tests/c/test_stack_scrub.c` there passed 129 of 130 entry points and found
+the 130th, `ama_aes_sbox_consttime`, leaving its input in a frame the
+vectoriser made; the scan is no longer vectorised on cl.exe, and the run
+after that passed all 130. What is still
 measured by nothing is every other MSVC target: ARM64, 32-bit x86, clang in
 MSVC mode and an unoptimised build with run-time checks take the C form that
 failed on x64, the tests skip or do not build there, and no wheel is made

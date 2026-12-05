@@ -382,9 +382,10 @@ jobs:
   # figures), and this job is what holds that file to its three properties,
   # to the registers it must keep, and to a fault on the guard page when the
   # stack is too small.  The run after that was the first in which
-  # test_stack_scrub produced a verdict on a cl.exe library: 130 of 131
+  # test_stack_scrub produced a verdict on a cl.exe library: 129 of 130
   # entry points clean, and ama_aes_sbox_consttime leaving its input in a
-  # frame the vectoriser made (src/c/ama_aes_bitsliced.c has the fix).
+  # frame the vectoriser made (src/c/ama_aes_bitsliced.c has the fix; the
+  # run after it passed all 130).
   #
   # The runner is the image release.yml builds the Windows wheels on, and
   # the configuration is the one setup.py asks for: Release, x64, native PQC
