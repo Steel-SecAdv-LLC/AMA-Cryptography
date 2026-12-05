@@ -37,6 +37,17 @@ endmacro()
 # generated .def names, and the probes were written against the archive
 # there.  An MSVC build links the DLL, which exports every AMA_API
 # declaration and is the artefact the Windows wheels carry.
+# NEVER LINK-TIME OPTIMISED ITSELF (-fno-lto, after the build's own -flto on
+# the command line).  A probe that links the archive is otherwise optimised
+# together with it, and the entry point it means to call is inlined into the
+# row that calls it: there is then no entry point, no epilogue and no
+# zero_call_used_regs.  Measured 2026-12-05 on the MinGW build, the first
+# time the register file was read there: row_ama_kem_encapsulate contained
+# no call at all between its reset and its store, ama_kem_encapsulate was
+# not a symbol of the executable, and the row reported 64 input-dependent
+# bytes in %xmm0-5 that no caller of the library would see.  The probe's own
+# object is ordinary code now, so every row makes a call, and the archive is
+# still optimised as the library is.
 macro(add_ama_residue_probe test_name test_source)
     add_executable(${test_name} ${test_source})
     if(${ARGC} GREATER 2)
@@ -49,7 +60,7 @@ macro(add_ama_residue_probe test_name test_source)
     add_test(NAME ${test_name} COMMAND ${test_name})
     set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
     target_compile_options(${test_name} PRIVATE
-        $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_ID:AppleClang>>:-O2 -fno-stack-protector>)
+        $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_ID:AppleClang>>:-O2 -fno-stack-protector -fno-lto>)
 endmacro()
 
 # MSVC has no inline assembly on x64, so there the two stack tests take what
@@ -430,6 +441,31 @@ endif()
 add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c ama_cryptography_test)
 find_package(Threads REQUIRED)
 target_link_libraries(test_stack_wipe_guard Threads::Threads)
+# The register clear the same exit begins with, on x86-64 with GNU C: called
+# at every level the host can execute, the whole register file read after
+# each (test_regs_wipe.c).  The test archive, for the same reason, and
+# because the file also calls a four-way Keccak kernel of each kind directly,
+# to read what the kernel itself leaves with no exit behind it; whether the
+# library's flags optimise reaches it as data, as it reaches the harness.
+# Every other target skips (77).
+add_ama_residue_probe(test_regs_wipe test_regs_wipe.c ama_cryptography_test)
+target_sources(test_regs_wipe PRIVATE $<TARGET_OBJECTS:ama_stack_scrub_build>)
+# The first call of a process (INVARIANT-6): a call through a lazily bound
+# slot runs the dynamic linker's trampoline, which stores the register file
+# on the stack deeper than an exit clears.  The library's objects are
+# compiled -fno-plt so that none of its calls can (CMakeLists.txt has the
+# measurement).  This program is the consumer that would be affected: the
+# static archive, linked with lazy binding stated -- the linker's default,
+# which the hardening flags above otherwise replace with -z now -- and it
+# forks a fresh process for each first call (test_first_call_residue.c).
+# Linux on x86-64 and AArch64; every other target skips (77).
+add_ama_residue_probe(test_first_call_residue test_first_call_residue.c ama_cryptography_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_first_call_residue PRIVATE "LINKER:-z,lazy")
+endif()
+if(AMA_USE_NATIVE_PQC)
+    target_compile_definitions(test_first_call_residue PRIVATE AMA_FIRST_CALL_PQC_GROUP=1)
+endif()
 
 # The two in-house Ed25519 instantiations (fe51 and fe64-mulx) must be
 # byte-identical.  Drives both through the public API under

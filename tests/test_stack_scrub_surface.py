@@ -800,13 +800,13 @@ AVX512_DIR = C_ROOT / "avx512"
 REGFILE_HEADER = REPO_ROOT / "tests" / "c" / "residue_regfile.h"
 
 
-def _workflow_step(job: str, name_prefix: str) -> str:
-    """The text of one step of one job of ci.yml, from its name to the next."""
-    text = CI_WORKFLOW.read_text(encoding="utf-8")
+def _workflow_step(job: str, name_prefix: str, workflow: Path = CI_WORKFLOW) -> str:
+    """The text of one step of one job of a workflow, from its name to the next."""
+    text = workflow.read_text(encoding="utf-8")
     start = text.index(f"\n  {job}:\n")
     following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
     body = text[start : start + 1 + following.start()] if following else text[start:]
-    steps = re.split(r"\n    - name: ", body)
+    steps = re.split(r"\n {4,6}- name: ", body)
     found = [step for step in steps if step.startswith(name_prefix)]
     assert len(found) == 1, f"{job}: {len(found)} step(s) named {name_prefix!r}"
     return found[0]
@@ -839,8 +839,14 @@ def test_an_avx512_kernel_clears_all_thirty_two_registers() -> None:
     ``zero_call_used_regs("all")`` on a translation unit with AVX-512 does
     not reach them (gcc 13.3: ``VZEROALL``; clang 18.1: ``VXORPS`` on
     ``%ymm0-15``), and a baseline one cannot name them.  Every source under
-    ``src/c/avx512`` therefore refuses to build without the macro and ends
-    its kernel with it.
+    ``src/c/avx512`` therefore refuses to build where the header does not
+    define the macro and ends its kernel with it.
+
+    The refusal is the header's own condition, negated, and not
+    ``#if !defined(AMA_SIMD_CLEAR_REGS_AVX512)``: cppcheck 2.19, which
+    enumerates configurations, defined that name itself to get past the
+    ``#error`` and then could not parse the statement (2026-12-05).  So the
+    two conditions are held together here.
     """
     header = CLEAR_REGS_HEADER.read_text(encoding="utf-8")
     macro = re.search(r"#define AMA_SIMD_CLEAR_REGS_AVX512\(\)(.*?)\n\n", header, re.S)
@@ -849,14 +855,23 @@ def test_an_avx512_kernel_clears_all_thirty_two_registers() -> None:
     for n in range(32):
         assert len(re.findall(rf"vpxord? %%xmm{n}, %%xmm{n}, %%xmm{n}\b", body)) == 1, n
         assert f'"xmm{n}"' in body, f"xmm{n} is not named as clobbered"
+    condition = re.search(
+        r"#if (defined\(__x86_64__\)[^\n]*?) && \\\n"
+        r"\s+defined\(__AVX512F__\) && defined\(__AVX512VL__\)\n"
+        r"#define AMA_SIMD_CLEAR_REGS_AVX512\(\)",
+        header,
+    )
+    assert condition is not None, "the macro's condition is not where it is read"
+    refusal = f"#if !({condition.group(1)})\n#error "
     sources = sorted(AVX512_DIR.glob("*.c"))
     assert sources, "no AVX-512 kernel found"
     for path in sources:
         source = path.read_text(encoding="utf-8")
         assert '#include "../internal/ama_simd_clear_regs.h"' in source, path.name
-        assert re.search(
-            r"#if !defined\(AMA_SIMD_CLEAR_REGS_AVX512\)\n#error ", source
-        ), f"{path.name} builds without the clearing"
+        assert source.count(refusal) == 1, f"{path.name} builds without the clearing"
+        assert not re.search(
+            r"#\s*if(?:n?def| !?defined\()\s*AMA_SIMD_CLEAR_REGS_AVX512\b", source
+        ), f"{path.name} asks the preprocessor for a function-like macro"
         kernels = re.findall(r"^void (ama_\w+)\([^;{]*\)\s*\{\n(.*?)\n\}", source, re.M | re.S)
         real = [(name, text) for name, text in kernels if "abort();" not in text]
         assert real, path.name
@@ -955,3 +970,183 @@ def test_the_sbox_scan_is_not_vectorised_where_gcc_spills_it() -> None:
     ) in source
     optimised, unoptimised = depth_columns()
     assert optimised["AES"] >= 8192 and unoptimised["AES"] >= optimised["AES"]
+
+
+BUILD_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci-build-test.yml"
+STACK_WIPE_HEADER = C_ROOT / "internal" / "ama_stack_wipe.h"
+EXPORTS_MAP = REPO_ROOT / "cmake" / "ama_exports.map"
+
+
+def test_every_scrubbed_exit_begins_with_the_register_clear() -> None:
+    """One macro ends every scrubbed entry point, and the clear is its first act.
+
+    ``zero_call_used_regs("all")`` names the low 128 bits of ``%xmm0-15``
+    and nothing above them; the exit clears the rest with what the host was
+    detected to have.  The detection is the library's one CPUID path
+    (INVARIANT-15), and neither helper is an export.  What each of these
+    does is measured by ``tests/c/test_regs_wipe.c`` and the exit row of the
+    harness; this holds the wiring they are reached through.
+    """
+    header = STACK_WIPE_HEADER.read_text(encoding="utf-8")
+    assert "#  define AMA_REGS_WIPE() ama_regs_wipe_avx512(ama_regs_wipe_level())\n" in header
+    # Three definitions: cl.exe's assembled one is a bare call (it has no
+    # routine to make first), and each of the other two is a block.
+    forms = re.findall(
+        r"#define AMA_STACK_WIPE_BELOW\(bytes\)(.*?)\n#(?:elif|else|endif)", header, re.S
+    )
+    blocks = [form for form in forms if "do {" in form]
+    assert len(forms) == 3 and len(blocks) == 2, forms
+    for block in blocks:
+        acts = [line.rstrip("\\").strip() for line in block.splitlines()]
+        acts = [act for act in acts if act]
+        assert acts[:2] == ["do {", "AMA_REGS_WIPE();"], acts
+    cpuid = (C_ROOT / "ama_cpuid.c").read_text(encoding="utf-8")
+    level = re.search(r"\nunsigned ama_regs_wipe_level\(void\) \{(.*?)\n\}\n", cpuid, re.S)
+    assert level is not None
+    assert "AMA_CALL_ONCE(cpuid_once, detect_x86_features);" in level.group(1)
+    assert "cpuid" not in level.group(1).replace("cpuid_once", ""), "a second detection path"
+    local = EXPORTS_MAP.read_text(encoding="utf-8").split("local:", 1)[1]
+    for name in ("ama_regs_wipe_avx512;", "ama_regs_wipe_level;"):
+        assert name in local, f"{name} is the library's own and must not be exported"
+
+
+def test_a_probe_is_never_link_time_optimised() -> None:
+    """A row must call the entry point, not contain it.
+
+    Where a probe links the static archive of a link-time-optimised build
+    (MinGW does), the entry point was inlined into the row: its epilogue,
+    and the register zeroing that epilogue carries, were not in what the
+    harness measured.  ``row_ama_kem_encapsulate`` held no call instruction
+    and the row reported sixty-four bytes in ``%xmm0-5`` (MinGW gcc 13 under
+    Wine 9.0, 2026-12-05).  With the flag removed again the harness failed
+    on one run of two, so the flag is held here and not by a run.
+    """
+    text = HARNESS_CMAKE.read_text(encoding="utf-8")
+    macro = re.search(r"\nmacro\(add_ama_residue_probe .*?\nendmacro\(\)", text, re.S)
+    assert macro is not None
+    options = re.findall(r">:([^>]*)>\)", macro.group(0))
+    assert len(options) == 1, options
+    assert options[0].split() == ["-O2", "-fno-stack-protector", "-fno-lto"], options
+
+
+def test_the_exit_clear_runs_on_three_cpus_and_as_the_windows_form() -> None:
+    """A host takes one path of the routine; the lanes take the others.
+
+    Under Intel SDE the AVX-512 lane runs it as a CPU with AVX-512 (all
+    eight levels), with AVX2 only (two) and with neither (one), where an
+    instruction the detected level did not license is an illegal
+    instruction.  The MinGW lane runs the Windows form, whose argument
+    arrives in another register, under Wine.
+    """
+    step = _workflow_step("test-avx512", "Run the public exit's register clear on three CPUs")
+    assert "shell: bash" in step, "without pipefail the exit status is tee's"
+    cpus = re.findall(r"^        on_cpu (\S+) (\d) '([^']*)'$", step, re.M)
+    assert cpus == [
+        ("spr", "8", "%zmm0-31 and %k0-7"),
+        ("hsw", "2", "%ymm0-15"),
+        ("nhm", "1", "%xmm0-15"),
+    ], cpus
+    assert '"$SDE" "-${chip}" -- ./build/bin/test_regs_wipe | tee "$out" || rc=$?' in step
+    assert '"$SDE" "-${chip}" -- ./build/bin/test_stack_scrub | tee "$out" || rc=$?' in step
+    assert step.count('if [ "$rc" -ne 0 ]; then') == 2
+    assert (
+        'grep -Fxq "${levels} level(s) of the register clear checked against the whole file"'
+        in step
+    )
+    assert (
+        'grep -Fxq "ok   the public exit clears a word of the input from every register'
+        ' (${registers})"' in step
+    )
+    build = _workflow_step("test-avx512", "Build AVX-512 KAT test")
+    assert "test_regs_wipe" in build
+
+    # The kernels' own clears: redundant with the exit in the harness, so
+    # held by rows that call a kernel directly, and required of the lane.
+    regs = (REPO_ROOT / "tests" / "c" / "test_regs_wipe.c").read_text(encoding="utf-8")
+    rows = re.findall(r"^        kernel_row (\S+) '([^']*)'$", step, re.M)
+    avx2 = "ama_keccak_f1600_x4_avx2 returns with the upper halves of %ymm0-15 and %zmm0-15 zero"
+    avx512 = "ama_keccak_f1600_x4_avx512 returns with %zmm0-31 zero and %k0-7 as loaded"
+    assert rows == [("spr", avx512), ("spr", avx2), ("hsw", avx2)], rows
+    assert 'grep -Fxq "ok   ${row}" "/tmp/regs_wipe_${chip}.out"' in step
+    assert 'printf("ok   %s returns with %s\\n", name, owes);' in regs
+    for row in (avx2, avx512):
+        name, owes = row.split(" returns with ")
+        assert f'check_kernel("{name}", {name}, ' in regs, name
+        assert f'"{owes}");' in regs, owes
+
+    # The lines the lanes require are the lines the tests print.
+    assert '"%u level(s) of the register clear checked against the whole file\\n"' in regs
+    harness = HARNESS.read_text(encoding="utf-8")
+    assert "the public exit clears a word of the input from every register" in harness
+
+    mingw = _workflow_step(
+        "c-library-no-native-pqc",
+        "Stack-scrub tests on the Windows x64 build (MinGW, run under Wine)",
+        workflow=BUILD_TEST_WORKFLOW,
+    )
+    assert "test_stack_scrub test_regs_wipe -j4" in mingw
+    assert '"$wine" build-mingw-tests/bin/test_regs_wipe.exe' in mingw
+    assert "set -euo pipefail" in mingw, "without pipefail the exit status is tee's"
+    assert (
+        "grep -Eq '^[1-8] level\\(s\\) of the register clear checked against the whole file$'"
+        ' "$RUNNER_TEMP/regs.txt"' in mingw
+    )
+    assert (
+        "grep -q '^ok   the public exit clears a word of the input from every register'"
+        ' "$RUNNER_TEMP/scrub.txt"' in mingw
+    )
+
+
+def test_the_first_call_is_measured_on_linux_and_never_skipped_there() -> None:
+    """The lane requires the lines ``test_first_call_residue`` prints.
+
+    The test is what fails when the library's objects are compiled without
+    ``-fno-plt`` (five of its rows, 2026-12-05) and when it is not itself
+    bound lazily (the control).  Under ctest its skip is a pass, so the Linux
+    lane runs it by name and requires the control's line and the count of
+    rows judged, which must be the count the source has.
+    """
+    source = (REPO_ROOT / "tests" / "c" / "test_first_call_residue.c").read_text(encoding="utf-8")
+    table = re.search(r"static const struct row g_rows\[\] = \{\n(.*?)\n\};\n", source, re.S)
+    assert table is not None
+    rows = re.findall(r'^    \{ "(ama_\w+)", row_\w+ \},$', table.group(1), re.M)
+    assert len(rows) == len(set(rows)) == 14, rows
+    assert table.group(1).count("\n    {") + 1 == len(rows), "a row this test does not read"
+    assert "#define DEAD_BYTES (64u * 1024u)\n" in source
+    assert '"ok   control: the lazy-binding trampoline is seen, %zu byte(s)' in source
+    assert (
+        '"%zu first call(s) under lazy binding: no input-dependent byte in the %u below the "\n'
+        '           "caller\\n",\n'
+        "           sizeof g_rows / sizeof g_rows[0], DEAD_BYTES);" in source
+    )
+
+    step = _workflow_step(
+        "c-library",
+        "The first call of a process is measured, not skipped (INVARIANT-6)",
+        workflow=BUILD_TEST_WORKFLOW,
+    )
+    assert "if: matrix.os == 'ubuntu-latest'\n" in step
+    assert "set -euo pipefail" in step, "without pipefail the exit status is tee's"
+    assert './build/bin/test_first_call_residue | tee "$RUNNER_TEMP/first_call.txt"' in step
+    assert (
+        "grep -q '^ok   control: the lazy-binding trampoline is seen, '"
+        ' "$RUNNER_TEMP/first_call.txt"' in step
+    )
+    assert (
+        f"grep -q '^{len(rows)} first call(s) under lazy binding: no input-dependent byte in "
+        f"the {64 * 1024} below the caller$'"
+        ' "$RUNNER_TEMP/first_call.txt"' in step
+    )
+
+    # The lane builds the rows the count names: the native PQC group is on,
+    # which is the default its configure step leaves alone.
+    configure = _workflow_step("c-library", "Configure CMake", workflow=BUILD_TEST_WORKFLOW)
+    assert "-DAMA_BUILD_TESTS=ON" in configure and "AMA_USE_NATIVE_PQC" not in configure
+    root = ROOT_CMAKE.read_text(encoding="utf-8")
+    assert re.search(r"^option\(AMA_USE_NATIVE_PQC .* ON\)$", root, re.M)
+    cmake = HARNESS_CMAKE.read_text(encoding="utf-8")
+    assert (
+        "if(AMA_USE_NATIVE_PQC)\n"
+        "    target_compile_definitions(test_first_call_residue PRIVATE "
+        "AMA_FIRST_CALL_PQC_GROUP=1)\n" in cmake
+    )

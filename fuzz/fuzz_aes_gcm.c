@@ -8,10 +8,14 @@
  * - Decrypt with corrupted tag must fail
  * - Decrypt with fully fuzzed (attacker-controlled) inputs must not crash
  *
- * Build (standalone):
- *   clang -fsanitize=fuzzer,address -O1 -g -I../include \
- *         fuzz_aes_gcm.c ../src/c/ama_aes_gcm.c ../src/c/ama_consttime.c \
- *         ../src/c/ama_core.c -o fuzz_aes_gcm
+ * Build (through fuzz/CMakeLists.txt, which instruments the library too):
+ *   cmake -B build-fuzz -DAMA_BUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang \
+ *         -DAMA_USE_NATIVE_PQC=ON
+ *   cmake --build build-fuzz --target fuzz_aes_gcm
+ *
+ * No list of translation units is given to compile by hand: the library's
+ * internal dependencies move, and such a list stops linking with nothing
+ * to say so.  tools/check_fuzz_target_registration.py refuses one.
  */
 
 #include "ama_cryptography.h"

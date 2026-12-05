@@ -8,12 +8,14 @@
  * - Verify with corrupted signature must fail
  * - Verify with fully fuzzed (attacker-controlled) inputs
  *
- * Build (standalone):
- *   clang -fsanitize=fuzzer,address -O1 -g -I../include \
- *         -DAMA_USE_NATIVE_PQC \
- *         fuzz_dilithium.c ../src/c/ama_dilithium.c ../src/c/ama_sha3.c \
- *         ../src/c/ama_sha256.c ../src/c/ama_consttime.c ../src/c/ama_core.c \
- *         ../src/c/ama_platform_rand.c -o fuzz_dilithium
+ * Build (through fuzz/CMakeLists.txt, which instruments the library too):
+ *   cmake -B build-fuzz -DAMA_BUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang \
+ *         -DAMA_USE_NATIVE_PQC=ON
+ *   cmake --build build-fuzz --target fuzz_dilithium
+ *
+ * No list of translation units is given to compile by hand: the library's
+ * internal dependencies move, and such a list stops linking with nothing
+ * to say so.  tools/check_fuzz_target_registration.py refuses one.
  */
 
 #include "ama_cryptography.h"

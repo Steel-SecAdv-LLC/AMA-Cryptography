@@ -299,6 +299,103 @@ void ama_stack_wipe_frame_77824(void);
 void ama_stack_wipe_frame_176128(void);
 void ama_stack_wipe_frame_196608(void);
 
+/* THE REGISTERS NO EPILOGUE REACHES (x86-64, GCC and Clang).
+ *
+ * AMA_API's zero_call_used_regs("all") clears the low 128 bits of
+ * %xmm0-15 and nothing above them (include/ama_cryptography.h).  The rest
+ * of the vector file was held by three things a callee does, and a callee
+ * can fail to do each of them:
+ *   - an AVX kernel ends with VZEROUPPER.  The compiler puts it there, and
+ *     only when it optimises: gcc 13.3 with no -O ends ama_argon2_g_avx2
+ *     with `leave; ret`, -mvzeroupper or not.
+ *   - no library source calls libc's memcpy, whose EVEX form copies through
+ *     %ymm16-31 (src/c/internal/ama_string_ops.h).  That holds for the
+ *     calls a source writes.  clang 18.1 with no -O makes a memcpy call of
+ *     every structure assignment: 59 of them in ama_secp256k1.c.
+ *   - the AVX-512 kernel clears %zmm16-31 itself
+ *     (src/c/internal/ama_simd_clear_regs.h).
+ * Measured 2026-12-05 on the unoptimised build CI's strict-warning lanes
+ * make (CMAKE_BUILD_TYPE=None, LTO off, an AVX-512 host, glibc 2.39), by
+ * tests/c/test_stack_scrub.c the first time it ran there: with gcc, the
+ * three Argon2id entry points returned with 16 input-dependent bytes in the
+ * upper half of %ymm1; with clang, four secp256k1 entry points returned
+ * with 55 in %zmm16 and %zmm17 (and with glibc's AVX-512 routines masked
+ * off, GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX512VL,-AVX512F, they did not).
+ *
+ * So the clearing is done once more where it cannot depend on a callee: at
+ * the public exit, by AMA_STACK_WIPE_BELOW(), before the stack is cleared.
+ * ama_regs_wipe_avx512() is assembly with no frame and one argument, what
+ * this CPU and this operating system let a program execute
+ * (ama_regs_wipe_level(), src/c/ama_cpuid.c, the once-primitive every other
+ * CPUID answer comes from):
+ *   bit 0  AVX state is enabled: VZEROUPPER.
+ *   bit 1  AVX-512 state is enabled: %k0-7, and %zmm16-31 whole.
+ *   bit 2  ...and the CPU has AVX-512VL: the same, written as the 128-bit
+ *          EVEX forms, which zero the full register and execute no 512-bit
+ *          instruction.
+ * What the CPU has, not what the library dispatches to: libc chooses its
+ * routines from the CPU, whatever AMA_DISPATCH_ONLY or a build option
+ * turned off here.
+ *
+ * FIRST, not last.  The level is read through a C function, whose frame
+ * lies on the stack that is about to be cleared; read after the cap it
+ * would leave that frame behind.  Nothing after it writes a vector
+ * register with anything but zero: the frame functions store zeroes and
+ * the cap thirteen scalars.  The call is one expression, so that no entry
+ * point keeps a local for it: ama_secure_stack_wipe() must keep none.
+ *
+ * THE CALL IT MAKES INTO LIBC.  Reading the level calls the platform
+ * once-primitive, so every scrubbed exit now ends in a call into libc where
+ * some made none.  Through a lazily bound slot the first such call of a
+ * process would run the dynamic linker's trampoline, which stores the
+ * register file below this frame, deeper than the wipe that follows; the
+ * library's objects are compiled -fno-plt so that it cannot (CMakeLists.txt
+ * has the measurement, tests/c/test_first_call_residue.c holds it).
+ *
+ * WHAT IS LOAD-BEARING NOW (AGENTS.md section 6.3; gcc 13.3 Release, an
+ * AVX-512 host, 2026-12-05, each removal alone and then with this exit made
+ * a no-op).  With the exit in place the harness passes with the AVX-512
+ * kernel's own clear removed, with every AVX kernel built -mno-vzeroupper,
+ * and with -march=native left its AVX-512: 0 rows fail in each.  With the
+ * exit removed as well, 24, 34 and 39 entry points fail, and the row that
+ * judges the exit itself.  With the exit alone removed from an optimised
+ * build, only that row fails.
+ * So on an optimised build the property is held twice over, and on an
+ * unoptimised one by this exit alone; the three callee-side rules stay,
+ * and tests/c/test_stack_scrub.c pins the property and not either
+ * mechanism.  The mechanisms have tests of their own: the kernels' clears
+ * are read with no exit behind them, and this routine is called at every
+ * level a host can execute, by tests/c/test_regs_wipe.c.
+ *
+ * WINDOWS X64 (MinGW gcc 13 under Wine 9.0, the same day).  The routine's
+ * argument is in %ecx there and the low halves of %xmm6-15 are the
+ * caller's, which is why it writes none of %xmm0-15.  The first run of the
+ * register check on that build failed ten rows for three reasons, two of
+ * them the instrument's (tests/c/residue_regfile.h and
+ * tests/c/CMakeLists.txt say which); the third was this: three Argon2id
+ * entry points returned with input-dependent bytes in %k1 and %zmm16,
+ * and no longer do.
+ *
+ * Every register this writes is call-clobbered under both x86-64
+ * conventions.  It does not write %xmm0-15: the low halves of %xmm6-15 are
+ * the caller's on Windows, and the epilogue clears the ones that are not.
+ *
+ * NOT cl.exe: it has no inline assembly, and no public exit of a library it
+ * builds clears any register (AGENTS.md section 11 carries that).  Not
+ * AArch64: its kernels clear their own registers and its string operations
+ * are general-register code (the two headers named above); what an
+ * unoptimised AArch64 library leaves is measured by the same test. */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#  define AMA_REGS_WIPE_LEVEL_AVX 1u
+#  define AMA_REGS_WIPE_LEVEL_AVX512 2u
+#  define AMA_REGS_WIPE_LEVEL_AVX512VL 4u
+unsigned ama_regs_wipe_level(void);
+void ama_regs_wipe_avx512(unsigned level);
+#  define AMA_REGS_WIPE() ama_regs_wipe_avx512(ama_regs_wipe_level())
+#else
+#  define AMA_REGS_WIPE() ((void)0)
+#endif
+
 /**
  * Zero the `bytes` bytes of dead stack immediately below the calling frame.
  * Use it in the frame that called the primitive, right after the primitive
@@ -321,14 +418,24 @@ void ama_stack_wipe_frame_196608(void);
  * a jump, from an entry point that returns nothing: the function clears the
  * same depth from the entry point's own return address down instead, the
  * entry point's dead frame included.
+ *
+ * Before either, on x86-64 with GCC or Clang, AMA_REGS_WIPE(): see THE
+ * REGISTERS NO EPILOGUE REACHES above.
  */
 #define AMA_STACK_WIPE_FRAME_NAME_(bytes) ama_stack_wipe_frame_##bytes
 #define AMA_STACK_WIPE_FRAME_NAME(bytes) AMA_STACK_WIPE_FRAME_NAME_(bytes)
-#if defined(AMA_STACK_WIPE_IS_ASSEMBLED)
+#if defined(AMA_STACK_WIPE_IS_ASSEMBLED) && defined(_MSC_VER)
 #define AMA_STACK_WIPE_BELOW(bytes) AMA_STACK_WIPE_FRAME_NAME(bytes)()
+#elif defined(AMA_STACK_WIPE_IS_ASSEMBLED)
+#define AMA_STACK_WIPE_BELOW(bytes)                \
+    do {                                           \
+        AMA_REGS_WIPE();                           \
+        AMA_STACK_WIPE_FRAME_NAME(bytes)();        \
+    } while (0)
 #else
 #define AMA_STACK_WIPE_BELOW(bytes)                \
     do {                                           \
+        AMA_REGS_WIPE();                           \
         AMA_STACK_WIPE_FRAME_NAME(bytes)();        \
         ama_stack_wipe_cap();                      \
     } while (0)

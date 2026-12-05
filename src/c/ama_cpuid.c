@@ -408,6 +408,31 @@ int ama_has_avx512vl(void) {
         && has_avx512_zmm_state_cached;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+unsigned ama_regs_wipe_level(void);
+
+/* What ama_regs_wipe_avx512() may execute on this CPU under this operating
+ * system (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE
+ * REACHES, whose AMA_REGS_WIPE_LEVEL_* these are).  The raw capability and
+ * its XCR0 state, with none of the bundles the kernel gates above add:
+ * the registers being cleared are the ones libc writes, and libc selects its
+ * routines from the CPU, not from this library's dispatch. */
+unsigned ama_regs_wipe_level(void) {
+    unsigned level = 0;
+    AMA_CALL_ONCE(cpuid_once, detect_x86_features);
+    if (has_avx_cached && has_avx_osxsave_cached) {
+        level |= 1u; /* VZEROUPPER */
+        if (has_avx512f_cached && has_avx512_zmm_state_cached) {
+            level |= 2u; /* %k0-7 and %zmm16-31 */
+            if (has_avx512vl_cached) {
+                level |= 4u; /* ...as 128-bit EVEX forms */
+            }
+        }
+    }
+    return level;
+}
+#endif
+
 int ama_cpuid_has_avx512_keccak(void) {
     /* Bundle gate for the in-house AVX-512 4-way Keccak kernel
      * (src/c/avx512/ama_sha3_x4_avx512.c).  All getters share the same

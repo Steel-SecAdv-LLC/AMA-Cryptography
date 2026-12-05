@@ -58,9 +58,17 @@
 #include "../internal/ama_simd_clear_regs.h"
 
 /* The clearing below is not optional (INVARIANT-6): a compiler this kernel
- * cannot clear its registers under does not build it. */
-#if !defined(AMA_SIMD_CLEAR_REGS_AVX512)
-#error "ama_sha3_x4_avx512.c needs AMA_SIMD_CLEAR_REGS_AVX512 (GCC or Clang, -mavx512f -mavx512vl)"
+ * cannot clear its registers under does not build it.  The condition is the
+ * one ama_simd_clear_regs.h defines AMA_SIMD_CLEAR_REGS_AVX512() under, less
+ * the two AVX-512 terms this block already holds, and it is written out, not
+ * asked of the macro.  Until 2026-12-05 this tested whether the macro was
+ * defined, and that is a name an analyser which enumerates configurations
+ * defines for itself to get past the #error: as an object, where the header
+ * had not defined the function.  cppcheck 2.19 did, and reported the
+ * statement that uses it as a syntax error (CI job 145566907273).
+ * tests/test_stack_scrub_surface.py holds this condition to the header's. */
+#if !(defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER))
+#error "ama_sha3_x4_avx512.c needs AMA_SIMD_CLEAR_REGS_AVX512() (x86-64, GCC or Clang)"
 #endif
 
 /* ============================================================================

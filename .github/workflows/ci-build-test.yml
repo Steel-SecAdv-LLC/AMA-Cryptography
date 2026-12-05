@@ -170,6 +170,19 @@ jobs:
           grep -qF '[ OK ] enable() leaves DIT bit 24 set in PSTATE' "$RUNNER_TEMP/ct_hw_mode.txt"
           grep -qF '[ OK ] enable() reports ENABLED' "$RUNNER_TEMP/ct_hw_mode.txt"
 
+      - name: The first call of a process is measured, not skipped (INVARIANT-6)
+        # tests/c/test_first_call_residue.c is the one thing that fails when
+        # the library's objects are compiled without -fno-plt, and ctest
+        # above counts its skip (77) as a pass.  On Linux it must not skip:
+        # the control has to see the lazy-binding trampoline, and all
+        # fourteen rows have to be judged (INVARIANT-47).
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          ./build/bin/test_first_call_residue | tee "$RUNNER_TEMP/first_call.txt"
+          grep -q '^ok   control: the lazy-binding trampoline is seen, ' "$RUNNER_TEMP/first_call.txt"
+          grep -q '^14 first call(s) under lazy binding: no input-dependent byte in the 65536 below the caller$' "$RUNNER_TEMP/first_call.txt"
+
   # ---------------------------------------------------------------------
   # AMA_USE_NATIVE_PQC=OFF configuration guard
   # ---------------------------------------------------------------------
@@ -310,7 +323,7 @@ jobs:
             -DAMA_BUILD_TESTS=ON \
             -DAMA_BUILD_EXAMPLES=OFF
           cmake --build build-mingw-tests \
-            --target test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub -j4
+            --target test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub test_regs_wipe -j4
           wine=""
           for candidate in wine64 wine /usr/lib/wine/wine64 /usr/lib/wine/wine; do
             if command -v "$candidate" > /dev/null; then
@@ -333,12 +346,18 @@ jobs:
           "$wine" build-mingw-tests/bin/test_stack_wipe_coverage.exe | tr -d '\r' | tee "$RUNNER_TEMP/coverage.txt"
           "$wine" build-mingw-tests/bin/test_stack_wipe_guard.exe | tr -d '\r' | tee "$RUNNER_TEMP/guard.txt"
           "$wine" build-mingw-tests/bin/test_stack_scrub.exe | tr -d '\r' | tee "$RUNNER_TEMP/scrub.txt"
+          # The register clear at the public exit takes its argument in %ecx
+          # here and in %edi everywhere else; this is the lane that runs the
+          # Windows form (tests/c/test_regs_wipe.c).
+          "$wine" build-mingw-tests/bin/test_regs_wipe.exe | tr -d '\r' | tee "$RUNNER_TEMP/regs.txt"
           grep -q '^ok   the home area: 0 of 4 word(s) not zero after a wipe (4 of 4 written' "$RUNNER_TEMP/coverage.txt"
           grep -q '^every wipe covers its depth' "$RUNNER_TEMP/coverage.txt"
           grep -q '^ok   the wipe overflowed the stack on its guard: code c00000fd' "$RUNNER_TEMP/guard.txt"
           grep -q '^ok   control: the mark is the calling frame' "$RUNNER_TEMP/scrub.txt"
           grep -q '^ok   control: a word of the input left in the home area is seen' "$RUNNER_TEMP/scrub.txt"
           grep -q 'entry point(s): cleared, and input-independent$' "$RUNNER_TEMP/scrub.txt"
+          grep -q '^ok   the public exit clears a word of the input from every register' "$RUNNER_TEMP/scrub.txt"
+          grep -Eq '^[1-8] level\(s\) of the register clear checked against the whole file$' "$RUNNER_TEMP/regs.txt"
 
       - name: Assert the default is still ON
         # A regression that flipped the default would make the job above green

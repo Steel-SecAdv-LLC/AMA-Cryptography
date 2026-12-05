@@ -8,10 +8,14 @@
  * - Determinism check: same inputs must produce same output
  * - Boundary conditions: zero-length salt, info, large OKM
  *
- * Build (standalone):
- *   clang -fsanitize=fuzzer,address -O1 -g -I../include \
- *         fuzz_hkdf.c ../src/c/ama_hkdf.c ../src/c/ama_sha3.c \
- *         ../src/c/ama_consttime.c ../src/c/ama_core.c -o fuzz_hkdf
+ * Build (through fuzz/CMakeLists.txt, which instruments the library too):
+ *   cmake -B build-fuzz -DAMA_BUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang \
+ *         -DAMA_USE_NATIVE_PQC=ON
+ *   cmake --build build-fuzz --target fuzz_hkdf
+ *
+ * No list of translation units is given to compile by hand: the library's
+ * internal dependencies move, and such a list stops linking with nothing
+ * to say so.  tools/check_fuzz_target_registration.py refuses one.
  */
 
 #include "ama_cryptography.h"

@@ -9,10 +9,14 @@
  * - streaming SHA3-256 (init/update/final) with chunked input
  * - SHAKE128/SHAKE256 incremental API
  *
- * Build (standalone):
- *   clang -fsanitize=fuzzer,address -O1 -g -I../include \
- *         fuzz_sha3.c ../src/c/ama_sha3.c ../src/c/ama_consttime.c \
- *         ../src/c/ama_core.c -o fuzz_sha3
+ * Build (through fuzz/CMakeLists.txt, which instruments the library too):
+ *   cmake -B build-fuzz -DAMA_BUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang \
+ *         -DAMA_USE_NATIVE_PQC=ON
+ *   cmake --build build-fuzz --target fuzz_sha3
+ *
+ * No list of translation units is given to compile by hand: the library's
+ * internal dependencies move, and such a list stops linking with nothing
+ * to say so.  tools/check_fuzz_target_registration.py refuses one.
  */
 
 #include "ama_cryptography.h"

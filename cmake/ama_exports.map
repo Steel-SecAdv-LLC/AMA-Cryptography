@@ -142,6 +142,15 @@
         ama_stack_wipe_frame_176128;
         ama_stack_wipe_frame_196608;
 
+        # The register clear the same exit begins with on x86-64 (GCC and
+        # Clang), and the level it is called at: internal for the reason the
+        # wipe's parts are, and one more.  ama_regs_wipe_avx512(level)
+        # executes the AVX and AVX-512 instructions its argument names
+        # without asking the CPU, so a caller outside the library that passed
+        # a level its host lacks would take an illegal-instruction fault.
+        ama_regs_wipe_avx512;
+        ama_regs_wipe_level;
+
         # What the library's own code calls in place of a scrubbed entry
         # point: the same work, with no stack clearing of its own
         # (src/c/internal/ama_scrubbed_inner.h).  A caller outside the

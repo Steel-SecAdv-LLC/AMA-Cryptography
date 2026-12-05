@@ -76,7 +76,22 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include "residue_frame.h"
+
+/* Compiled only where a harness runs, as residue_frame.h is: an instrumented
+ * build returns 77 before using any of this, the helpers below are `static`,
+ * and a file that used none of them would carry each as an unused function
+ * (eight warnings per including file under clang's sanitizers, until
+ * 2026-12-05).  RESIDUE_REGFILE is not defined there either. */
+
+/* REGFILE_RESET_ONLY, defined before this is included, leaves out what reads
+ * a register file and keeps what puts one in its initial state:
+ * regfile_set_up() and REGFILE_RESET().  tests/c/test_first_call_residue.c
+ * wants only that, of every child it forks, and would carry the rest as
+ * unused functions. */
+#if AMA_PROBE_IS_INSTRUMENTED
+/* nothing: the registers a sanitizer's own calls write are not the library's */
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #define RESIDUE_REGFILE 1
 
 #include <cpuid.h>
@@ -112,16 +127,40 @@ static uint32_t g_regfile_offset[8]; /* of each component in the area */
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", \
         "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
 
+/* ON WINDOWS THE RESET ENDS WITH ONE WRITE TO AN SSE REGISTER, and under
+ * Wine the measurement is wrong without it.  XRSTOR from an area whose
+ * XSTATE_BV is zero puts the SSE component in its initial configuration, and
+ * the processor records that (XINUSE[1] = 0).  Wine's system-call entry
+ * stores the register file with XSAVEC, which writes nothing for a component
+ * in that configuration, and its exit reloads %xmm6-15, the registers the
+ * Windows convention has a callee keep, from the slots that store did not
+ * write: they come back holding what they held at an EARLIER system call.
+ * Measured 2026-12-05 (wine 9.0, MinGW gcc 13, an AVX-512 host): %xmm7 set
+ * to a pattern, VirtualQuery(), this reset, VirtualQuery() again, and %xmm7
+ * is the pattern; with the two instructions below after the reset it is
+ * zero, as it is after a PXOR with no XRSTOR.  In tests/c/test_stack_scrub.c
+ * that was three or four rows on every run -- ama_dilithium_keypair with the
+ * ML-KEM modulus in every lane of %xmm7, left by the row before it -- each
+ * the first system call of its row made with nothing yet in a vector
+ * register.  Nothing the library wrote: a register the caller owns, changed
+ * by the emulator.  The write makes the component in use and leaves every
+ * register zero, so the control that reads the reset back still holds. */
+#if defined(_WIN32)
+#define REGFILE_RESET_IN_USE_ "\n\tpcmpeqd %%xmm0, %%xmm0\n\tpxor %%xmm0, %%xmm0"
+#else
+#define REGFILE_RESET_IN_USE_ ""
+#endif
+
 /* Every register of the measured components to its initial value: zero. */
 #define REGFILE_RESET()                                                          \
     do {                                                                         \
         if (g_regfile_mask) {                                                    \
-            __asm__ volatile("xrstor64 (%0)"                                     \
+            __asm__ volatile("xrstor64 (%0)" REGFILE_RESET_IN_USE_               \
                              :                                                   \
                              : "r"(g_regfile_init), "a"(g_regfile_mask), "d"(0u) \
                              : REGFILE_XMM_CLOBBERS);                            \
         } else {                                                                 \
-            __asm__ volatile("fxrstor64 (%0)"                                    \
+            __asm__ volatile("fxrstor64 (%0)" REGFILE_RESET_IN_USE_              \
                              :                                                   \
                              : "r"(g_regfile_init)                               \
                              : REGFILE_XMM_CLOBBERS);                            \
@@ -201,6 +240,7 @@ static int regfile_set_up(void) {
     return 0;
 }
 
+#if !defined(REGFILE_RESET_ONLY)
 /* How much of a packed file a comparison reads: all of it. */
 static size_t regfile_used_bytes(void) {
     return REGFILE_PACKED_BYTES;
@@ -349,6 +389,56 @@ __attribute__((noinline)) static void regfile_control_build(const uint8_t *p) {
         }                                                                         \
     } while (0)
 
+/* EVERY REGISTER, for the row that judges the public exit
+ * (tests/c/test_stack_scrub.c, THE PUBLIC EXIT): a word of the input in each
+ * of %zmm0-31 and %k0-7, or in each of %ymm0-15 where that is all the host
+ * has, or in each of %xmm0-15.  The control above loads the first and the
+ * last register of each kind, which is what shows a kind is read from its
+ * place; this loads all of them, so that an exit which skipped one register
+ * leaves that one holding the input.  The values are the EVERY KIND ones. */
+#define REGFILE_FILL_V_(insn, at, w, n) insn " " #at "(%0), %%" #w #n "\n\t"
+#define REGFILE_FILL_V16_(insn, at, w, base)                                      \
+    REGFILE_FILL_V_(insn, at, w, base##0) REGFILE_FILL_V_(insn, at, w, base##1)   \
+    REGFILE_FILL_V_(insn, at, w, base##2) REGFILE_FILL_V_(insn, at, w, base##3)   \
+    REGFILE_FILL_V_(insn, at, w, base##4) REGFILE_FILL_V_(insn, at, w, base##5)   \
+    REGFILE_FILL_V_(insn, at, w, base##6) REGFILE_FILL_V_(insn, at, w, base##7)
+#define REGFILE_FILL_LOW16_(insn, at, w)                                          \
+    REGFILE_FILL_V16_(insn, at, w, ) REGFILE_FILL_V_(insn, at, w, 8)              \
+    REGFILE_FILL_V_(insn, at, w, 9) REGFILE_FILL_V_(insn, at, w, 10)              \
+    REGFILE_FILL_V_(insn, at, w, 11) REGFILE_FILL_V_(insn, at, w, 12)             \
+    REGFILE_FILL_V_(insn, at, w, 13) REGFILE_FILL_V_(insn, at, w, 14)             \
+    REGFILE_FILL_V_(insn, at, w, 15)
+#define REGFILE_FILL_HIGH16_(insn, at, w)                                         \
+    REGFILE_FILL_V_(insn, at, w, 16) REGFILE_FILL_V_(insn, at, w, 17)             \
+    REGFILE_FILL_V_(insn, at, w, 18) REGFILE_FILL_V_(insn, at, w, 19)             \
+    REGFILE_FILL_V16_(insn, at, w, 2) REGFILE_FILL_V_(insn, at, w, 28)            \
+    REGFILE_FILL_V_(insn, at, w, 29) REGFILE_FILL_V_(insn, at, w, 30)             \
+    REGFILE_FILL_V_(insn, at, w, 31)
+#define REGFILE_FILL_EVERY_REGISTER(p)                                            \
+    do {                                                                          \
+        g_regfile_control_part = REGFILE_CONTROL_EVERY_KIND;                      \
+        regfile_control_build(p);                                                 \
+        REGFILE_RESET();                                                          \
+        if (g_regfile_mask & REGFILE_HI16_ZMM) {                                  \
+            __asm__ volatile(REGFILE_FILL_LOW16_("vmovdqu64", 0, zmm)             \
+                             REGFILE_FILL_HIGH16_("vmovdqu64", 128, zmm)          \
+                             REGFILE_FILL_V16_("kmovw", 256, k, ) "nop"           \
+                             :                                                    \
+                             : "r"(&g_regfile_control), "m"(g_regfile_control)    \
+                             : REGFILE_XMM_CLOBBERS);                             \
+        } else if (g_regfile_mask & REGFILE_AVX) {                                \
+            __asm__ volatile(REGFILE_FILL_LOW16_("vmovdqu", 0, ymm) "nop"         \
+                             :                                                    \
+                             : "r"(&g_regfile_control), "m"(g_regfile_control)    \
+                             : REGFILE_XMM_CLOBBERS);                             \
+        } else {                                                                  \
+            __asm__ volatile(REGFILE_FILL_LOW16_("movdqu", 0, xmm) "nop"          \
+                             :                                                    \
+                             : "r"(&g_regfile_control), "m"(g_regfile_control)    \
+                             : REGFILE_XMM_CLOBBERS);                             \
+        }                                                                         \
+    } while (0)
+
 /* What the EVERY KIND control must have left in a packed file: in the first
  * eight bytes and in the last eight of every component the host offers, the
  * word that component was given (two bytes of it in %k0 and in %k7).  First
@@ -398,6 +488,7 @@ static int regfile_control_missing(const uint8_t *packed, const uint8_t *p) {
     }
     return missing;
 }
+#endif /* !REGFILE_RESET_ONLY */
 
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #define RESIDUE_REGFILE 1
@@ -540,6 +631,7 @@ static int regfile_set_up(void) {
     return 0;
 }
 
+#if !defined(REGFILE_RESET_ONLY)
 static void regfile_pack(uint8_t out[REGFILE_PACKED_BYTES]) {
     memcpy(out, g_regfile_now, REGFILE_PACKED_BYTES);
 }
@@ -669,10 +761,11 @@ static int regfile_control_missing(const uint8_t *packed, const uint8_t *p) {
     }
     return missing;
 }
+#endif /* !REGFILE_RESET_ONLY */
 
 #endif /* x86-64 or AArch64, GNU C */
 
-#if defined(RESIDUE_REGFILE)
+#if defined(RESIDUE_REGFILE) && !defined(REGFILE_RESET_ONLY)
 /* Prints each register in which the two packed files differ, once. */
 static void regfile_print_differences(const uint8_t *first, const uint8_t *second) {
     char last[24] = "", name[24];
@@ -700,6 +793,6 @@ static long regfile_differ(const uint8_t *first, const uint8_t *second, size_t a
     return differ;
 }
 
-#endif /* RESIDUE_REGFILE */
+#endif /* RESIDUE_REGFILE && !REGFILE_RESET_ONLY */
 
 #endif /* AMA_RESIDUE_REGFILE_H */

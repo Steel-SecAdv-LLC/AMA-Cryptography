@@ -890,6 +890,52 @@ SCRUB_ROW_BODY(control_address, control_keeps_address())
  * (residue_regfile.h, REGFILE_CONTROL_LEAVE). */
 SCRUB_ROW_BODY(control_registers, REGFILE_CONTROL_LEAVE(g_key))
 
+#if defined(__x86_64__)
+/* THE PUBLIC EXIT (x86-64).  A word of the input in every vector and mask
+ * register the host has, as a callee might leave them, and then the exit
+ * every scrubbed entry point takes: AMA_STACK_WIPE_BELOW(), reached here
+ * through ama_secure_stack_wipe(), which is that macro and an AMA_API
+ * return.  What is stored afterwards must not depend on the input in any
+ * register.
+ *
+ * WHY A ROW OF ITS OWN.  The rows below show the exit clears what this
+ * library's callees leave on this compiler; which registers those are is
+ * the compiler's and libc's choice.  Measured 2026-12-05: an optimised
+ * library leaves nothing above %xmm15 for the exit to clear, and an
+ * unoptimised one leaves %ymm1 (gcc 13.3) or %zmm16-17 (clang 18.1, through
+ * glibc's EVEX memcpy), so no row would notice an exit that skipped %zmm23
+ * or %k3.  Here each register is loaded, so each is held: with VZEROUPPER,
+ * one mask register or one of %zmm16-31 taken out of the path of
+ * ama_regs_wipe_avx512() this host runs, this row fails and names the
+ * register (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE
+ * REACHES).  The paths a host does not run are tests/c/test_regs_wipe.c's.
+ *
+ * WINDOWS.  The convention there has a callee keep the low 128 bits of
+ * %xmm6-15, so after the exit they hold what this row loaded, as they must:
+ * the first run of this row under Wine reported exactly those ten registers
+ * and nothing else (2026-12-05, MinGW gcc 13).  They are the caller's, and
+ * the caller here clears them before the store, with the legacy-SSE form
+ * that leaves bits 128 and up as the exit left them.
+ *
+ * Not AArch64: no exit clears a vector register there.  The kernels clear
+ * their own and the string operations use none (the same header). */
+#define SCRUB_PUBLIC_EXIT_ROW 1
+#if defined(_WIN32)
+#define SCRUB_CALLERS_OWN_XMM_ZERO()                                                       \
+    __asm__ volatile("pxor %%xmm6, %%xmm6\n\tpxor %%xmm7, %%xmm7\n\tpxor %%xmm8, %%xmm8\n\t"   \
+                     "pxor %%xmm9, %%xmm9\n\tpxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t" \
+                     "pxor %%xmm12, %%xmm12\n\tpxor %%xmm13, %%xmm13\n\tpxor %%xmm14, %%xmm14\n\t" \
+                     "pxor %%xmm15, %%xmm15"                                                \
+                     : : : "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", \
+                       "xmm14", "xmm15")
+#else
+#define SCRUB_CALLERS_OWN_XMM_ZERO() ((void)0)
+#endif
+SCRUB_ROW_BODY(exit_registers,
+               REGFILE_FILL_EVERY_REGISTER(g_key); ama_secure_stack_wipe();
+               SCRUB_CALLERS_OWN_XMM_ZERO())
+#endif
+
 /* CONTROL (the reset): the same registers loaded, and then the reset a row
  * makes before its call.  What is stored must be zero in every register. */
 RESIDUE_NOINLINE static void control_registers_reset(void) {
@@ -1215,6 +1261,27 @@ int main(void) {
         }
         printf("ok   control: the reset before each call leaves every register zero\n");
     }
+#if defined(SCRUB_PUBLIC_EXIT_ROW)
+    /* THE PUBLIC EXIT, above: judged as a row is, on both inputs, and not
+     * counted among the entry points. */
+    for (g_phase = 0; g_phase < 2; g_phase++) {
+        pattern(g_key, sizeof g_key, 1);
+        SCRUB_REGISTERS_BLANK();
+        SCRUB_ROW_CALL(row_exit_registers);
+        differ = scrub_registers_differ(0);
+    }
+    g_phase = 1;
+    if (differ) {
+        printf("FAIL the public exit leaves %ld byte(s) of %s that differ between the two "
+               "inputs\n",
+               differ, regfile_description());
+        regfile_print_differences(g_reg[0], g_reg_now);
+        g_failures++;
+    } else {
+        printf("ok   the public exit clears a word of the input from every register (%s)\n",
+               regfile_description());
+    }
+#endif
 #endif
 #if defined(_WIN32)
     /* CONTROL (INPUT-INDEPENDENT, the home area).  Only the bytes above the

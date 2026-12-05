@@ -20,6 +20,7 @@ at the end of this module hold the corrected rule.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -212,9 +213,9 @@ def test_the_documented_check_flag_resolves() -> None:
     """PIN (INVARIANT-53): the module's usage text names ``--check``, and
     until 2026-12-05 argparse refused it.  Both spellings of the default
     mode run, and agree."""
-    import tools.measure_attack_surface as tool
+    usage = sys.modules[main.__module__].__doc__ or ""
 
-    assert "--check" in (tool.__doc__ or "")
+    assert "--check" in usage
     assert main(["--check"]) == 0
     assert main([]) == 0
     with pytest.raises(SystemExit):

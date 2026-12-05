@@ -45,14 +45,14 @@
  * A returned error is always a valid outcome -- most fuzzed bytes are not a
  * signature. A crash, UB, or a violated property above is a bug.
  *
- * Build (standalone):
- *   clang -fsanitize=fuzzer,address,undefined -O1 -g -I../include \
- *         -DAMA_USE_NATIVE_PQC \
- *         fuzz_nistp.c ../src/c/ama_nistp.c ../src/c/ama_sha256.c \
- *         ../src/c/ama_sha256_ni.c ../src/c/ama_hmac_sha256.c \
- *         ../src/c/ama_consttime.c ../src/c/ama_secure_memory.c \
- *         ../src/c/ama_core.c ../src/c/dispatch/ama_dispatch.c \
- *         -o fuzz_nistp
+ * Build (through fuzz/CMakeLists.txt, which instruments the library too):
+ *   cmake -B build-fuzz -DAMA_BUILD_FUZZ=ON -DCMAKE_C_COMPILER=clang \
+ *         -DAMA_USE_NATIVE_PQC=ON
+ *   cmake --build build-fuzz --target fuzz_nistp
+ *
+ * No list of translation units is given to compile by hand: the library's
+ * internal dependencies move, and such a list stops linking with nothing
+ * to say so.  tools/check_fuzz_target_registration.py refuses one.
  */
 
 #include "ama_cryptography.h"

@@ -371,6 +371,69 @@ AMA_API void ama_secure_stack_wipe(void) {
 }
 #endif /* AMA_STACK_WIPE_IS_ASSEMBLED */
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+/* The vector and mask registers no public epilogue reaches, cleared at the
+ * public exit (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE
+ * REACHES, has the measurement and the meaning of `level`).
+ *
+ * Assembly, and naked: it must run in every build exactly as written.  A C
+ * function would have a frame the compiler lays out, on the stack that is
+ * about to be cleared, and in an unoptimised build -- the build that needs
+ * this most -- a spilled argument in it.  This one touches no memory but the
+ * return address its caller pushed.
+ *
+ * `target`: the function may contain what the rest of this translation unit
+ * may not, and clang's assembler refuses an EVEX instruction otherwise.  No
+ * VEX instruction in it is reached without bit 0 of `level`, no EVEX one
+ * without bit 1 and no 512-bit one with bit 2, and ama_regs_wipe_level()
+ * sets each only where CPUID and XCR0 both allow what it selects
+ * (tests/c/test_regs_wipe.c runs every level a host can execute, and CI runs
+ * it under Intel SDE as CPUs with AVX-512, with AVX2 only and with neither).
+ * The name ends in _avx512 because tools/check_avx_scoping.py reads a
+ * symbol's ISA from its name.
+ *
+ * The argument is in %edi, or in %ecx on Windows.  Flags are the only other
+ * thing it changes that it does not zero.  It writes none of %xmm0-15: the
+ * return value may be in %xmm0, and %xmm6-15 are the caller's on Windows. */
+#if defined(_WIN64)
+#define AMA_REGS_WIPE_ARG "%cl"
+#else
+#define AMA_REGS_WIPE_ARG "%dil"
+#endif
+#define AMA_REGS_WIPE_K(n) "\tkxorw\t%k" #n ", %k" #n ", %k" #n "\n"
+#define AMA_REGS_WIPE_V(w, n) "\tvpxord\t%" #w #n ", %" #w #n ", %" #w #n "\n"
+#define AMA_REGS_WIPE_V16(w)                                                \
+    AMA_REGS_WIPE_V(w, 16) AMA_REGS_WIPE_V(w, 17) AMA_REGS_WIPE_V(w, 18)    \
+    AMA_REGS_WIPE_V(w, 19) AMA_REGS_WIPE_V(w, 20) AMA_REGS_WIPE_V(w, 21)    \
+    AMA_REGS_WIPE_V(w, 22) AMA_REGS_WIPE_V(w, 23) AMA_REGS_WIPE_V(w, 24)    \
+    AMA_REGS_WIPE_V(w, 25) AMA_REGS_WIPE_V(w, 26) AMA_REGS_WIPE_V(w, 27)    \
+    AMA_REGS_WIPE_V(w, 28) AMA_REGS_WIPE_V(w, 29) AMA_REGS_WIPE_V(w, 30)    \
+    AMA_REGS_WIPE_V(w, 31)
+__attribute__((naked, noinline, target("avx512f,avx512vl")))
+void ama_regs_wipe_avx512(unsigned level __attribute__((unused))) {
+    __asm__("\ttestb\t$1, " AMA_REGS_WIPE_ARG "\n"
+            "\tjz\t1f\n"
+            "\tvzeroupper\n"
+            "1:\n"
+            "\ttestb\t$2, " AMA_REGS_WIPE_ARG "\n"
+            "\tjz\t3f\n"
+            AMA_REGS_WIPE_K(0) AMA_REGS_WIPE_K(1) AMA_REGS_WIPE_K(2) AMA_REGS_WIPE_K(3)
+            AMA_REGS_WIPE_K(4) AMA_REGS_WIPE_K(5) AMA_REGS_WIPE_K(6) AMA_REGS_WIPE_K(7)
+            "\ttestb\t$4, " AMA_REGS_WIPE_ARG "\n"
+            "\tjz\t2f\n"
+            AMA_REGS_WIPE_V16(xmm)
+            "\tret\n"
+            "2:\n"
+            AMA_REGS_WIPE_V16(zmm)
+            "3:\n"
+            "\tret\n");
+}
+#undef AMA_REGS_WIPE_V16
+#undef AMA_REGS_WIPE_V
+#undef AMA_REGS_WIPE_K
+#undef AMA_REGS_WIPE_ARG
+#endif
+
 void ama_secure_memzero(void* ptr, size_t len) {
     volatile uint8_t* vptr = (volatile uint8_t*)ptr;
     size_t i = 0;
