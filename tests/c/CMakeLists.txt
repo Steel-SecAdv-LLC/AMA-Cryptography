@@ -117,6 +117,11 @@ add_ama_test(test_sha512_kat test_sha512_kat.c)
 # rather than passing silently (Copilot review #322 follow-up).
 add_ama_test(test_aes_gcm_backend_introspect test_aes_gcm_backend_introspect.c)
 set_tests_properties(test_aes_gcm_backend_introspect PROPERTIES SKIP_RETURN_CODE 77)
+# ama_print_dispatch_info(), captured and held to the accessors it prints
+# from.  No C test and no fuzz harness called it until 2026-12-05, and
+# docs/ATTACK_SURFACE.md said one did: the comment in the test above was
+# the match (tools/measure_attack_surface.py reads code only now).
+add_ama_test(test_dispatch_info_report test_dispatch_info_report.c)
 # Hardware data-independent-timing mode (Intel DOITM / Arm PSTATE.DIT): the
 # runtime half of tools/check_ct_operand.py, checked against probes the test
 # makes itself (CPUID on x86-64, HWCAP_DIT and a direct MRS on AArch64).
@@ -387,7 +392,10 @@ endif()
 # Scrubbed entry points (INVARIANT-6): every secret-handling export returns
 # with the stack it used cleared, and with nothing input-dependent in its own
 # frame.  The harness names no secret: it reads what a call leaves below its
-# caller on two different sets of inputs (test_stack_scrub.c).  The library's
+# caller on two different sets of inputs (test_stack_scrub.c), and, with GNU
+# C on x86-64 and AArch64, what it leaves in the vector and mask registers
+# (residue_regfile.h: the whole file, zeroed before the call and stored after
+# it, the same on both inputs or the row fails).  The library's
 # own flags decide which depths apply, and the probe is always -O2, so they
 # reach it as data from an object compiled with the directory's flags
 # (stack_scrub_build.c).  x86-64 and AArch64; every other target skips (77).

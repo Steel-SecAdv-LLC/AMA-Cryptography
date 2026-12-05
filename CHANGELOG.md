@@ -29,6 +29,231 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The attack-surface inventory counted comments: one exported function had no test — 2026-12-05
+
+**How it was found.** The register work above added a header under
+`tests/c` whose comment names `ama_kyber_keypair()`, and
+`docs/ATTACK_SURFACE.md` reported one more C test referencing that function.
+`tools/measure_attack_surface.py` searched each suite's whole text, so a
+comment was a reference.
+
+**What that had been hiding (High: a gate that could not detect what it
+claims).** The page's verdict, held by `tests/test_attack_surface_map.py`,
+is that no exported entry point is reached by neither a C test nor a fuzz
+harness. Measured with comments and literals blanked, one was:
+`ama_print_dispatch_info`. No C test and no fuzz harness called it; a
+sentence describing it in `tests/c/test_aes_gcm_backend_introspect.c` was
+the credit. Three fuzz credits were of the same kind: `ama_sha256`,
+`ama_hmac_sha256` and `ama_secure_alloc` were "referenced by fuzz" because
+build commands in harness header comments name `ama_sha256.c` and
+`ama_hmac_sha256.c`, and a comment mentions `ama_secure_alloc()`.
+
+**The instrument.** In a C source a reference is now the identifier in
+code: comments and string and character literals are blanked first, in one
+left-to-right scan. Against the page as it stood: nineteen C-test rows and
+four fuzz rows have a lower file count, and "Referenced by Fuzz" is 75, not
+78. The Python sources are still searched whole, and the page says so and
+why: the ctypes layer names symbols in strings, and binds
+`ama_secure_mlock`/`ama_secure_munlock` through a name composed at run time
+that only a docstring spells out. That column feeds no verdict.
+
+**The test the corrected measurement asked for.**
+`tests/c/test_dispatch_info_report.c` captures the report and holds it to
+the accessors it prints from: each tier row to `ama_get_dispatch_info()`,
+the wired-backend row to `ama_aes_gcm_active_backend()` (and it must follow
+the pointer when the scalar slot is forced, while the tier row beside it
+does not move), the banner's "DETECTED", and the frame's alignment. PIN:
+eight mutations of the printer each fail it (a row printing another row's
+field, the wired row printing the tier or a cached label, a narrower field,
+a removed row, a reworded banner or annotation). One limit, stated in the
+file: two rows whose tiers are equal on the host could be swapped without
+this host seeing it. It passes on x86-64 (gcc, and under ASan/UBSan and
+Valgrind) and on AArch64 under QEMU, and compiles under the strict flags
+with gcc 13.3, gcc 14.2, clang 18.1 and MinGW-w64; it has not been run on
+Windows here.
+
+**What holds the rule.** `tests/test_attack_surface_map.py` gained thirteen
+cases: five shapes of mention that are not a reference (a sentence in a
+block comment, a line comment, a build command naming a file, a string
+literal, a comment containing apostrophes), the header that exposed the
+defect, five shapes of real reference a careless scan would lose, token
+separation, and the Python column's stated limit. PIN: with the scan
+disabled seven fail; with any one of its four alternatives removed, or
+headers excluded, or Python blanked too, at least one fails. And with the
+new C test removed, the existing gap gate fails naming
+`ama_print_dispatch_info`.
+
+**Also corrected (INVARIANT-53).** The tool's usage text gave `--check` as
+its default mode and argparse refused the flag. It is accepted now, and a
+test runs both spellings.
+
+### Registers measured whole: the AVX-512 kernel left its state in `%zmm16-31`, and the native build three more — 2026-12-05
+
+A review comment on PR #434 said that `ama_keccak_f1600_x4_avx512` returns
+with sponge state in registers no public exit clears. It was right, and
+nothing in the tree could have said so.
+
+**Measured (Critical, INVARIANT-6).** A library built with
+`AMA_ENABLE_AVX512=ON` (gcc 13.3 `-O3`, LTO, on an AVX-512 host): twenty-four
+entry points returned with input-dependent bytes in `%zmm16-31`. They are
+every ML-KEM and ML-DSA key generation, signing, encapsulation,
+decapsulation and key-check row, and `ama_keypair_generate_hybrid`,
+`ama_sign_hybrid`, `ama_kem_encapsulate` and `ama_kem_decapsulate`. In key
+generation the kernel's last call is the noise PRF, so the state left behind
+is what the secret key is sampled from. All 183 C tests passed on that
+build, `tests/c/test_register_residue.c` among them, which stores
+`%zmm16-31` and searches them: it looks for words of the values its rows
+name, and a permutation state is none of them. The default build does not
+compile the kernel (`AMA_ENABLE_AVX512` is OFF and `setup.py` never sets
+it), so no wheel had the defect. CI's benchmark build sets it, and is the
+one place a library with it was being run.
+
+**Why no exit cleared them.** `AMA_API` is `zero_call_used_regs("all")`. In a
+baseline translation unit that is `PXOR` on `%xmm0-15`. Compiled with
+`-mavx512f -mavx512vl` it is `VZEROALL` and `KXORW` under gcc 13.3 and 14.2
+and `VXORPS` on `%ymm0-15` under clang 18.1: on none of the three does it
+emit an instruction that names a register above 15.
+
+- **The cure.** `AMA_SIMD_CLEAR_REGS_AVX512()`
+  (`src/c/internal/ama_simd_clear_regs.h`) zeroes all thirty-two registers
+  and is the last statement of the kernel, which does not compile without
+  it. Thirty-two instructions on a permutation of about 570 ns; timed at
+  570-585 ns a call with them and 560-579 without (gcc 13.3, the kernel's
+  own flags, best of fifteen runs of two million, three times each, on the
+  same shared host: inside its spread).
+- **The instrument.** `tests/c/test_stack_scrub.c` already ran 130 entry
+  points on two sets of inputs and compared what each left on the stack. It
+  now zeroes the whole vector and mask register file before each call and
+  stores it after, and a byte that differs between the two inputs fails the
+  row (`tests/c/residue_regfile.h`: `XRSTOR` and `XSAVE` over whichever of
+  `%xmm`, `%ymm`, `%k`, `%zmm0-15` and `%zmm16-31` the operating system
+  enabled, their offsets read from CPUID; on AArch64 `q0-q31`, and `z0-z31`
+  and `p0-p15` where SVE is present). It names no secret. Its summary line
+  says which registers were measured.
+- **PIN, by removal** (gcc 13.3 and clang 18.1): without the statement the
+  twenty-four rows fail; with `%xmm0-15` cleared and not `%xmm16-31`, the
+  same twenty-four; with `%xmm23` alone left out, the same. With only
+  `%xmm16-31` cleared every row passes, so the lower sixteen are cleared
+  twice (here, and by the entry point's exit with the kernel's
+  `VZEROUPPER`) and the header says so.
+- **The harness, by mutation.** Ten defects planted in the measurement
+  itself, one build each: the AVX halves read from another component's
+  offset, the comparison starting eight bytes in or stopping eight bytes
+  short, the reset or the store dropped, `%zmm16-31` or `%k0-7` not copied
+  out, `%zmm16-31` left out of the components asked for, the control loading
+  nothing, and a failing row not counted. Each fails a control, the set-up
+  or the final count. Some passed the first version of the controls, which
+  was strengthened until none did: a different word is planted in each kind
+  of register and looked for at the first and the last position of each.
+
+**`VZEROUPPER` was load-bearing and unstated.** The exit's `PXOR` leaves bits
+128 and up alone, so the upper halves of `%ymm0-15` are cleared only by the
+`VZEROUPPER` a compiler puts before an AVX function's return. That is a
+tuning default: gcc 13.3 and clang 18.1 omit it under `-mtune=knl`, clang
+under `-mtune=btver2` too. With it off for the whole build
+(`-DCMAKE_C_FLAGS=-mno-vzeroupper`) thirty-two entry points returned with
+input-dependent bytes in those halves: Ed25519, Argon2id, FROST, ML-KEM,
+ML-DSA and the hybrid ones. The build pins `-mtune=generic`, so the shipped
+library was not affected (its 636 functions are unchanged by this, below);
+every AVX kernel's flags now carry `-mvzeroupper`, after which the same
+`-mno-vzeroupper` build passes all 130. **PIN:** with the kernels' own flag
+turned to `-mno-vzeroupper`, thirty-four rows fail.
+
+**The native build (`AMA_ENABLE_NATIVE_ARCH`), never measured before.** CI's
+benchmark lane builds it with `AMA_BUILD_TESTS=OFF`. Run on it for the first
+time, on an AVX-512 host:
+
+- **Forty-one entry points left input-dependent bytes in `%zmm16-31`** (gcc
+  13.3): with `-march=native` the general code is compiled with AVX-512 and
+  nothing can clear what the compiler puts there. `CMakeLists.txt` now takes
+  the host's AVX-512 away from the native flags, so that it stays in
+  `src/c/avx512` as in the default build. Which flags do that had to be
+  measured: gcc 13.3 needs `-mno-avx512f`; gcc 14.2 on that host (AVX10.1)
+  answers `-mno-avx512f` with a warning and leaves `__AVX512F__` defined;
+  clang 18.1 leaves it defined silently; both need `-mno-avx10.1` too, which
+  gcc 13.3 rejects. The build compiles each candidate with `-Werror` against
+  `__AVX512F__` and `__AVX10_1__`, uses the first that leaves neither, and
+  does not configure when none does.
+- **`ama_aes_sbox_consttime` kept its input in a frame** (gcc 13.3: 27 bytes
+  kept, 124 input-dependent; gcc 14.2: 35 and 124): with AVX the scan
+  becomes 256-bit code in an aligned frame, and this leaf has no wipe. gcc
+  is told not to vectorise the function where the translation unit has AVX.
+  **PIN** on both gcc versions. clang 18.1 was measured without any
+  directive and keeps nothing, so none was added for it.
+- **clang's bitsliced AES wrote 3,952 bytes under a 2,048-byte wipe** and
+  left 307 uncleared. The AES family's depth is 8,192 now (the header's rule:
+  half as much again, to the next frame function). **PIN.**
+
+After the three, the native build passes all 130 rows, stack and registers,
+on gcc 13.3, gcc 14.2 and clang 18.1, with and without the AVX-512 kernel.
+
+**AArch64: measured, nothing found.** Under QEMU (gcc 13.3): 130 rows with
+`q0-q31` as Cortex-A72, with `z0-z31` and `p0-p15` as `max`, and with the
+SVE2 kernels built at vector lengths of 128, 256 and 512 bits under the
+default selection and under each of `kyber-sve2`, `sha3-sve2` and
+`dilithium-ntt-sve2`. With `AMA_SIMD_CLEAR_REGS` emptied, 58 rows fail, so
+the check sees what that attribute does. A 2,048-bit run did not finish
+inside the time it was given and is not claimed.
+
+**Where CI measures it.** No hosted runner is sure to have AVX-512. The
+`AVX-512 SHA3 4-way KAT` lane already ran the kernel under Intel SDE; it now
+runs the harness there too, under the default selection and pinned to the
+kernel, and requires the line that names `%zmm0-31 and %k0-7`: a run that
+measured less exits 0 and would otherwise pass. Run here under the same SDE
+build (10.13.1): passes; presented with a Haswell (`-hsw`) it fails on that
+line; with the kernel's clearing removed it fails with the twenty-four rows.
+The benchmark lane builds a second tree with the tests and runs the harness
+on its native library. `tests/test_stack_scrub_surface.py` holds the text of
+all of it on hosts that cannot measure (six tests; fifteen mutations of the
+sources, the build files and the workflow, each caught).
+
+**What the default library is now.** gcc 13.3 Release with LTO, before and
+after: of 636 functions, the two AES entry points differ (they call the
+8,192-byte frame function), the 2,048-byte frame function's placement, and
+one static helper has a new name (next paragraph), with the call to it in
+`ama_keccak_f1600_x4_avx2`. `-mvzeroupper` changed no instruction. No
+operation of the instruction-count gate executes either AES entry point.
+
+**A gate this branch had been failing on one compiler.**
+`tools/check_avx_scoping.py` reads a symbol's ISA from its name. This
+branch's plane-by-plane rewrite of the AVX2 Keccak kernel added a static
+helper, `kx4_round`. gcc 13.3 `-O3` keeps it out of line, and there the
+gate reports 225 YMM instructions in a non-kernel symbol, on `480aedd` and
+on this tree alike. The gate runs in one workflow (`dudect.yml`, gcc 15.2),
+where it passed with the old name, and had not been run on a gcc 13 library
+since the helper was added. It is `kx4_round_avx2` now, the remedy the
+gate's own message names, and the gate passes on the gcc 13.3 library. No
+instruction changed.
+
+**What the native build costs.** `benchmark_c_raw` on the AVX-512 host that
+made the measurements above (gcc 13.3, Release, `-march=native`,
+`AMA_ENABLE_AVX512=ON`, one pinned core; `480aedd` against this tree, runs
+alternated, the median of three runs' medians): of 60 operations 39 are
+within 3% and the median change is -0.4%. AES-256-GCM is 8 to 9% slower at
+every size (1 KiB: 0.367 to 0.400 us), the VAES kernel no longer being
+compiled with the host's EVEX forms, and ML-DSA-65's dispatched NTT 7.5%
+slower. The other rows that moved more than 5% moved by less than their own
+run-to-run spread, or from 6 ns to 7. That lane's floors are held to 45%.
+A host without AVX-512 builds what it built before.
+
+**Corrected (section 6.6).** `INVARIANTS.md` said
+`tests/c/test_register_residue.c` held the register rule on `%zmm16-31`; it
+held it for the values it names, and the invariant now says what each test
+measures and what clears what. That test's header records the limit.
+`include/ama_cryptography.h` said the exit clears "%xmm0-15" as if that were
+the vector registers; it is their low 128 bits. The comment on
+`ama_aes_sbox_consttime` said gcc and clang vectorise the scan without
+spilling; true of the baseline and of AArch64, not of gcc with AVX. And the
+benchmark acknowledgement for `src/c/avx512/ama_sha3_x4_avx512.c` said the
+benchmark-regression build never sets `AMA_ENABLE_AVX512`; it does
+(`.github/workflows/ci.yml`), and the package loads that library first.
+
+**Not measured.** The registers of a library cl.exe builds: it has no such
+attribute, no exit of a Windows wheel clears a register, and the register
+check is GNU C (AGENTS.md section 11 carries it). The general registers
+under the two-input rule. `AMA_ENABLE_NATIVE_ARCH` on AArch64, which a cross
+compiler cannot build; CI's benchmark lane will be its first measurement.
+
 ### The ML-KEM Montgomery test said "every input" and sampled; it now runs every one — 2026-12-05
 
 `tests/c/test_kyber_montgomery.c` holds `montgomery_reduce`'s unsigned-residue

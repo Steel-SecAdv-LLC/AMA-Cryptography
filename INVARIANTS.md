@@ -315,15 +315,31 @@ see by chance: no public C entry point returns with a word of its secret in a
 call-clobbered register, where the next lazy-binding trampoline or signal
 frame would save it onto unscrubbed stack.  It runs on x86-64 (`%xmm0-15`,
 `%ymm0-15`, `%zmm16-31`) and on AArch64 (`x0-x18`, `q0-q31`, and `z0-z31`
-where SVE is present).  What holds it: `AMA_API` carries
+where SVE is present), and it searches those registers for words of the
+secrets its rows name.  `tests/c/test_stack_scrub.c` holds the vector
+registers to the same rule without naming a secret: before each of its entry
+points it zeroes the whole vector register file and after it stores it, on
+each of two sets of inputs, and a byte that differs between the two is a
+failure (x86-64: `%zmm0-31` and `%k0-7` through XSAVE, or as much of that as
+the host has; AArch64: `q0-q31`, with `z0-z31` and `p0-p15` where SVE is
+present).  That check was added on 2026-12-05 and found what the search had
+not: with the opt-in AVX-512 Keccak kernel compiled in, twenty-four ML-KEM and
+ML-DSA entry points returned with sponge state in `%zmm16-31`, the search
+passing.  What holds it: `AMA_API` carries
 `zero_call_used_regs("all")` while the library is compiled; the library is
 built with `-fno-optimize-sibling-calls`, because a public function that ends
 in a tail call never runs that clearing (`tests/test_public_exits_clear_registers.py`
-reads every export for one); every AArch64 NEON and SVE2 kernel clears its
-own SIMD registers on return (`AMA_SIMD_CLEAR_REGS`), because the portable
-code there is compiled without SIMD registers and cannot; and no copy goes
-through libc's SIMD `memcpy` (`src/c/internal/ama_string_ops.h`,
-`tests/test_no_libc_string_calls.py`).
+reads every export for one); on x86-64, where that attribute clears the low
+128 bits of `%xmm0-15` and nothing above them, every AVX kernel is compiled
+with `-mvzeroupper`, the AVX-512 kernel clears all thirty-two registers itself
+before it returns (`AMA_SIMD_CLEAR_REGS_AVX512`), and `AMA_ENABLE_NATIVE_ARCH`
+gives the host's AVX-512 to no other translation unit; every AArch64 NEON and
+SVE2 kernel clears its own SIMD registers on return (`AMA_SIMD_CLEAR_REGS`),
+because the portable code there is compiled without SIMD registers and
+cannot; and no copy goes through libc's SIMD `memcpy`
+(`src/c/internal/ama_string_ops.h`, `tests/test_no_libc_string_calls.py`).
+A library cl.exe builds has no such attribute and neither test measures its
+registers.
 
 Nor does one return with any of its secret on the stack it used.  A compiler
 spills registers and hoists round keys into slots the source never named, so

@@ -1857,11 +1857,13 @@ jobs:
         # AMA_ENABLE_AVX512=ON enables the in-house AVX-512 4-way Keccak
         # kernel on x86-64 hosts (gated on runtime CPUID at dispatch
         # init, so a no-op on AArch64).  AMA_ENABLE_NATIVE_ARCH=ON adds
-        # -march=native so the benchmark exercises the host's full
-        # microarchitecture (AES-NI, BMI2, AVX2/AVX-512, NEON Crypto
-        # Extensions as appropriate).  Without these flags the benchmark
-        # numbers reflect the lowest-common-denominator generic C path,
-        # not what users actually run.
+        # -march=native so the benchmark exercises the host's
+        # microarchitecture (AES-NI, BMI2, AVX2, NEON Crypto Extensions
+        # as appropriate) -- less the host's AVX-512, which since
+        # 2026-12-05 CMakeLists.txt takes back out of every translation
+        # unit but the kernel (INVARIANT-6; the step after this one
+        # measures it).  Without these flags the benchmark numbers
+        # reflect the lowest-common-denominator generic C path.
         cmake -B build \
           -DAMA_USE_NATIVE_PQC=ON \
           -DCMAKE_BUILD_TYPE=Release \
@@ -1870,6 +1872,30 @@ jobs:
           -DAMA_ENABLE_AVX512=ON \
           -DAMA_ENABLE_NATIVE_ARCH=ON
         cmake --build build -j$(nproc)
+
+    - name: Hold the native build to the stack and register harness (INVARIANT-6)
+      # AMA_ENABLE_NATIVE_ARCH gives every translation unit the host's ISA, and
+      # until 2026-12-05 nothing measured what such a library leaves behind:
+      # this lane builds it with AMA_BUILD_TESTS=OFF.  Measured that day on an
+      # AVX-512 host, forty-one entry points returned with input-dependent
+      # bytes in %zmm16-31, the S-box scan kept its input in a frame gcc's
+      # 256-bit vectoriser made, and clang's bitsliced AES wrote 1,904 bytes
+      # below its wipe.  CMakeLists.txt, src/c/ama_aes_bitsliced.c and
+      # src/c/internal/ama_stack_wipe.h hold the three corrections; this step
+      # is what holds them on the compiler and the hosts this lane runs on.
+      # A second build tree, so the library the benchmark times is the one
+      # the step above built and nothing else.
+      run: |
+        cmake -B build-harness \
+          -DAMA_USE_NATIVE_PQC=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DAMA_BUILD_TESTS=ON \
+          -DAMA_BUILD_EXAMPLES=OFF \
+          -DAMA_ENABLE_AVX512=ON \
+          -DAMA_ENABLE_NATIVE_ARCH=ON
+        cmake --build build-harness --target test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
+        ./build-harness/bin/test_stack_wipe_coverage
+        ./build-harness/bin/test_stack_scrub
 
     - name: Install dependencies
       run: |
@@ -2107,8 +2133,8 @@ jobs:
       # code no build ships.
       run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAMA_ENABLE_AVX512=ON -DAMA_BUILD_TESTS=ON
 
-    - name: Build AVX-512 KAT test
-      run: cmake --build build --target test_sha3_avx512_kat --parallel
+    - name: Build AVX-512 KAT test and the stack and register harness
+      run: cmake --build build --target test_sha3_avx512_kat test_stack_scrub --parallel
 
     - name: Run AVX-512 KAT under Intel SDE (byte-identity vs scalar + AVX2)
       # -spr = Sapphire Rapids: presents AVX-512F + AVX-512VL and enables the
@@ -2143,6 +2169,50 @@ jobs:
           exit 1
         fi
         echo "AVX-512 KAT executed under Intel SDE and passed: scalar = AVX2 = AVX-512, byte-identical."
+
+    - name: Run the stack and register harness under Intel SDE (INVARIANT-6)
+      # The kernel computes the right bytes (above) and, until 2026-12-05,
+      # returned with the sponge state in %zmm16-31: twenty-four public entry
+      # points left through it with input-dependent data in registers that no
+      # exit cleared, and every test in the tree passed, this lane included.
+      # tests/c/test_stack_scrub.c now stores the whole register file after
+      # each of its entry points, on two inputs, and fails on a byte that
+      # differs.  Here it runs with AVX-512 presented, which no hosted runner
+      # guarantees: once under the default selection, once with the dispatcher
+      # pinned to the kernel (AMA_KAT_SWEEP_REQUIRED=1, so a pin SDE's CPUID
+      # did not honour is a failure and not a skip).
+      #
+      # The summary line names the registers that were stored.  It is required
+      # as written: a run that measured %ymm0-15 or %xmm0-15 only -- SDE no
+      # longer presenting the AVX-512 state, XSAVE not offering it -- exits 0
+      # and would otherwise pass for what this step is here to measure.
+      shell: bash
+      run: |
+        run_harness() {
+          local label="$1" out="$2" rc=0
+          shift 2
+          env "$@" "$SDE" -spr -- ./build/bin/test_stack_scrub | tee "$out" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::test_stack_scrub exited $rc under Intel SDE (${label})"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9]+ entry point\(s\): %zmm0-31 and %k0-7 the same on both inputs$' "$out"; then
+            echo "::error::test_stack_scrub (${label}) did not report %zmm0-31 and %k0-7 measured and the same on both inputs"
+            exit 1
+          fi
+          if ! grep -Eq '^[0-9]+ entry point\(s\): cleared, and input-independent$' "$out"; then
+            echo "::error::test_stack_scrub (${label}) did not report the stack cleared and input-independent"
+            exit 1
+          fi
+        }
+        run_harness "default selection" /tmp/stack_scrub_default.out
+        run_harness "pinned to sha3-avx512x4" /tmp/stack_scrub_avx512.out \
+          AMA_DISPATCH_ONLY=sha3-avx512x4 AMA_DISPATCH_NO_AUTOTUNE=1 AMA_KAT_SWEEP_REQUIRED=1
+        if ! grep -q "AMA_DISPATCH_ONLY='sha3-avx512x4' honoured" /tmp/stack_scrub_avx512.out; then
+          echo "::error::the pinned run did not report the AVX-512 kernel selected"
+          exit 1
+        fi
+        echo "Stack and registers measured under Intel SDE with the AVX-512 kernel selected."
 
   c-consumer:
     name: C consumer (install + link, gcc & clang, shared & static)

@@ -786,3 +786,172 @@ def test_the_wipe_touches_its_frame_from_the_top_before_the_wide_store() -> None
     guard = GUARD_TEST.read_text(encoding="utf-8")
     assert "ama_stack_wipe_frame_196608();" in guard
     assert guard.count("_exit(0);") == 1, "one way to pass: a fault on the guard, region intact"
+
+
+# ---------------------------------------------------------------------------
+# The registers (INVARIANT-6): what the measurement cannot say on a host
+# without the kernel, read from the sources that every host has.
+# ---------------------------------------------------------------------------
+
+ROOT_CMAKE = REPO_ROOT / "CMakeLists.txt"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CLEAR_REGS_HEADER = C_ROOT / "internal" / "ama_simd_clear_regs.h"
+AVX512_DIR = C_ROOT / "avx512"
+REGFILE_HEADER = REPO_ROOT / "tests" / "c" / "residue_regfile.h"
+
+
+def _workflow_step(job: str, name_prefix: str) -> str:
+    """The text of one step of one job of ci.yml, from its name to the next."""
+    text = CI_WORKFLOW.read_text(encoding="utf-8")
+    start = text.index(f"\n  {job}:\n")
+    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
+    body = text[start : start + 1 + following.start()] if following else text[start:]
+    steps = re.split(r"\n    - name: ", body)
+    found = [step for step in steps if step.startswith(name_prefix)]
+    assert len(found) == 1, f"{job}: {len(found)} step(s) named {name_prefix!r}"
+    return found[0]
+
+
+def test_every_avx_kernel_states_vzeroupper() -> None:
+    """The upper halves of ``%ymm0-15`` are cleared by one instruction.
+
+    An entry point's exit clears ``%xmm0-15`` with legacy-SSE moves, which
+    leave bits 128 and up alone.  What clears those is the ``VZEROUPPER`` a
+    compiler puts before the return of a function that used them, and that
+    is a tuning default.  With it off, thirty-two entry points returned with
+    input-dependent bytes there (2026-12-05), so every per-file flag set
+    that enables AVX says it.
+    """
+    text = ROOT_CMAKE.read_text(encoding="utf-8")
+    assert text.count('set(AMA_AVX_KERNEL_FLAGS "-mvzeroupper")') == 1
+    assert len(re.findall(r"set\(AMA_AVX_KERNEL_FLAGS\b", text)) == 1, "set once, to that"
+    flag_sets = re.findall(r'COMPILE_FLAGS\s+"([^"]*)"', text)
+    avx = [flags for flags in flag_sets if re.search(r"-mavx|-mvaes|-mvpclmulqdq", flags)]
+    assert len(avx) >= 3, avx
+    for flags in avx:
+        assert "${AMA_AVX_KERNEL_FLAGS}" in flags, flags
+        assert "-mno-vzeroupper" not in flags, flags
+
+
+def test_an_avx512_kernel_clears_all_thirty_two_registers() -> None:
+    """Nothing but the kernel can clear ``%zmm16-31``.
+
+    ``zero_call_used_regs("all")`` on a translation unit with AVX-512 does
+    not reach them (gcc 13.3: ``VZEROALL``; clang 18.1: ``VXORPS`` on
+    ``%ymm0-15``), and a baseline one cannot name them.  Every source under
+    ``src/c/avx512`` therefore refuses to build without the macro and ends
+    its kernel with it.
+    """
+    header = CLEAR_REGS_HEADER.read_text(encoding="utf-8")
+    macro = re.search(r"#define AMA_SIMD_CLEAR_REGS_AVX512\(\)(.*?)\n\n", header, re.S)
+    assert macro is not None
+    body = macro.group(1)
+    for n in range(32):
+        assert len(re.findall(rf"vpxord? %%xmm{n}, %%xmm{n}, %%xmm{n}\b", body)) == 1, n
+        assert f'"xmm{n}"' in body, f"xmm{n} is not named as clobbered"
+    sources = sorted(AVX512_DIR.glob("*.c"))
+    assert sources, "no AVX-512 kernel found"
+    for path in sources:
+        source = path.read_text(encoding="utf-8")
+        assert '#include "../internal/ama_simd_clear_regs.h"' in source, path.name
+        assert re.search(
+            r"#if !defined\(AMA_SIMD_CLEAR_REGS_AVX512\)\n#error ", source
+        ), f"{path.name} builds without the clearing"
+        kernels = re.findall(r"^void (ama_\w+)\([^;{]*\)\s*\{\n(.*?)\n\}", source, re.M | re.S)
+        real = [(name, text) for name, text in kernels if "abort();" not in text]
+        assert real, path.name
+        for name, text in real:
+            last = text.rstrip().splitlines()[-1].strip()
+            assert last == "AMA_SIMD_CLEAR_REGS_AVX512();", f"{path.name}: {name} ends in {last!r}"
+
+
+def test_the_harness_stores_the_registers_around_every_row() -> None:
+    """One macro makes every row, and it is the macro that measures."""
+    source = HARNESS.read_text(encoding="utf-8")
+    body = re.search(r"#define SCRUB_ROW_BODY\(name, statement\)(.*?)\n#define ", source, re.S)
+    assert body is not None
+    lines = [line.rstrip("\\").strip() for line in body.group(1).splitlines()]
+    at = lines.index("statement;")
+    assert lines[at - 1] == "SCRUB_REGISTERS_RESET();", lines[at - 1]
+    assert lines[at + 1] == "SCRUB_REGISTERS_SNAPSHOT();", lines[at + 1]
+    assert "#define SCRUB_REGISTERS_RESET() REGFILE_RESET()" in source
+    assert "#define SCRUB_REGISTERS_SNAPSHOT() REGFILE_SNAPSHOT()" in source
+    verdict = re.search(r"static void scrub_verdict\(.*?\n\}", source, re.S)
+    assert verdict is not None and "scrub_registers_verdict(name, row);" in verdict.group(0)
+    assert "if (g_reg_rows != g_row) {" in source, "a row that was not judged must not count"
+    regfile = REGFILE_HEADER.read_text(encoding="utf-8")
+    # A host whose CPU has the state and whose register file leaves it out
+    # is a failure of the set-up, not a narrower measurement.
+    assert '__builtin_cpu_supports("avx512f") && !(g_regfile_mask & REGFILE_HI16_ZMM)' in regfile
+
+
+def test_the_avx512_lane_requires_the_registers_it_is_there_for() -> None:
+    """No hosted runner is sure to have AVX-512; Intel SDE presents it.
+
+    The harness exits 0 on a host with less and says what it measured, so
+    the lane requires the line that names ``%zmm0-31``, under the default
+    selection and with the dispatcher pinned to the kernel.
+    """
+    step = _workflow_step("test-avx512", "Run the stack and register harness under Intel SDE")
+    assert '"$SDE" -spr -- ./build/bin/test_stack_scrub' in step
+    assert "shell: bash" in step, "without pipefail the exit status is tee's"
+    assert r"entry point\(s\): %zmm0-31 and %k0-7 the same on both inputs$" in step
+    assert r"entry point\(s\): cleared, and input-independent$" in step
+    pinned = re.search(r'run_harness "pinned to sha3-avx512x4"[^\n]*\\\n([^\n]*)\n', step)
+    assert pinned is not None
+    for assignment in (
+        "AMA_DISPATCH_ONLY=sha3-avx512x4",
+        "AMA_DISPATCH_NO_AUTOTUNE=1",
+        "AMA_KAT_SWEEP_REQUIRED=1",
+    ):
+        assert assignment in pinned.group(1), assignment
+    assert "honoured" in step
+    build = _workflow_step("test-avx512", "Build AVX-512 KAT test")
+    assert "test_stack_scrub" in build
+    configure = _workflow_step("test-avx512", "Configure with AVX-512 enabled")
+    assert "-DCMAKE_BUILD_TYPE=Release" in configure and "-DAMA_ENABLE_AVX512=ON" in configure
+
+
+def test_the_native_build_keeps_avx512_to_its_kernel() -> None:
+    """``-march=native`` must not hand the general code ``%zmm16-31``.
+
+    Forty-one entry points left input-dependent bytes there when it did
+    (2026-12-05).  The flags that take AVX-512 away differ by compiler and
+    one compiler ignores the obvious one, so the build probes for them and
+    refuses to configure when none works; the lane that builds this way runs
+    the harness on what it built.
+    """
+    text = ROOT_CMAKE.read_text(encoding="utf-8")
+    block = re.search(r"\n    if\(AMA_ENABLE_NATIVE_ARCH\)\n(.*?)\n    endif\(\)\n", text, re.S)
+    assert block is not None
+    native = block.group(1)
+    assert "#if defined(__AVX512F__) || defined(__AVX10_1__)" in native
+    assert '"-march=native ${_ama_native_minus} -Werror"' in native, "a warning is a refusal"
+    assert "message(FATAL_ERROR" in native and "if(NOT _ama_native_found)" in native
+    appended = re.findall(
+        r'set\(CMAKE_C_FLAGS_RELEASE "\$\{CMAKE_C_FLAGS_RELEASE\} ([^"]*)"\)', native
+    )
+    assert appended == ["${AMA_NATIVE_ARCH_FLAGS}"], appended
+    assert text.count("-march=native") == native.count("-march=native") + text[
+        : block.start()
+    ].count("-march=native"), "-march=native is given somewhere the probe does not cover"
+    step = _workflow_step(
+        "benchmark-regression", "Hold the native build to the stack and register harness"
+    )
+    assert "-DAMA_ENABLE_NATIVE_ARCH=ON" in step and "-DAMA_BUILD_TESTS=ON" in step
+    assert "-DAMA_ENABLE_AVX512=ON" in step and "-DCMAKE_BUILD_TYPE=Release" in step
+    assert "./build-harness/bin/test_stack_scrub\n" in step + "\n"
+    assert "./build-harness/bin/test_stack_wipe_coverage\n" in step
+
+
+def test_the_sbox_scan_is_not_vectorised_where_gcc_spills_it() -> None:
+    """The one leaf that takes a secret and has no wipe keeps no frame."""
+    source = (C_ROOT / "ama_aes_bitsliced.c").read_text(encoding="utf-8")
+    assert (
+        "#if defined(__AVX__) && defined(__GNUC__) && !defined(__clang__)\n"
+        '__attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))\n'
+        "#endif\n"
+        "uint8_t ama_aes_sbox_consttime(uint8_t x) {"
+    ) in source
+    optimised, unoptimised = depth_columns()
+    assert optimised["AES"] >= 8192 and unoptimised["AES"] >= optimised["AES"]

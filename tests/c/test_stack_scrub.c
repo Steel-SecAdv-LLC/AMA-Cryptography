@@ -112,6 +112,20 @@
  * real frame, and under MSVC's run-time checks, it skips (77), as the other
  * residue probes do.
  *
+ * THE REGISTERS, BY THE SAME RULE.  A frame is not the only place a call
+ * leaves things.  Added 2026-12-05, after the four-way AVX-512 Keccak kernel
+ * was found to return with its state in %zmm16-31 (residue_regfile.h says
+ * what was measured, and why test_register_residue.c could not see it):
+ * every vector and mask register is zeroed just before each row's call and
+ * stored by the instruction after it, and the two passes must leave the
+ * same file.  It is the second half of INPUT-INDEPENDENT, asked of
+ * registers instead of bytes of a frame, and it names no secret either.
+ * Three controls: a callee that returns with a word of its input in a
+ * register of every kind the host has is seen in each; the reset leaves
+ * every one of them zero; and a host that offers a component is held to
+ * having it measured.  x86-64 and AArch64 with GNU C; under cl.exe the rows
+ * are judged on their frames alone, and the output says which it was.
+ *
  * UNDER EVERY KERNEL, NOT ONLY THE DEFAULT ONES.  A depth is a property of
  * the code that ran, and which code runs is the dispatcher's choice.  Until
  * 2026-12-04 this file ran once, under the default selection, and the opt-in
@@ -132,6 +146,7 @@
 #include <string.h>
 
 #include "residue_frame.h"
+#include "residue_regfile.h"
 #include "stack_scrub_build.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -245,6 +260,25 @@ static ama_error_t g_rc;
 static uint8_t g_top[SCRUB_MAX_ROWS][SCRUB_WINDOW_BYTES];
 static uint8_t g_top_now[SCRUB_WINDOW_BYTES];
 
+/* THE REGISTERS (residue_regfile.h).  Not where a row is called through a
+ * function that restores registers after it (RESIDUE_FRAME_VIA_CALLS): that
+ * function would be what is measured. */
+#if defined(RESIDUE_REGFILE) && !defined(RESIDUE_FRAME_VIA_CALLS)
+#define SCRUB_REGISTERS 1
+static uint8_t g_reg[SCRUB_MAX_ROWS][REGFILE_PACKED_BYTES];
+static uint8_t g_reg_now[REGFILE_PACKED_BYTES];
+static unsigned g_reg_rows; /* rows whose registers were the same twice */
+#define SCRUB_REGISTERS_RESET() REGFILE_RESET()
+#define SCRUB_REGISTERS_SNAPSHOT() REGFILE_SNAPSHOT()
+/* Before the stack is poisoned, never between the poison and the call: this
+ * is a call, and its return address would lie below the mark. */
+#define SCRUB_REGISTERS_BLANK() memset(g_regfile_now, 0, sizeof g_regfile_now)
+#else
+#define SCRUB_REGISTERS_RESET() ((void)0)
+#define SCRUB_REGISTERS_SNAPSHOT() ((void)0)
+#define SCRUB_REGISTERS_BLANK() ((void)0)
+#endif
+
 /* THE HEAP MOVES BETWEEN THE PASSES.  An allocator hands a freed block back
  * to the next request of its size, so a call that allocates and frees gets
  * the same address every time it is made, and an address it left in a dead
@@ -347,6 +381,34 @@ static void scrub_print_differences(const uint8_t *first) {
     printf("\n");
 }
 
+#if defined(SCRUB_REGISTERS)
+/* INPUT-INDEPENDENT, the registers: what the row's call left in them on the
+ * first inputs is kept, and what it left on the second is compared with it.
+ * Returns the number of bytes that differ (none on the first pass).  The
+ * rows and the control are judged by this one function. */
+static long scrub_registers_differ(unsigned row) {
+    regfile_pack(g_reg_now);
+    if (g_phase == 0) {
+        memcpy(g_reg[row], g_reg_now, sizeof g_reg_now);
+        return 0;
+    }
+    return regfile_differ(g_reg[row], g_reg_now, 0, regfile_used_bytes());
+}
+
+static void scrub_registers_verdict(const char *name, unsigned row) {
+    long differ = scrub_registers_differ(row);
+
+    if (differ) {
+        printf("FAIL %-36s %ld byte(s) of %s differ between the two inputs\n", name, differ,
+               regfile_description());
+        regfile_print_differences(g_reg[row], g_reg_now);
+        g_failures++;
+    } else if (g_phase == 1) {
+        g_reg_rows++;
+    }
+}
+#endif
+
 /* depth == 0: an entry point that makes no call and keeps no frame to
  * speak of (the constant-time helpers); it must simply write nothing. */
 static void scrub_verdict(const char *name, size_t depth) {
@@ -360,6 +422,9 @@ static void scrub_verdict(const char *name, size_t depth) {
         g_failures++;
         return;
     }
+#if defined(SCRUB_REGISTERS)
+    scrub_registers_verdict(name, row);
+#endif
     cleared = s.stray == 0;
     if (depth == 0 && !scrub_library_is_optimised) {
         /* THE LEAF HELPERS IN AN UNOPTIMISED BUILD, above. */
@@ -441,7 +506,9 @@ static void pattern(uint8_t *p, size_t n, unsigned seed) {
         RESIDUE_KEEP_LIVE(gap);                                  \
         RESIDUE_STACK_POINTER(g_mark);                           \
         SCRUB_NORMALISE_REGISTERS();                             \
+        SCRUB_REGISTERS_RESET();                                 \
         statement;                                               \
+        SCRUB_REGISTERS_SNAPSHOT();                              \
         RESIDUE_KEEP_LIVE(gap);                                  \
     }
 #define SCRUB_ROW_RUN(name, depth, prep)                         \
@@ -451,6 +518,7 @@ static void pattern(uint8_t *p, size_t n, unsigned seed) {
             SCRUB_ROW_CALL(row_##name);                          \
         }                                                        \
         prep;                                                    \
+        SCRUB_REGISTERS_BLANK();                                 \
         scrub_poison();                                          \
         SCRUB_ROW_CALL(row_##name);                              \
         scrub_verdict(#name, (depth));                           \
@@ -816,6 +884,22 @@ RESIDUE_NOINLINE static void control_keeps_address(void) {
 }
 SCRUB_ROW_BODY(control_address, control_keeps_address())
 
+#if defined(SCRUB_REGISTERS)
+/* CONTROL (INPUT-INDEPENDENT, the registers): a row that ends with a word
+ * of its input in registers; which ones is the caller's to choose
+ * (residue_regfile.h, REGFILE_CONTROL_LEAVE). */
+SCRUB_ROW_BODY(control_registers, REGFILE_CONTROL_LEAVE(g_key))
+
+/* CONTROL (the reset): the same registers loaded, and then the reset a row
+ * makes before its call.  What is stored must be zero in every register. */
+RESIDUE_NOINLINE static void control_registers_reset(void) {
+    REGFILE_CONTROL_LEAVE(g_key);
+    SCRUB_REGISTERS_RESET();
+    SCRUB_REGISTERS_SNAPSHOT();
+}
+
+#endif
+
 #if defined(_WIN32)
 /* CONTROL (INPUT-INDEPENDENT, the home area): a callee that returns with a
  * word of its input in its home area, which is above the mark, in the
@@ -1008,6 +1092,15 @@ int main(void) {
 #endif
 
     printf("library flags: %s\n", scrub_library_is_optimised ? "optimised" : "not optimised");
+#if defined(SCRUB_REGISTERS)
+    if (regfile_set_up()) {
+        return 1;
+    }
+    printf("registers: %s, zeroed before each call and stored after it\n",
+           regfile_description());
+#else
+    printf("registers: not measured on this target\n");
+#endif
 
 #if defined(RESIDUE_FRAME_VIA_CALLS)
     /* CONTROL (the registers): what SCRUB_ROW_CALL is, held to what it is
@@ -1074,6 +1167,55 @@ int main(void) {
     }
     printf("ok   control: a word of the input left in a frame is seen (%ld byte(s) differ)\n",
            differ);
+#if defined(SCRUB_REGISTERS)
+    /* CONTROL (INPUT-INDEPENDENT, the registers): a row that leaves a word
+     * of its input in them, run on both inputs and judged as every row is.
+     * Three times: in every kind of register the host has, where each word
+     * must be in the place its kind is read from; then in the first eight
+     * bytes the comparison reads and nowhere else; then in the last eight. */
+    {
+        static const uint8_t zero[REGFILE_PACKED_BYTES];
+        static const char *const parts[3] = { "every kind", "the first bytes compared",
+                                              "the last bytes compared" };
+        long left;
+
+        for (g_regfile_control_part = 0; g_regfile_control_part < 3; g_regfile_control_part++) {
+            int every = g_regfile_control_part == REGFILE_CONTROL_EVERY_KIND;
+            int missing = 0;
+
+            for (g_phase = 0; g_phase < 2; g_phase++) {
+                pattern(g_key, sizeof g_key, 1);
+                SCRUB_REGISTERS_BLANK();
+                SCRUB_ROW_CALL(row_control_registers);
+                differ = scrub_registers_differ(0);
+                if (every) {
+                    missing += regfile_control_missing(g_reg_now, g_key);
+                }
+            }
+            g_phase = 1;
+            if (missing || differ == 0 || (!every && differ > REGFILE_CONTROL_PART_BYTES)) {
+                printf("FAIL control: a word of the input left in a register (%s) is not seen "
+                       "as it was left (%d place(s) misread, %ld byte(s) differ)\n",
+                       parts[g_regfile_control_part], missing, differ);
+                return 1;
+            }
+            printf("ok   control: a word of the input left in a register is seen: %s "
+                   "(%ld byte(s) differ)\n",
+                   parts[g_regfile_control_part], differ);
+        }
+        g_regfile_control_part = REGFILE_CONTROL_EVERY_KIND;
+        SCRUB_REGISTERS_BLANK();
+        control_registers_reset();
+        regfile_pack(g_reg_now);
+        left = regfile_differ(zero, g_reg_now, 0, REGFILE_PACKED_BYTES);
+        if (left) {
+            printf("FAIL control: the reset leaves %ld byte(s) of the registers set\n", left);
+            regfile_print_differences(zero, g_reg_now);
+            return 1;
+        }
+        printf("ok   control: the reset before each call leaves every register zero\n");
+    }
+#endif
 #if defined(_WIN32)
     /* CONTROL (INPUT-INDEPENDENT, the home area).  Only the bytes above the
      * mark may differ, or the control shows something other than what it is
@@ -1152,6 +1294,16 @@ int main(void) {
         printf("; %u leaf helper(s) not judged in an unoptimised library", g_unjudged);
     }
     printf("\n");
+#if defined(SCRUB_REGISTERS)
+    /* Every row, or the count above is of something else. */
+    if (g_reg_rows != g_row) {
+        printf("FAIL %u of %u entry point(s) left the same registers on both inputs\n",
+               g_reg_rows, g_row);
+        return 1;
+    }
+    printf("%u entry point(s): %s the same on both inputs\n", g_reg_rows,
+           regfile_description());
+#endif
     return 0;
 }
 #endif

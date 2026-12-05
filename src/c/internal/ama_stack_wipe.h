@@ -75,7 +75,7 @@
  *   ASCON              303      1,024       379      2,048
  *   HYBRID             166      2,048       310      2,048
  *   SHA256             855      2,048     5,055     16,384
- *   AES              1,007      2,048       504      2,048
+ *   AES              3,952      8,192       504      8,192
  *   HMAC_SHA256      1,111      2,048     5,407     16,384
  *   SHA3             1,175      2,048     1,475      8,192
  *   AEAD             1,487      4,096     6,284     16,384
@@ -94,6 +94,14 @@
  *   ML_KEM          37,727     45,056    34,692     45,056
  *   ML_DSA_KEYGEN   65,471     77,824    63,988     77,824
  *   ML_DSA_SIGN    154,479    176,128   151,092    176,128
+ *
+ * AES is the other row with a figure from outside those builds.  None of
+ * them gave the bitsliced code AVX; AMA_ENABLE_NATIVE_ARCH does, and that
+ * build had never been under the measurement.  The first time it was
+ * (2026-12-05, clang 18.1 -O3 -march=native without the host's AVX-512),
+ * ama_aes256_encrypt_block_consttime() wrote 3,952 bytes under a depth of
+ * 2,048 and left 307 of them uncleared.  The optimised figure is that one;
+ * over the seventeen builds the family used 1,007.
  *
  * X25519_BATCH is ama_x25519_scalarmult_batch() alone, and is the one row
  * not measured over those builds.  Until 2026-12-04 the entry point shared
@@ -207,7 +215,7 @@
 #define AMA_SCRUB_ASCON_BYTES 1024
 #define AMA_SCRUB_HYBRID_BYTES 2048
 #define AMA_SCRUB_SHA256_BYTES 2048
-#define AMA_SCRUB_AES_BYTES 2048
+#define AMA_SCRUB_AES_BYTES 8192
 #define AMA_SCRUB_HMAC_SHA256_BYTES 2048
 #define AMA_SCRUB_SHA3_BYTES 2048
 #define AMA_SCRUB_AEAD_BYTES 4096
@@ -231,7 +239,7 @@
 #define AMA_SCRUB_ASCON_BYTES 2048
 #define AMA_SCRUB_HYBRID_BYTES 2048
 #define AMA_SCRUB_SHA256_BYTES 16384
-#define AMA_SCRUB_AES_BYTES 2048
+#define AMA_SCRUB_AES_BYTES 8192
 #define AMA_SCRUB_HMAC_SHA256_BYTES 16384
 #define AMA_SCRUB_SHA3_BYTES 8192
 #define AMA_SCRUB_AEAD_BYTES 16384

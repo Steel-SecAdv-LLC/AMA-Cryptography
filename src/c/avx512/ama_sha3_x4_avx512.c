@@ -55,6 +55,13 @@
 
 #include <immintrin.h>
 #include "../internal/ama_ct_barrier.h"
+#include "../internal/ama_simd_clear_regs.h"
+
+/* The clearing below is not optional (INVARIANT-6): a compiler this kernel
+ * cannot clear its registers under does not build it. */
+#if !defined(AMA_SIMD_CLEAR_REGS_AVX512)
+#error "ama_sha3_x4_avx512.c needs AMA_SIMD_CLEAR_REGS_AVX512 (GCC or Clang, -mavx512f -mavx512vl)"
+#endif
 
 /* ============================================================================
  * Keccak-f[1600] round constants (FIPS 202 §3.2.5)
@@ -219,6 +226,15 @@ void ama_keccak_f1600_x4_avx512(uint64_t states[4][25]) {
         states[2][i] = ama_ct_value_barrier_u64((uint64_t)_mm_cvtsi128_si64(hi));
         states[3][i] = ama_ct_value_barrier_u64((uint64_t)_mm_extract_epi64(hi, 1));
     }
+
+    /* The last statement.  S, B and the theta columns are fifty 256-bit
+     * values and the compiler keeps them in %ymm0-31; sixteen of those no
+     * public epilogue and no VZEROUPPER can clear.  Before this line was
+     * here twenty-four ML-KEM, ML-DSA and hybrid entry points returned with
+     * Keccak state in %zmm16-31 (src/c/internal/ama_simd_clear_regs.h has
+     * the measurement, tests/c/test_stack_scrub.c the rows that fail
+     * without it). */
+    AMA_SIMD_CLEAR_REGS_AVX512();
 }
 
 #else  /* !(__AVX512F__ && __AVX512VL__) */
