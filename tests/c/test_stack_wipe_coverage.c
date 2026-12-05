@@ -50,6 +50,13 @@
  *     9.0): the 32 bytes its caller's convention reserves above each return
  *     address, inside its own frame, unwritten (COVERED, and THE HOME AREA
  *     below).
+ * And once the routine was thought finished, on the first build of it this
+ * file had not been run on (2026-12-05, cl.exe 19.52 /O2, where the wipe
+ * was C): all thirteen verdicts.  Sixteen bytes directly under the stack
+ * pointer unwritten at 1,024 and 2,048 (COVERED), a stack probe's return
+ * address and saved %r11 in their place from 4,096 up, and a return address
+ * 72 bytes under every depth (NOTHING OF ITS OWN).  That wipe is assembly
+ * now (src/c/ama_stack_wipe_win64.asm).
  *
  * WHERE IT READS FROM.  The calling frame's stack pointer, taken in that
  * frame (residue_frame.h).  Until 2026-11-10 it was the address of a local
@@ -71,6 +78,10 @@
  * inline assembly on x64; what this file needs of the machine is a function
  * there (residue_frame.h, WITHOUT INLINE ASSEMBLY).  Elsewhere it skips
  * (77).
+ *
+ * THE KEPT REGISTERS, where the wipe is the library's own assembly: each
+ * routine returns with every register the convention keeps as it was
+ * (kept_check, below).
  *
  * A FAILING ROW SHOWS ITS BYTES.  The top of the region after each of the
  * two wipes, one character a byte, and the neighbourhood of the lowest byte
@@ -183,13 +194,21 @@ __asm__("\t.text\n"
 #endif
 
 /* The four words of this function's home area, after a callee has written
- * the pattern there and, if asked, the statement under test has run. */
+ * the pattern there and, if asked, the statement under test has run.
+ *
+ * The read is not this function's last act.  As its last statement cl.exe
+ * made the call a jump (2026-12-05, 19.52 /O2): the helper then ran on this
+ * function's caller's stack pointer and read that frame's home area, and
+ * the control saw none of the four words the first helper had written.  A
+ * volatile store after the call is a thing the call cannot be merged with. */
+static volatile int g_home_read;
 RESIDUE_NOINLINE static void home_words(int wipe, uint64_t seen[4]) {
     residue_home_poison();
     if (wipe) {
         AMA_STACK_WIPE_BELOW(1024);
     }
     residue_home_read(seen);
+    g_home_read = 1;
 }
 
 /* Zero after a wipe, all four: a word that is no longer the pattern and not
@@ -209,6 +228,38 @@ static int home_check(void) {
     ok = poisoned == 4 && kept == 0;
     printf("%s the home area: %d of 4 word(s) not zero after a wipe (%d of 4 written, the control)\n",
            ok ? "ok  " : "FAIL", kept, poisoned);
+    return ok ? 0 : 1;
+}
+#endif
+
+#if defined(RESIDUE_FRAME_VIA_CALLS)
+/* THE KEPT REGISTERS.  Where the wipe is assembly of the library's own
+ * (cl.exe on x64, src/c/ama_stack_wipe_win64.asm) no compiler holds it to
+ * the calling convention, and it borrows %rdi, which the convention keeps,
+ * parking it in its home area meanwhile.  Each routine is called with every
+ * kept register holding a value; each must come back holding it, and the
+ * routine's home area must come back zero.  home_check() above cannot see
+ * the second: called from C, %rdi may well hold zero.  The routines
+ * themselves, not a C function around them: a C caller that used the
+ * register would save and restore it, and hide the loss. */
+static int kept_check(void) {
+    uint64_t lost = 0, left = 0, home = 0;
+    int routines = 0, ok;
+
+#if defined(AMA_STACK_WIPE_IS_ASSEMBLED)
+#define WIPE_KEPT_AFTER(bytes)                                       \
+    lost |= residue_kept_after(ama_stack_wipe_frame_##bytes, &home); \
+    left |= home;                                                    \
+    routines++;
+    WIPE_DEPTHS(WIPE_KEPT_AFTER)
+#endif
+    lost |= residue_kept_after(ama_secure_stack_wipe, &home);
+    left |= home;
+    routines++;
+    ok = lost == 0 && left == 0;
+    printf("%s the kept registers: %d wipe routine(s) return with every one as it was "
+           "(difference %016llx) and a zero home area (%016llx)\n",
+           ok ? "ok  " : "FAIL", routines, (unsigned long long)lost, (unsigned long long)left);
     return ok ? 0 : 1;
 }
 #endif
@@ -332,6 +383,9 @@ int main(void) {
                            site_exported);
 #if defined(_WIN32)
     failures += home_check();
+#endif
+#if defined(RESIDUE_FRAME_VIA_CALLS)
+    failures += kept_check();
 #endif
     free(g_first);
     free(g_second);

@@ -139,6 +139,7 @@ uintptr_t residue_stack_pointer(void);
 void residue_call_normalised(void (*row)(void));
 uint64_t residue_kept_registers(void);
 uint64_t residue_normalised_selftest(uint64_t (*leaf)(void), uint64_t *unrestored);
+uint64_t residue_kept_after(void (*routine)(void), uint64_t *home);
 void residue_home_poison(void);
 void residue_home_read(uint64_t out[4]);
 void residue_home_keep(uint64_t word);

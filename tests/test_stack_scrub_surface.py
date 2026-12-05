@@ -54,6 +54,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 C_ROOT = REPO_ROOT / "src" / "c"
 WIPE_HEADER = C_ROOT / "internal" / "ama_stack_wipe.h"
 CONSTTIME = C_ROOT / "ama_consttime.c"
+#: The wipe of a cl.exe x64 build, which takes none of it from ``CONSTTIME``.
+WIPE_MASM = C_ROOT / "ama_stack_wipe_win64.asm"
 PUBLIC_HEADER = REPO_ROOT / "include" / "ama_cryptography.h"
 EXPORT_MAP = REPO_ROOT / "cmake" / "ama_exports.map"
 INNER_HEADER = C_ROOT / "internal" / "ama_scrubbed_inner.h"
@@ -402,6 +404,96 @@ def test_every_depth_has_exactly_one_frame_function() -> None:
     assert declared == defined == localised == depths
     assert [int(d) for d in re.findall(r"X\((\d+)\)", measured.group(1))] == depths
     assert all(depth % 64 == 0 for depth in depths)
+    assert assembled_wipe() == (depths, int(exported.group(1)))
+
+
+def assembled_wipe(text: str | None = None) -> tuple[list[int], int]:
+    """The frame functions ``WIPE_MASM`` defines, and its exported wipe's depth.
+
+    A cl.exe x64 library takes its wipe from that file and nothing from
+    ``ama_consttime.c``, so the list there is a second one and the public
+    depth is written there a second time.  A depth missing from it does not
+    link on that compiler alone; a depth that differs there links, and clears
+    the wrong amount.
+    """
+    if text is None:
+        text = WIPE_MASM.read_text(encoding="utf-8")
+    frames = [int(d) for d in re.findall(r"^AMA_STACK_WIPE_FRAME (\d+)$", text, re.M)]
+    public = re.findall(r"^AMA_STACK_WIPE_BODY ama_secure_stack_wipe, (\d+)$", text, re.M)
+    assert len(public) == 1, "one exported wipe, at one depth"
+    # Each macro is one routine: the name it is given, and the depth it clears.
+    assert "AMA_STACK_WIPE_BODY ama_stack_wipe_frame_&depth, depth" in text
+    assert "lea     rdx, [rsp - depth]" in text and "mov     ecx, depth / 8" in text
+    return frames, int(public[0])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("AMA_STACK_WIPE_FRAME 24576\n", ""),
+        (
+            "AMA_STACK_WIPE_FRAME 24576\n",
+            "AMA_STACK_WIPE_FRAME 24576\nAMA_STACK_WIPE_FRAME 32768\n",
+        ),
+        ("ama_secure_stack_wipe, 4096", "ama_secure_stack_wipe, 2048"),
+        ("mov     ecx, depth / 8", "mov     ecx, depth / 16"),
+    ],
+)
+def test_the_assembled_list_is_held_to_the_headers(old: str, new: str) -> None:
+    """A frame dropped from, added to, or resized in the cl.exe wipe is seen."""
+    optimised, unoptimised = depth_columns()
+    depths = sorted({*optimised.values(), *unoptimised.values(), 4096})
+    text = WIPE_MASM.read_text(encoding="utf-8")
+    assert assembled_wipe(text) == (depths, 4096)
+    assert text.count(old) == 1, f"mutation anchor drifted: {old!r}"
+    try:
+        mutated = assembled_wipe(text.replace(old, new))
+    except AssertionError:
+        return
+    assert mutated != (depths, 4096)
+
+
+def test_the_build_and_the_header_select_the_assembled_wipe_alike() -> None:
+    """CMake adds the assembly for exactly the compiler the header leaves to it.
+
+    The header drops the C frame functions and the cap for cl.exe on x64
+    (not clang-cl, not ARM64EC); ``CMakeLists.txt`` adds the assembly, and
+    the export of the one public routine in it, under the same conditions.
+    Either side alone is a link error on that compiler, which no Linux lane
+    would see, so the two are read together here.
+    """
+    header = WIPE_HEADER.read_text(encoding="utf-8")
+    assert (
+        "#if !defined(AMA_STACK_WIPE_IS_ASSEMBLED) && defined(_MSC_VER) && defined(_M_X64) \\\n"
+        "    && !defined(_M_ARM64EC) && !defined(__clang__)\n"
+        "#  define AMA_STACK_WIPE_IS_ASSEMBLED 1\n"
+    ) in header
+    cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert (
+        'if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID '
+        'STREQUAL "x64")\n'
+        "    enable_language(ASM_MASM)\n"
+        "    add_library(ama_stack_wipe_win64 OBJECT src/c/ama_stack_wipe_win64.asm)\n"
+        "    list(APPEND AMA_SOURCES $<TARGET_OBJECTS:ama_stack_wipe_win64>)\n"
+        "    set(AMA_STACK_WIPE_WIN64_MASM ON)\n"
+    ) in cmake
+    assert (
+        "    if(AMA_STACK_WIPE_WIN64_MASM)\n"
+        in cmake.split(
+            "target_compile_definitions(ama_cryptography_shared PRIVATE AMA_BUILDING_SHARED)"
+        )[1][:40]
+    )
+    assert (
+        'target_link_options(ama_cryptography_shared PRIVATE "/EXPORT:ama_secure_stack_wipe")'
+        in cmake
+    )
+    consttime = CONSTTIME.read_text(encoding="utf-8")
+    assembled, _, compiled = consttime.partition("#if defined(AMA_STACK_WIPE_IS_ASSEMBLED)\n")
+    assert compiled, "ama_consttime.c no longer steps aside for the assembled wipe"
+    body, closed, rest = compiled.partition("#endif /* AMA_STACK_WIPE_IS_ASSEMBLED */\n")
+    assert closed and "AMA_API void ama_secure_stack_wipe(void) {" in body
+    assert "AMA_STACK_WIPE_FRAME(1024)" in body and "ama_stack_wipe_cap" in body
+    assert "ama_stack_wipe_frame" not in assembled and "ama_stack_wipe_frame" not in rest
 
 
 def test_every_export_is_classified_once(exports: frozenset[str]) -> None:

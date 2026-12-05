@@ -1075,6 +1075,34 @@ else()
         "             target host (`ama_aes_gcm_active_backend()`).")
 endif()
 
+# The stack wipe of a cl.exe x64 build is assembly (INVARIANT-6).
+#
+# A wipe has to write every byte of its depth and leave nothing of its own
+# under it.  cl.exe lays out a C function's frame itself and has no inline
+# assembly on x64 to write it with; the C form was measured on 2026-12-05
+# (the first stack test ever run on a library cl.exe built) leaving a return
+# address 72 bytes under every depth and sixteen unwritten bytes at the top.
+# src/c/ama_stack_wipe_win64.asm has the routines and the measurement;
+# src/c/internal/ama_stack_wipe.h selects them by the same three conditions
+# as here, so a build that satisfies one side and not the other stops at the
+# link with the frame functions undefined, or defined twice.  clang-cl has
+# GNU C inline assembly and takes the C form; ARM64EC reports its own
+# architecture ID and is not x64 here.
+#
+# An object library of its own, whose object every library target then
+# takes: a target's compile definitions go to every language in it, and the
+# library targets carry one whose value is a quoted string
+# (AMA_INTEGRITY_TRUST_ANCHOR_PUBKEY_HEX), written for cl.exe's command line.
+# The assembler is handed none of them.
+set(AMA_STACK_WIPE_WIN64_MASM OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    enable_language(ASM_MASM)
+    add_library(ama_stack_wipe_win64 OBJECT src/c/ama_stack_wipe_win64.asm)
+    list(APPEND AMA_SOURCES $<TARGET_OBJECTS:ama_stack_wipe_win64>)
+    set(AMA_STACK_WIPE_WIN64_MASM ON)
+    message(STATUS "Stack wipe: assembled (ml64), src/c/ama_stack_wipe_win64.asm")
+endif()
+
 # Threading: ama_cpuid.c uses pthread_once (POSIX) or InitOnceExecuteOnce
 # (Windows) for thread-safe one-time initialization (INVARIANT-15).
 # CMake's Threads package resolves to -lpthread on Linux, nothing extra on
@@ -1186,6 +1214,13 @@ if(AMA_BUILD_SHARED)
         POSITION_INDEPENDENT_CODE ON
     )
     target_compile_definitions(ama_cryptography_shared PRIVATE AMA_BUILDING_SHARED)
+    if(AMA_STACK_WIPE_WIN64_MASM)
+        # ama_secure_stack_wipe() is defined in assembly on this build, and
+        # __declspec(dllexport) exports only what a C translation unit
+        # defines.  It is the one export stated to the linker by name; the
+        # c-library-msvc job reads the DLL's export table back.
+        target_link_options(ama_cryptography_shared PRIVATE "/EXPORT:ama_secure_stack_wipe")
+    endif()
 
     if(AMA_USE_NATIVE_PQC)
         target_compile_definitions(ama_cryptography_shared PRIVATE AMA_USE_NATIVE_PQC)

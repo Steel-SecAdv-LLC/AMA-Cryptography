@@ -418,7 +418,7 @@ if(AMA_RESIDUE_WIN64_MASM)
 endif()
 # The same wipe on a stack too small for it: it faults on the guard page and
 # has written nothing beyond it (test_stack_wipe_guard.c).  Linux, x86-64 and
-# AArch64; every other target skips (77).
+# AArch64, and Windows x64; every other target skips (77).
 add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c ama_cryptography_test)
 find_package(Threads REQUIRED)
 target_link_libraries(test_stack_wipe_guard Threads::Threads)

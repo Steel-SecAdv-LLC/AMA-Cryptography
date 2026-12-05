@@ -42,8 +42,28 @@
  * property of every large frame on that target and nothing the wipe can
  * mend, so the guard here is 64 KiB there, or a page if a page is larger.
  *
+ * WINDOWS x64 is a second measurement, of the same property by the means
+ * that system has.  A thread's stack there is its own reservation, grown a
+ * page at a time by a guard page the kernel moves down, and what lies below
+ * the reservation is not this file's to arrange.  So a thread goes down its
+ * stack until less is left than the deepest wipe clears and calls it from
+ * there, and a vectored handler requires the fault to be the system's stack
+ * overflow, at an address inside that thread's stack.  (Going down, not a
+ * short reservation: Wine gives no thread less than a megabyte, whatever is
+ * asked for.)  A wide store begun at the frame's
+ * lowest byte faults too, or does not: that byte is below the whole
+ * reservation, in whatever is mapped there, and what is raised for it, if
+ * anything, is an access violation at an address outside the stack.  What
+ * holds it is the same pair: a compiler's probe of the frame (MinGW's
+ * ___chkstk_ms), or the wipe's own top-down pass, which is all there is
+ * where the wipe is assembly and has no compiler (cl.exe,
+ * src/c/ama_stack_wipe_win64.asm).  The fault is taken with the stack
+ * pointer still where the caller left it, since neither moves it before it
+ * has probed, so the handler has what was left of the stack to run on.
+ *
  * WHERE IT RUNS.  Linux, x86-64 and AArch64, GNU C, uninstrumented: the two
- * targets whose wipe is the assembly form.  Elsewhere it skips (77).
+ * targets whose wipe is the inline-assembly form.  Windows x64, built by
+ * MinGW (under Wine) and by cl.exe.  Elsewhere it skips (77).
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -53,10 +73,109 @@
 
 #include "residue_frame.h"
 
-#if !defined(__linux__) || !(defined(__GNUC__) || defined(__clang__)) || AMA_PROBE_IS_INSTRUMENTED || \
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && !AMA_PROBE_IS_INSTRUMENTED
+
+#include <stdint.h>
+#include <windows.h>
+
+/* The deepest frame function there is, called with half its depth left. */
+#define GUARD_WIPE_BYTES 196608u
+#define GUARD_STACK_BYTES (256u * 1024u)
+#define GUARD_LEFT_BYTES (96u * 1024u)
+
+void ama_stack_wipe_frame_196608(void);
+
+static DWORD g_thread_id;
+static ULONG_PTR g_stack_low, g_stack_high, g_left;
+static volatile LONG g_faulted, g_returned;
+static DWORD g_code;
+static ULONG_PTR g_at;
+
+/* Runs on the faulting thread, which then ends here: the wipe is never
+ * resumed.  Both kinds of fault carry the address as their second
+ * parameter. */
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *info) {
+    const EXCEPTION_RECORD *record = info->ExceptionRecord;
+
+    if (GetCurrentThreadId() != g_thread_id) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    g_code = record->ExceptionCode;
+    g_at = record->NumberParameters >= 2 ? record->ExceptionInformation[1] : 0;
+    g_faulted = 1;
+    ExitThread(0);
+}
+
+/* A page of stack a level, each touched, as a call chain would use it; the
+ * store after the call keeps every level a frame of its own. */
+RESIDUE_NOINLINE static void descend_and_wipe(void) {
+    volatile unsigned char page[4096];
+    ULONG_PTR here = (ULONG_PTR)(const volatile void *)page;
+
+    page[0] = 1;
+    if (here - g_stack_low > GUARD_LEFT_BYTES) {
+        descend_and_wipe();
+    } else {
+        g_left = here - g_stack_low;
+        ama_stack_wipe_frame_196608();
+        g_returned = 1;
+    }
+    page[1] = 2;
+}
+
+static DWORD WINAPI short_stack_caller(LPVOID unused) {
+    (void)unused;
+    GetCurrentThreadStackLimits(&g_stack_low, &g_stack_high);
+    g_thread_id = GetCurrentThreadId();
+    descend_and_wipe();
+    return 0;
+}
+
+int main(void) {
+    HANDLE thread;
+
+    if (AddVectoredExceptionHandler(1, on_fault) == NULL) {
+        printf("FAIL set-up: AddVectoredExceptionHandler\n");
+        return 1;
+    }
+    thread = CreateThread(NULL, GUARD_STACK_BYTES, short_stack_caller, NULL,
+                          STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread == NULL) {
+        printf("FAIL set-up: a thread on the short stack\n");
+        return 1;
+    }
+    (void)WaitForSingleObject(thread, INFINITE);
+    (void)CloseHandle(thread);
+    if (g_left == 0 || g_left >= GUARD_WIPE_BYTES) {
+        printf("FAIL set-up: the wipe was called with %lu bytes of stack left, not fewer than %u\n",
+               (unsigned long)g_left, GUARD_WIPE_BYTES);
+        return 1;
+    }
+    if (g_returned) {
+        printf("FAIL the wipe returned: a %u-byte frame fitted a stack with %lu bytes left\n",
+               GUARD_WIPE_BYTES, (unsigned long)g_left);
+        return 1;
+    }
+    if (!g_faulted) {
+        printf("FAIL the thread ended without the wipe returning and without a fault\n");
+        return 1;
+    }
+    if (g_code != (DWORD)EXCEPTION_STACK_OVERFLOW || g_at < g_stack_low || g_at >= g_stack_high) {
+        printf("FAIL the fault was not a stack overflow inside the thread's stack: code %08lx "
+               "at %p, stack %p..%p\n",
+               (unsigned long)g_code, (void *)g_at, (void *)g_stack_low, (void *)g_stack_high);
+        return 1;
+    }
+    printf("ok   the wipe overflowed the stack on its guard: code %08lx, %lu bytes above the "
+           "stack's lowest, called with %lu left\n",
+           (unsigned long)g_code, (unsigned long)(g_at - g_stack_low), (unsigned long)g_left);
+    return 0;
+}
+
+#elif !defined(__linux__) || !(defined(__GNUC__) || defined(__clang__)) || AMA_PROBE_IS_INSTRUMENTED || \
     !((defined(__x86_64__) && !defined(__ILP32__)) || (defined(__aarch64__) && !defined(__ILP32__)))
 int main(void) {
-    printf("SKIP: Linux on x86-64 or AArch64, GNU C, uninstrumented, only\n");
+    printf("SKIP: Linux on x86-64 or AArch64 with GNU C, or Windows x64, uninstrumented, only\n");
     return 77;
 }
 #else

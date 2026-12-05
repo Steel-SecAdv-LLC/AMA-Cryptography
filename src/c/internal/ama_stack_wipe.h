@@ -164,14 +164,16 @@
  * every export in one of these places and fails on one that is in none.
  *
  * WHERE THIS IS MEASURED.  Linux on x86-64 and AArch64, macOS on arm64, and
- * Windows x64 built with a GNU compiler, which CI runs under Wine
- * (ci-build-test.yml).  The depths were measured on the first two; the macOS
- * and Windows builds are held to them by the same two tests.  MSVC, which
- * builds the Windows wheels, takes the same code and is measured by nothing:
- * the stack tests need GNU C inline assembly, which MSVC does not have on
- * x64.  What is known of that build is what its convention shares with
- * MinGW's and is handled the same way (src/c/ama_consttime.c,
- * ama_stack_wipe_cap); what it does with it is not.
+ * Windows x64 built with a GNU compiler, which CI runs under Wine, and with
+ * cl.exe, which builds the Windows wheels (ci-build-test.yml).  The depths
+ * were measured on the first two; the macOS and Windows builds are held to
+ * them by the same two tests.  Until 2026-12-05 this paragraph said the
+ * cl.exe build was measured by nothing and shared MinGW's handling of the
+ * convention; the first run on it failed every verdict of
+ * test_stack_wipe_coverage.c, and its wipe is no longer the same code
+ * (below, AMA_STACK_WIPE_IS_ASSEMBLED).  MSVC for any other target (ARM64,
+ * 32-bit x86, an unoptimised build with run-time checks) is still measured
+ * by nothing.
  */
 #ifndef AMA_STACK_WIPE_H
 #define AMA_STACK_WIPE_H
@@ -255,11 +257,28 @@
  * holds the two equal at compile time. */
 #define AMA_SCRUB_EXPORTED_WIPE_BYTES 4096
 
+/* cl.exe for x64 builds none of the wipe from C: a C function's frame is
+ * laid out by the compiler, x64 has no inline assembly to write it with, and
+ * the C that stood here was measured leaving stack unwritten above the depth
+ * and a return address below it.  The frame functions are assembly there
+ * (src/c/ama_stack_wipe_win64.asm, which has the measurement), and
+ * CMakeLists.txt adds that file for exactly the compilers this names.  The
+ * macro can be defined by hand for a GNU compiler targeting Windows x64, with
+ * the assembled object on the link line: that is how the file is run where
+ * there is no cl.exe (MinGW and llvm-ml, under Wine). */
+#if !defined(AMA_STACK_WIPE_IS_ASSEMBLED) && defined(_MSC_VER) && defined(_M_X64) \
+    && !defined(_M_ARM64EC) && !defined(__clang__)
+#  define AMA_STACK_WIPE_IS_ASSEMBLED 1
+#endif
+
 /* What AMA_STACK_WIPE_BELOW() is made of (src/c/ama_consttime.c): one
  * function per depth that lays a frame of exactly that size over the dead
  * stack and zeroes all of its array, and the cap, which then clears what a
- * frame function leaves at the top of its own frame. */
+ * frame function leaves at the top of its own frame.  The assembled frame
+ * functions leave nothing there, and have no cap. */
+#if !defined(AMA_STACK_WIPE_IS_ASSEMBLED)
 void ama_stack_wipe_cap(void);
+#endif
 void ama_stack_wipe_frame_1024(void);
 void ama_stack_wipe_frame_2048(void);
 void ama_stack_wipe_frame_4096(void);
@@ -289,13 +308,22 @@ void ama_stack_wipe_frame_196608(void);
  * The frame function first, the cap second: the cap clears the top of the
  * frame function's frame, and on Windows x64 what that function's stack
  * probe pushed there (src/c/ama_consttime.c, ama_stack_wipe_cap).
+ *
+ * One call where the frame function is assembled.  cl.exe may then make it
+ * a jump, from an entry point that returns nothing: the function clears the
+ * same depth from the entry point's own return address down instead, the
+ * entry point's dead frame included.
  */
 #define AMA_STACK_WIPE_FRAME_NAME_(bytes) ama_stack_wipe_frame_##bytes
 #define AMA_STACK_WIPE_FRAME_NAME(bytes) AMA_STACK_WIPE_FRAME_NAME_(bytes)
+#if defined(AMA_STACK_WIPE_IS_ASSEMBLED)
+#define AMA_STACK_WIPE_BELOW(bytes) AMA_STACK_WIPE_FRAME_NAME(bytes)()
+#else
 #define AMA_STACK_WIPE_BELOW(bytes)                \
     do {                                           \
         AMA_STACK_WIPE_FRAME_NAME(bytes)();        \
         ama_stack_wipe_cap();                      \
     } while (0)
+#endif
 
 #endif /* AMA_STACK_WIPE_H */
