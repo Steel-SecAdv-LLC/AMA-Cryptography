@@ -51,7 +51,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Sequence, cast
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -1807,6 +1807,30 @@ def _native_build_configuration() -> str:
         return f"{BUILD_CONFIGURATION_NOT_RECORDED}: {type(exc).__name__}: {exc}"
 
 
+def unmet_build_options(configuration: str, required: "Sequence[str]") -> "list[str]":
+    """The ``NAME=VALUE`` options in ``required`` that ``configuration`` does not record.
+
+    ``configuration`` is the provenance's "Build configuration" value: the
+    configure line of the CMake tree whose library has the measured object's
+    digest (:func:`_cmake_build_configuration`), or a sentence beginning
+    :data:`BUILD_CONFIGURATION_NOT_RECORDED`.  A floor is a statement about
+    one build, so a run that must be comparable with its baseline names the
+    options that build has, and ``main`` refuses to measure a library that is
+    not recorded as carrying them.
+
+    An option is met only by a whole ``-DNAME=VALUE`` argument of that line.
+    A configuration that is not recorded meets nothing: "could not establish
+    how this was built" is not "built as required".
+    """
+    if configuration.startswith(BUILD_CONFIGURATION_NOT_RECORDED):
+        return list(required)
+    try:
+        recorded = set(shlex.split(configuration))
+    except ValueError:
+        return list(required)
+    return [option for option in required if f"-D{option}" not in recorded]
+
+
 #: The dispatcher's own initialisation report, captured in the MEASURING
 #: process by :func:`capture_dispatch_report` before the first benchmark runs.
 #: ``None`` means nothing captured it (a direct call from a test, or an
@@ -2156,6 +2180,17 @@ def main() -> int:
         help="Fail if any selected baseline_value is zero.",
     )
     parser.add_argument(
+        "--require-build-option",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help=(
+            "Refuse to measure unless the loaded library's recorded CMake "
+            "configuration carries -DNAME=VALUE (repeatable).  A library whose "
+            "configuration is not recorded is refused too."
+        ),
+    )
+    parser.add_argument(
         "--markdown",
         type=Path,
         help="Path to write markdown report with tables and charts",
@@ -2190,6 +2225,19 @@ def main() -> int:
     print("AMA CRYPTOGRAPHY - BENCHMARK REGRESSION DETECTION")
     print("=" * 60)
     print()
+
+    # Before the first figure: the baseline's floors describe one build, and
+    # which library the package loaded is a search order's answer.
+    if args.require_build_option:
+        configuration = _native_build_configuration()
+        unmet = unmet_build_options(configuration, args.require_build_option)
+        if unmet:
+            print("ERROR: the loaded native library is not the build this run requires.")
+            print(f"  required:            {' '.join('-D' + o for o in args.require_build_option)}")
+            print(f"  not recorded for it: {' '.join('-D' + o for o in unmet)}")
+            print(f"  native backend:      {_native_backend_summary()}")
+            print(f"  build configuration: {configuration}")
+            return 2
 
     # Load baseline
     try:

@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-11-07 |
+| Last Updated | 2026-12-05 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,3035 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### What CI found in the carry change: a return address authenticated twice on a CPU gcc does not name, and a benchmark that did not measure the library its lane built — 2026-12-05
+
+**How it was found.** CI on `2b8b1f7`, the commit of the entry below. One
+check was red: `Benchmark Regression Detection (aarch64)` (job
+145743966311). Its harness step built `test_stack_wipe_coverage` with
+`AMA_ENABLE_NATIVE_ARCH=ON` and the binary died of SIGILL before printing a
+line. The same step had passed on `57bbbd9` and `d70cf48`. Neither cause
+below is in what `2b8b1f7` changed; both were there to be found.
+
+**1. A return address authenticated twice (High: a build option that made a
+library no non-leaf function of which returns, and a lane whose verdict was
+the draw of a runner).** `-mbranch-protection=standard` signs the return
+address on entry and authenticates it on the way out, by `AUTIASP` and `RET`
+(hints; every AArch64 CPU) or by the one instruction `RETAA` (Armv8.3). GCC
+decides in two places that ask different questions: the epilogue emits
+`AUTIASP` unless the architecture *level* is 8.3 or later, the return emits
+`RETAA` when the pauth *extension* is on. With the extension on a lower base
+it emits both. `AUTIASP` strips the signature, `RETAA` authenticates an
+address that no longer carries one, and that fails on every CPU with pointer
+authentication. Measured here with `-O2 -mbranch-protection=standard
+-march=armv8-a+pauth`: gcc 12.4, 13.3 and 14.2 emit the pair; with
+`-march=armv8-a` they emit `AUTIASP`/`RET` and with `-march=armv8.3-a`
+`RETAA` alone; clang 18.1 emits `RETAA` alone for all three.
+
+Nobody writes those flags. GCC's driver does, for `-march=native` on a CPU
+it has no name for: the default architecture plus every extension the kernel
+reports. The hosted AArch64 runners are of two kinds. Of the eleven logs of
+this lane read for this entry, eight carry gcc's warning that
+`-mcpu=neoverse-n2+...` conflicts with a per-file `-march=` -- the driver
+named the CPU, which is Armv9 and gets `RETAA` alone -- and all eight
+passed. Three carry none: `f827341`'s, which stopped in the
+assembler (the entry three below); this one; and job 145495866875 (01:50 UTC),
+below. Reproduced: `2b8b1f7` built by gcc 13.3 with the default architecture
+and an SVE2 host's extensions, pauth among them, has `AUTIASP` before 27 of
+the 28 authenticating returns of `test_stack_wipe_coverage` and before all
+150 of `test_stack_scrub`'s; under QEMU 8.2.2 the first test dies of SIGILL
+as the `max` and `neoverse-n2` models (FEAT_FPAC faults at the failed
+authentication) and of SIGSEGV as `neoverse-v1` (the poisoned address faults
+at the return). Without pauth in the flags both tests pass under all three,
+and at SVE vector lengths of 128, 256 and 512 bits.
+
+*Correction, section 6.6.* The entry three below said of the SVE directives
+that "a lane's verdict depended on which machine it drew" and that the
+configuration is now "built on every such lane whatever its CPU". The first
+stayed true for a second reason, and the second was about one target's
+objects: nothing ran a native build on the other CPU until the run on
+`2b8b1f7` did. The entry "Registers measured whole" (same date) said CI's
+benchmark lane "will be [the native AArch64 build's] first measurement";
+its first on that CPU was this failure.
+
+What is changed. `cmake/ama_pac_ret.cmake` reads what the compiler does from
+the assembly of a one-function probe -- `TWICE`, `ONCE`, `UNAUTHENTICATED`
+or `UNSIGNED` -- and consults no version, so a compiler that stops emitting
+the pair stops being corrected. Where `-march=native` reads `TWICE`,
+`CMakeLists.txt` replaces it with what the driver resolved it to (`-###`)
+less `+pauth`: the two hints need no extension, so return addresses stay
+signed and every other extension the host has stays on. Every AArch64 build
+that signs return addresses gets the same reading of its final flags, and
+one that authenticates twice -- `+pauth` in a `CMAKE_C_FLAGS`, a toolchain
+file -- does not configure, with a message that says why. Built through the
+real build with a driver standing in for the unnamed CPU: the correction is
+applied, the two harness tests pass under the three models, and the binary
+has 147 `PACIASP`, 151 `AUTIASP` and no `RETAA`.
+
+`tests/c/pac_ret_epilogue.cmake` (CTest `test_pac_ret_epilogue`) holds it,
+and makes the draw itself: on Linux AArch64 it configures this tree with
+`AMA_ENABLE_NATIVE_ARCH=ON` through a driver that answers `-march=native` as
+an unnamed CPU with pointer authentication is answered, with the compiler
+the tree was configured with, on whatever CPU the lane has. The flags a
+source file then gets (from `compile_commands.json`) must sign the probe
+once and authenticate it once, judged by counting mnemonics and not by the
+classifier under test. Its text rows run on every platform. Ten mutations,
+each run with gcc 13.3 and clang 18.1; every one fails a row under gcc:
+
+| Mutation | Rows failed (gcc 13.3) | clang 18.1 |
+|---|---|---|
+| the correction never applied | the build does not configure (the refusal catches it) | none: nothing to correct |
+| the refusal removed | the refusal row | none: nothing to refuse |
+| both removed | three: two authentications counted, `+pauth` still present, no refusal | none |
+| the correction turns signing off instead | two: no signature counted | none |
+| the classifier keeps directives between instructions | four | three text rows |
+| `+pauth` removal removes nothing | five | three text rows |
+| `+pauth` removed by prefix (`+pauth-lr` too) | one | one |
+| the driver parser reads every line, not the compiler's | two | two |
+| a hint number matched by prefix (290 as 29) | one | one |
+| labels between instructions dropped | one | one |
+
+So the build and refusal rows are PINs on a compiler with the defect and
+SMOKE on one without, and say which they ran as; eleven of the text rows are
+PINs on either; the rest are RANGE.
+
+**2. The benchmark did not measure the library its lane built (High: a lane
+that stated what it measured and measured something else; INVARIANT-53).**
+Job 145495866875 is the question the first finding raises: an earlier run on
+the unnamed CPU, before the harness step existed, that built the whole
+library with `-march=native` and passed all twenty benchmarks. It could not
+have, had it run that library. It did not run it. The benchmark imports the
+package; the package searches its own directory first; `pip install -e` puts
+setup.py's build there, with `AMA_ENABLE_NATIVE_ARCH` and
+`AMA_ENABLE_AVX512` OFF. The run's own provenance has said so all along: for
+run 47530308051, on both runner classes, the measured object is
+`ama_cryptography/libama_cryptography.so`, `-DAMA_ENABLE_AVX512=OFF
+-DAMA_ENABLE_NATIVE_ARCH=OFF (from build/python-cmake)`, matched by digest.
+The step named `Build native C library` configured `./build` with both
+options ON, and its comment said the benchmark figures came from that; the
+library it built was loaded by nothing. The floors were measured on the
+library that is loaded, which is the configuration the wheels have, so the
+figures and the floors agree with each other. The comments did not agree
+with either.
+
+*Corrections, section 6.6.* The entry "Registers measured whole" (same
+date) said "CI's benchmark build sets [`AMA_ENABLE_AVX512`], and is the one
+place a library with it was being run": it was built there and run nowhere; the AVX-512 lane's known-answer
+test under SDE is where the kernel runs. The same entry "corrected" the
+benchmark acknowledgement for `src/c/avx512/ama_sha3_x4_avx512.c` to say the
+package loads `build/lib` first and so "the floored library contains this
+kernel". That correction was wrong and the acknowledgement it replaced had
+the conclusion right; both baseline files now say so, above the sentence
+they retain. `CMakeLists.txt` said the option is set by "the benchmark
+build"; the harness step's comment called its tree "a second build tree, so
+the library the benchmark times is the one the step above built". All are
+amended in place.
+
+What is changed. The unused build is gone; the shared library it linked is
+built in the harness tree, whose tests run, so no configuration lost its
+compile. `benchmarks/benchmark_runner.py --require-build-option NAME=VALUE`
+refuses, before the first figure, to measure a library whose recorded CMake
+configuration (the tree holding the loaded object's digest) does not carry
+that option, or has no recorded configuration at all; the job passes
+`AMA_ENABLE_NATIVE_ARCH=OFF`. A floor is a statement about one build, and
+which library a package loads is a search order's answer: until now a change
+to that order would have compared another library's figures with these
+floors and failed nothing. Seventeen tests in
+`tests/test_benchmark_baseline_infra.py`; seven mutations, all caught (the
+helper answering "nothing unmet": eight rows; `main` without the check: the
+two refusals; an unrecorded configuration parsed as a recorded one, a
+substring in place of a whole argument, unbalanced quoting read as empty:
+one, four and one; the flag dropped from the job, or a second configure put
+back: the workflow row). The two rows in which the run goes on to measure
+failed under none and are SMOKE. The job also prints `lscpu`, and the
+configure output prints what the driver made of `-march=native`, so a
+verdict can be attributed to the CPU that produced it.
+
+**Validation.** No C source changed: the library's objects are those of
+`2b8b1f7`. On the final tree, x86-64, gcc 13.3: ctest 188 of 188, the new
+test among them; pytest 11,772 passed, 33 skipped; black, ruff,
+`mypy --strict` over 452 files, the header gate and the derived-document
+fixpoint clean. AArch64, gcc 13.3 cross under QEMU 8.2.2 with CMake's
+default generator: 187 of 187, the new test's compiler rows running as
+PINs. The new test alone under CMake 3.28.3 and 4.5.1, with Ninja and with
+Makefiles, with gcc 13.3 and with clang 18.1 (SMOKE there), and from a
+MinGW tree, where only its text rows are registered.
+
+**What CI's run of `2b8b1f7` measured that the entry below listed as not
+yet run.** The AArch64 secret-operand job ran every step for the first
+time -- the gcc archive, the clang archive, the adversarial archive and the
+two wheel-image libraries -- 108 verdicts, none failed (job 145744007159);
+the clang archive that failed 3 targets on `d70cf48` passed them with the
+barrier in. Under Wine the harness printed that the processor reports
+`%xmm0-15` in use, and passed (job 145743966024). clang-tidy, CodeQL and
+the instruction-count A/B passed. Of 131 checks, 126 succeeded and 2 were
+skipped when this was written; one macOS job was still running, and the two
+red ones were this entry's benchmark job and the roll-up that reports it.
+
+**Not measured.** What gcc's driver answers on the runner's unnamed CPU: no
+AArch64-hosted gcc could be run here, so the flags in the reproduction are
+GCC's documented fallback and an inference from two logs, not a reading.
+The cure does not rest on the inference -- it reads the assembly, and
+refuses what it cannot correct -- and the lane's next draw of that CPU
+prints the answer. The benchmark figures on that CPU, as floors: job
+145495866875 passed with every row 9.9% to 104.2% above the floors, which
+were measured on the other kind, so there the gate fires that much later
+than its 15 to 25%; `benchmarks/arm-baseline.json` said the fleet is
+homogeneous, and is corrected. Floors for the second kind need its own
+medians (AGENTS.md section 11 carries it). The compiler rows on macOS, where
+they are not registered: Apple clang was not available to run them. gcc 15
+and clang 21 for the pair.
+
+### What CI found in the select change: a carry clang saves through NZCV on AArch64, thirteen casts, a regular expression, a compiler that is not clang, ten registers an emulator returns — 2026-12-05
+
+**How it was found.** CI on `d70cf48`, the commit of the entry below.
+Seventeen checks were red, three of them roll-up gates, from five causes. Each is
+in what that commit and `f827341` wrote, or in what they ran for the first
+time; none is a runner fault. Three were reproduced here before they were
+changed. Two could not be -- this host is neither macOS nor the runner's
+CPU -- and for those the cure rests on what CI printed and on a rule that
+does not depend on the host, and CI's next run is their measurement.
+
+**1. A secret carry through `MRS`/`MSR NZCV` (INVARIANT-12; Critical by
+section 7 until measured otherwise).** The entry below said the AArch64
+clang steps "were written from cross listings" and that "CI's first run of
+them is their first measurement". It was, and the clang archive failed 3 of
+25 targets (`ecdsa`, `nistp-ecdsa`, `api-surface`; the gcc archive passed
+all 25): in `nistp_mont_mul` and secp256k1's `sc_mont_mul`, clang fuses the
+top-word carries of the CIOS product pass into one add-with-carry chain that
+straddles the reduction pass, and keeps the carry flag across the gap with
+`mrs x16, nzcv` ... `msr nzcv, x16` -- 12,045 secret-consuming executions in
+one run of the `nistp-ecdsa` driver. Neither instruction is on Arm's DIT list, so
+nothing guarantees its timing is independent of the flag it moves. Measured
+here by listing: clang 18.1.3 and 21.1.8, `-O3` with `-funroll-loops` (the
+Release flags), make the pair; `-O2`, `-O1`, `-Os` and `-O3` without the
+unrolling do not; gcc 13.3, the runner's, does not. **It is not new.** The same
+compiler makes the same pair from the 5.0.0 release commit's source
+(`702e253`), at its default tuning and at `-mcpu=apple-m1`/`apple-m2`. The
+Linux AArch64 wheels are GCC 14's, which the lane's wheel-image steps are to
+measure and have not yet run. The macOS arm64 wheels
+are Apple clang's, which nothing here executes or reads: until that library
+is read, the released 5.0.0 macOS arm64 wheels are to be assumed to move a
+secret carry of ECDSA signing and ECDH on the NIST curves and secp256k1
+through an instruction Arm does not list. No timing difference was
+measured or is claimed; the rule is the list.
+
+*The cure, at source.* The top word of the product pass goes through
+`ama_ct_value_barrier_u64` before the reduction pass reads it, in both
+functions, so the two carry chains cannot be joined. Where the barrier goes
+was measured, not chosen: seven placements on seven compiler and target
+pairs; four removed the pair; this one costs least. `nistp_mont_mul` is 28
+instructions shorter under gcc 13.3 for x86-64, 4 longer under gcc 15.2 and
+1 longer under either clang for AArch64; `secp256k1_ecdsa_sign` is 1,848
+instructions (0.16%) *cheaper* under the runner's gcc 15.2
+(`benchmarks/instruction-baseline.json`, that one row; the seventeen others
+did not move, and the runner's A/B job on `d70cf48`, 145706916206, had
+reproduced all eighteen recorded rows exactly). The first placement tried
+cost 2,310 instructions on that row and was replaced. After: no `NZCV` in
+either file at `-O3`, `-O2`, `-O1`, `-Os`, without unrolling or in the
+adversarial build, with either clang; none in the default or the
+adversarial clang AArch64 archive (130,795 and 130,896 instructions read
+with the gate's own static listing); the curve, FROST and known-answer
+tests of both archives pass under QEMU. **PIN, by the lane:** the clang
+archive step of `secret-operand-check-arm64` is what failed without the
+barrier and is what holds it; nothing on this host executes AArch64 under
+Memcheck, so its pass on this commit is CI's to show.
+
+*What the listing also showed, and is not a finding.* At
+`-mcpu=neoverse-n1` and `-mcpu=cortex-a72` clang 18.1 makes fourteen such
+pairs in `nistp_shamir`, before this change and after it. That function is
+ECDSA verification's double-scalar multiplication: its scalars, its points
+and its result are public, and it is variable-time by its own contract.
+
+**2. Thirteen casts through `void *` (static analysis; High, a red gate).**
+The SSE2 loops of the entry below loaded and stored through
+`(const __m128i *)(const void *)p`. clang-tidy 21, the runner's, has
+`bugprone-casting-through-void` and reported all thirteen
+(`ama_dilithium.c` 10, `ama_kyber.c` 2, `ama_aes_bitsliced.c` 1);
+clang-tidy 18, this host's, does not have the check, which is why the
+commit was pushed with them. The casts are direct now: the intrinsics are
+the unaligned ones, the strict flags have no `-Wcast-align`, and both
+compilers build the tree under them with no diagnostic. clang-tidy 21 was
+installed in the 26.04 root and run over every source and header as the job
+runs it: 13 findings before, none after.
+
+**3. A regular expression that backtracks exponentially (CodeQL
+`py/redos`; High, the severity gate refuses it).**
+`tests/test_stack_scrub_surface.py` matched the `#define` lines between the
+two halves of the SVE guard with a repetition inside a repetition; on a
+file of `#define` lines ending in backslashes it took 1.07 s at 22 lines
+and doubles with each. The check is a function that walks the lines
+(`_directives_are_behind_the_sve_guard`). Against the expression on 200,000
+generated inputs it disagrees on 8,078, all one way and all one kind: the
+expression accepted a last `#define` ending in a backslash, which makes the
+`#else` part of that macro, and the function refuses it. **PIN:** four
+mutants of the header each fail the test (the guard `#if 0`, `nosve`
+defined in the SVE half, a conditional closed between the halves, the
+second half naming another macro).
+
+**4. `clang` on macOS is not clang (ten Python jobs; High, a test that
+asserted what it had not measured).**
+`test_the_adversarial_flags_reach_the_compiler_after_the_optimisation_level`
+configured with a compiler named `clang` and asserted the flags' placement.
+On macOS that name is Apple's compiler, CMake identifies it as `AppleClang`,
+and `AMA_CT_ADVERSARIAL_CODEGEN` refuses it -- correctly: the options are
+upstream LLVM's and Apple's releases are not held to carry them. The test
+now reads the identification CMake prints and holds whichever answer is
+due: the placement for `Clang`, the refusal for anything else, and the
+refusal names the compiler it met. **PIN:** with the refusal removed, and
+with the message not naming the compiler, the test fails (M1, M2); with a
+`clang` on the path that is gcc, it passes on the refusal.
+
+**5. Ten registers an emulator returns (the MinGW step under Wine; High,
+an instrument that reported what the library had not done).** Six rows of
+the register harness failed on the runner -- the three ECDSA signers,
+`ama_frost_round1_commit`, `ama_slhdsa_keygen_sha2`, `ama_sphincs_keypair`
+-- each an entry point that draws from the system generator, each differing
+in `%xmm6` alone, on the image and the Wine 10.0 that had passed on
+`f827341`. Wine's system-call entry stores the register file with XSAVEC
+and its exit reloads `%xmm6-15` from the slots that store wrote
+(`__wine_syscall_dispatcher`, read from the disassembly of Wine 10.0's
+`ntdll.so`). XSAVEC writes nothing for a component the processor reports in
+its initial configuration, and the slots then hold an earlier call's
+registers. **Correction (section 6.6):** the entry of the same day below
+says the reset "writes one register to put the component in use". That
+rested on how one processor keeps its books. All sixteen registers zero
+again is the initial configuration whatever was written on the way, a
+processor may say so, and CI's did; this host's never clears the report at
+all, which is why thirty-one runs here passed. The reset now leaves the ten
+registers the Windows convention makes the caller's all-ones: a register
+that is not zero is not in its initial configuration, XSAVEC must write it,
+and that is the architecture's rule and no model's. Each row is also held
+to more than before -- those ten are all-ones after the call, whether or
+not the two inputs agree -- and the harness prints what the processor
+reports, so a run's log says which kind it was. **PIN:** the reset leaving
+`%xmm6` zero fails the reset's own control (K1); a `pxor %xmm7, %xmm7` in
+the register clear fails 248 rows (K2). Not reproduced here: no run on this
+host showed the six rows, under Wine 9.0 or 10.0, before the change or
+after it; the cure is the rule above, and the runner is the measurement.
+
+**And one from review (Copilot on `d70cf48`; Medium, a gate that saw one
+spelling of what it refuses).** `tools/check_fuzz_target_registration.py`
+refuses a hand-kept libFuzzer compile command in a harness's header, and
+recognised it by `-fsanitize=fuzzer`: `-fsanitize=address,fuzzer` is the
+same command and passed. `fuzzer` is now found anywhere in the sanitizer
+list. No harness in the tree carried the other spelling. **PIN:** three
+rows with the item second, in the middle and as `fuzzer-no-link` fail on
+the old expression (F1); a list that does not name it is not reported, and
+an expression that reports any list fails that row (F2).
+
+**Validation of this change, measured on this tree.**
+The secret-operand lane of `dudect.yml`, its steps as written, in the 26.04
+root with gcc 15.2, clang 21.1.8 and Valgrind 3.26: 95 of 95 runs (28 on
+the gcc archive, 27 on the clang archive, 25 on the adversarial archive, the
+two static listings and 13 on the LTO shared object). The wheel compiler's
+steps, built in the unpacked image (gcc 14.2.1, no warning): 80 of 80 (13
+operand and 12 taint runs on the shared object, 28 and 27 on the archive).
+The count-and-taint job (`ghash-scalar-invariance`), its thirty-one steps
+as written, in the 26.04 root: thirty-one pass, none INCONCLUSIVE; the one
+such verdict the entry below records did not recur and is no better
+explained. The instruction-count A/B job in the same root: 18 rows within
+tolerance, 17 on the recorded figure and `secp256k1_ecdsa_sign` re-recorded.
+clang-tidy 21.1.8 over the 94 sources and headers, as the job runs it: no
+finding. `ctest` 187 of 187 (gcc 13.3, Release, no warning) and
+`pytest tests/` 11,755 passed, 33 skipped.
+Its first run on this tree failed three tests, which is what it is for: the
+two barriers were not in the inventory `tools/check_ct_markers.py` pins (1
+and 15 sites, now 2 and 16), and a comment had been put ahead of the refusal
+that `test_the_adversarial_build_is_what_its_name_says` requires to come
+first.
+The strict-warning lanes' flags with gcc and clang, unoptimised: no
+warning, 181 of 181 each; the whole tree under `-std=c11 -Wall -Wextra
+-Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror` with both: no
+diagnostic.
+ASan with UBSan 181 of 181, MSan 182 of 182, TSan 119 of 119, gcc 14.2 181 of 181.
+MinGW gcc 13 under Wine 9.0 and under Wine 10.0 in the 26.04 root: the
+stack coverage, the guard page and the register clear at 8 levels, three
+runs each on each, and the harness's 130 entry points three and eight
+runs, no failing row. Intel SDE as Nehalem, Haswell and Sapphire Rapids:
+the register clear at 1, 2 and 8 levels, the harness and the coverage, and
+the AVX-512 Keccak KAT pinned.
+AArch64 (gcc 13.3 cross, QEMU 8.2.2): 180 of 180.
+The clang AArch64 archives, default and adversarial (clang 18.1 cross, QEMU
+8.2.2): the curve, FROST, Ed25519, X25519 and known-answer tests pass.
+
+**Not measured.** Apple clang, as above: the `NZCV` pair in the 5.0.0 macOS
+arm64 wheels is an assumption from upstream clang with Apple tuning, in
+both directions. The AArch64 job stopped at its clang archive step, so its
+adversarial archive and its two wheel-image libraries have still not run
+once; this commit's run is their first. A tuning or a clang version no lane
+builds with: the fused chain is a cost model's choice, as the selects were,
+and the barrier holds it only where a lane reads the result. And what
+cl.exe makes of the barrier's `volatile` form in these two functions, in
+size or in time.
+
+### A mask is a select: branches on secrets three builds held and the gate's two did not, the wheels' compiler under the gate and what it had shipped, and the loops that replaced the barrier — 2026-12-05
+
+**How it was found.** By asking what the secret-operand gate's two builds do
+not decide. A mask written as arithmetic is still a comparison to the
+optimiser; `0 - (x >> 31)` ANDed with a value is `x < 0 ? value : 0`, and
+what that select becomes -- a conditional move, a vector blend, or a compare
+and a branch -- is a cost model's choice that moves with the compiler, its
+version and the CPU it tunes for. The gate measured one such choice per
+compiler and passed. Three configurations of the same source held a branch
+on a secret (INVARIANT-12; Critical by section 7, treated so until measured
+otherwise):
+
+* the software AES S-box scan, clang 18.1 on x86-64 wherever the loop is not
+  vectorised: `cmp rcx, rdi; jne`, the key byte against the table index;
+* ML-DSA's Decompose on signing's secret `w`, clang 18.1 for AArch64 at its
+  default tuning and no other flag: `cmp w13, #43; b.le`;
+* the base64 encoder's five range masks, the same build: thirty-two
+  `tbnz w, #31` on the sextets of a private key on its way to PEM.
+
+The AArch64 ones are what clang makes with no option at all, and the AArch64
+lane ran the gate on the gcc archive only.
+
+**The adversarial build.** `AMA_CT_ADVERSARIAL_CODEGEN` (CMake; clang only;
+never shipped) takes the choice away: on x86-64 the vectorisers are off and
+every CMOV is converted to a branch, on AArch64 LLVM's select optimisation
+is given every reason to convert. A select the compiler formed is then a
+conditional jump, and one that depends on a secret is a Memcheck report from
+the ordinary gate. Its first run on x86-64 failed 11 of the gate's 25
+targets on 119 confirmed sites in 13 functions. Both gate jobs run it, and
+the AArch64 job now runs the gate on the clang archive as well.
+`docs/constant-time-testing.md` ("The adversarial build") has the flags, why
+they are compile options and not `CMAKE_C_FLAGS`, the census and the table
+of cures.
+
+**The cures, at source.** A barrier on the mask *as it is used*
+(`ama_ct_value_barrier_u32/u64`): Poly1305's final reduction, secp256k1's
+`sc_is_zero`, the batched X25519 all-zero test, Argon2id's reference-index
+wrap and same-lane mask, the base64 range masks, and the scalar forms of the
+ML-DSA and ML-KEM loops below. The base64 row is a rule rather than a
+detail: the mask already had a barrier, on the value the sign was taken
+from, and the compiler branched on the provable sign of the result. A
+barrier hides what is behind it and nothing in front of it. Or a loop with
+no select in it: the AES S-box scan, and on x86-64 the polynomial loops of
+ML-DSA and ML-KEM, are SSE2 intrinsics, and a vector compare has no branch to
+become.
+
+**What CI's compilers found that this host's did not.** The cures were
+first measured with gcc 13.3, gcc 14.2 and clang 18.1. Run in the Ubuntu
+26.04 root with the runner's compilers, the lane failed twice more: gcc 15.2
+compiled the barriered `csubq` with `CWDE` on the coefficient (30 sites;
+Intel lists `MOVSX` and not `CWDE`), so the sign is read from the
+zero-extended coefficient; and clang 21.1.8 formed a select from Argon2id's
+same-lane mask where clang 18.1 formed none.
+
+**The wheels' compiler (INVARIANT-12; Critical by section 7 for what it had
+shipped, High for the gate that could not see it).** The Linux wheels are
+built by neither the runner's gcc nor its clang. `release.yml` builds them
+with cibuildwheel in `manylinux_2_28`, whose compiler is the image's own GCC
+14 (14.2.1 20250110, Red Hat 14.2.1-11), and no lane had run the gate on a
+library it made; the comment in `release.yml` said the image "has GCC 12
+baseline". The image the pinned cibuildwheel (`b9e566a`, v4.3.4) resolves
+that name to was unpacked here against its digests and the libraries built
+in it. That compiler, and no other measured (gcc 13.3 and 15.2, clang 18.1
+and 21.1.8), used MOVHPS, which Intel's DOIT list does not name, on secret
+64-bit words in two places.
+
+*X25519, on this branch only.* On the pushed head (`f827341`) the gate
+failed `x25519` and `x25519-batch`: `movhps xmm8, [rsp]` in
+`x25519_scalarmult`, 38 and 76 secret-consuming executions. GCC 14's SLP
+vectoriser pairs two limb stores of the inversion chain and assembled the
+vector from a spilled limb. The same compiler's build of `main` (`c0f2254`)
+and of the 5.0.0 release commit (`702e253`) has no MOVHPS on that path and
+passes both targets: it was never in a released wheel, it arrived on this
+branch, and no lane that existed would have stopped it at the merge.
+
+*SHA3-512, in 5.0.0.* The first form of the new lane ran twelve targets on
+the shared object and passed. Narrowing the X25519 cure meant reading
+that compiler's whole listing, and the same instruction was in
+`ama_sha3_512`, at eight sites: the loop that XORs a rate block into the
+Keccak state is vectorised two lanes to a step, and each pair of state
+lanes is loaded with MOVQ and MOVHPS. No target reported it because no
+driver reached it with a secret: the state is zero while the first block is
+absorbed and secret afterwards, the library's own callers hash 33 and 64
+octets with SHA3-512 (ML-KEM's G), and no driver hashed a secret *message*
+at all -- every hash was measured as the KDFs and the signature schemes
+call it. The `hkdf` taint driver now gives a 400-octet secret, as the
+message, to every public hash and XOF the header declares, one-shot and
+incremental (24 entry points; the attack-surface inventory's count of entry
+points a constant-time gate references went from 78 to 99). On the image's
+build of the tree before the cure it fails on the shared library and on the
+archive, eight sites reached twice each; on the image's builds of `main` and
+of the 5.0.0 release commit the same eight sites are in `ama_sha3_512`. The
+released 5.0.0 Linux wheels are therefore to be assumed to execute an
+instruction outside Intel's list on SHA3-512's state when a caller hashes
+more than 72 octets of secret with it; the released files themselves were
+not read. No branch and no address depends on a secret there (the taint
+lane passes on the same libraries), and nothing here measured a timing
+difference: the finding is that the vendor does not vouch for the
+instruction, which is the line INVARIANT-12's gate draws.
+
+*The cure and the lane.* `src/c/ama_x25519.c` and `src/c/ama_sha3.c` are
+compiled with `-fno-tree-vectorize -fno-tree-slp-vectorize`; with the flags
+neither path has the instruction. Both gate jobs build two libraries inside
+the wheel image -- the shared library the wheel ships, and that compiler's
+`AMA_TESTING_MODE` archive, because twelve of the twenty-five targets
+cannot run on a shared object and were otherwise measured under no wheel
+compiler -- and run on them every target and every extra run the runner's
+own libraries get: on x86-64, 13 operand and 12 taint runs on the shared
+object and 28 and 27 on the archive; on AArch64, 12 and 24 operand runs.
+`hkdf` joins the taint lane's shared-object list for the runner's library
+too, and `ed25519-sign-sse2fold` all four x86-64 shared-object lists: its
+override is a public symbol, and the SSE2 Niels-select fold -- what an
+x86-64 host without AVX2 runs on every key generation and signature -- had
+been measured on archives only. It passes both gates on the shared objects
+of both compilers. The lists are now held to a rule instead of to each
+other: a shared-object list is its archive list less the twelve targets
+named as unable to run there, and three of the twelve are held to the
+export list (their drivers call a symbol the library does not export). The
+steps are `uses: docker://...@sha256:`, which `tools/check_docker_pins.py`
+already reads;
+`.github/scripts/build-in-wheel-image.sh` refuses a compiler outside the
+image's toolset, because AlmaLinux 8 also has a GCC 8.5 at `/usr/bin/gcc`
+and a step that lost the image's environment would measure that instead.
+The AArch64 job had measured no shared object of any compiler. GCC records
+the two flags per function, so they survive LTO, but a function LTO inlines
+into another file's is compiled as that file is: what holds the property is
+the lane, and the flag is what makes it pass.
+
+*What the cure costs (callgrind, `benchmarks/ic_driver.c`).* X25519: 0.09%
+more instructions under the wheel compiler (713,528 to 714,143), 0.04% under
+gcc 13.3 (1,029,722 to 1,030,165), and 1.15% under gcc 15.2 (709,003 to
+717,167), where the vectoriser's own instructions were 175 of the 709,003
+and the difference is scalar moves the register allocator adds without it
+(2,547 to 2,578 a ladder step). Two variants were measured under gcc 15.2
+and recovered at most 0.25% of it (SLP off only, 715,711; the two ladder
+instantiations in functions of their own, 715,409), so the file-wide form,
+which removes the class from the file rather than from one site, is the one
+kept. With the barriers of this entry that carries `x25519_scalarmult` to
+2.43% over the merge-base under gcc 15.2 (700,155 to 717,167; `f827341`
+measured 708,974), past the gate's 2%, and it is acknowledged with these
+figures. SHA-3 under gcc 15.2: SHA3-256 and SHA3-512 cost 0.10% and 0.11%
+more (35,504 to 35,539; 65,688 to 65,762), and the operations that hash
+through the file at most 0.17% (ML-DSA key generation, 870,624 to 872,101).
+
+**What the barrier cost, and what replaced it.** No vectoriser crosses the
+barrier. With it on ML-DSA's masks gcc 15.2 stopped vectorising the loops
+that reduce and round, and key generation, signing and verification cost
+2.83%, 6.48% and 2.94% more instructions; ML-KEM cost 0.8% to 1.6%. That
+would have been a performance regression taken to fix a security one, and
+the instruction-count gate said so. On x86-64 the loops are written out
+instead: in `ama_dilithium.c` the conditional add of q, Power2Round,
+Decompose, UseHint and skDecode's range accumulator, four coefficients to a
+step, with the multiplications by q, 1025, 11275 and 2*gamma2 each
+decomposed into what SSE2 has; in `ama_kyber.c` the normalisation to
+`[0, q-1]`, eight to a step.
+
+| Operation (retired instructions) | `f827341` | barriers only | SSE2 loops |
+|---|---|---|---|
+| ML-DSA-65 key generation | 870,653 | 895,279 | 870,624 |
+| ML-DSA-65 signing | 5,591,844 | 5,954,190 | 5,592,296 |
+| ML-DSA-65 verification | 911,703 | 938,471 | 908,216 |
+| ML-KEM-1024 key generation | 513,244 | 521,444 | 498,948 |
+| ML-KEM-1024 encapsulation | 582,224 | 587,348 | 573,002 |
+| ML-KEM-1024 decapsulation | 750,964 | 757,115 | 739,829 |
+
+Host and method: `benchmarks/measure_instruction_counts.py` (callgrind), gcc
+15.2.0-16ubuntu1, the library's default Release flags, driver
+`-march=x86-64-v3`, in an Ubuntu 26.04 root; the first column reproduces to
+the instruction what CI's runner recorded for that commit.
+The third column is the tree before `ama_sha3.c` lost its vectoriser; the
+tree as committed measures 872,101, 5,594,335, 909,614, 499,767, 573,829
+and 740,708 on the six rows. `benchmarks/instruction-baseline.json` and the
+six acknowledgements in `benchmarks/instruction-count-acknowledgements.json`
+are re-recorded from that last run and carry its host and method, and
+`x25519_scalarmult` has an entry of its own. The S-box scan gained
+more than it was asked to: sixteen table entries a step is less work than
+one, and `aes_256_gcm_encrypt` on the software path
+(`AMA_DISPATCH_ONLY=sha3-avx2x4`, 1,024-byte message) went from 4,229,927 to
+1,484,131 instructions a call.
+
+**Tests, and what mutation said of them (section 6.2).** A second
+implementation of a rounding function is where a signature scheme breaks
+quietly, so each is held to its definition on its whole domain, with the
+standard's definition computed in the test as the oracle, not the scalar
+form and not another implementation:
+
+* `tests/c/test_ml_dsa_rounding.c`: the four ML-DSA loops on every
+  coefficient of `[-2q, 2q]`, each parameter set, with and without a hint,
+  against FIPS 204 Algorithms 35, 36 and 40.
+* `tests/c/test_kyber_compress.c` test 6: the ML-KEM loop on every value of
+  `[-q, 2q-1]` in every lane.
+
+Each mutant was built in a scratch tree and run against twenty-one PQC
+suites on x86-64; the scalar forms, which x86-64 does not compile, were
+cross-built for AArch64 and run against nine under QEMU.
+
+| Mutants | What was altered | What failed |
+|---|---|---|
+| R1-R15 | SSE2 reduction, conditional add of q, Power2Round, Decompose: a constant, a mask, a shift, a dropped last group of four | `test_ml_dsa_rounding`, every one; R11 (the last four coefficients of the conditional add) nothing else |
+| U1-U6 | SSE2 UseHint: the step's sign, the hint, each wrap, the group the flags are read from | `test_ml_dsa_rounding`, every one |
+| E1-E4, K4-K8 | the range gate's lanes and its reachable half; a caller that ignores the verdict or does not check s1 or s2 | `test_ml_dsa_skdecode`, and nothing else |
+| N1-N4 | SSE2 normalisation | `test_kyber_compress`; N1 and N2 nothing else |
+| N6-N8 | an encoder that does not normalise | `test_kyber_compress` (test 7), and nothing else |
+| N9, N10 | controls: a packing error and a wrong width in `poly_compress` | six suites, the known-answer one among them |
+| S1-S9 | the scalar forms: conditional add, Decompose, range gate, `csubq`, `coeff_normalize`, S-box scan, Power2Round, UseHint | every one; S4 only `test_ml_dsa_skdecode`, S6 only `test_kyber_compress` |
+| W1-W16 | the first form of the wheel-image steps, their build script, the per-source option, `release.yml`'s pin | a named test of `tests/test_ct_operand_gate.py`, every one |
+| M1-M27 | the final form: the option on either source or either flag, the `hkdf` driver's hashes (a hash dropped, the message shortened to one block of a rate, untainted, or not split), either job's archive build, target lists and extra runs, the image digest, and the build script's two configurations and its refusals | a named test of `tests/test_ct_operand_gate.py`, every one |
+| L1-L8 | the shared-object lists: `ed25519-sign-sse2fold` dropped from each of the four and from all, an archive-only target added to one, a driver that starts or stops calling an unexported hook | a named test of `tests/test_ct_operand_gate.py`, every one |
+| E5, N5 | see "Redundant statements" below | nothing |
+
+Eight of the twenty-one R and U mutants pass the known-answer suite
+(`test_kat`): the vectors go through each loop a few thousand times and do
+not enumerate its domain. Labels (section 6.4): the exhaustive rows of
+`test_ml_dsa_rounding`, the refusal rows of `test_ml_dsa_skdecode`, tests 6
+and 7 of `test_kyber_compress` and the wheel-compiler tests are PIN, each
+by the mutants above; the hooks' own refusals of an unknown operation,
+parameter set, width or missing buffer are RANGE and were not
+mutation-tested.
+
+**Two guards nothing constrained (Medium, section 7; found by the same
+mutation runs).** With skDecode's range accumulator replaced by zero, no C
+test failed: the suite only ever decoded well-formed ML-DSA keys.
+`tests/c/test_ml_dsa_skdecode.c` gives the private-key check, the public-key
+derivation and both signers every out-of-range encoding of ten coefficients
+of the first and last polynomial of s1 and s2, on all three parameter sets
+(120, 280 and 120 out-of-range encodings, each refused by all four with
+its output untouched), and tells the refusal from
+`VERIFY_FAILED` on an in-range change. And with ML-KEM's encoders no longer
+normalising what they encode, only test 6 failed: every polynomial the
+suite's key generations and encapsulations handed `ByteEncode_12` or
+`Compress_d` was canonical already. Test 7 of `tests/c/test_kyber_compress.c`
+gives both encoders every value of `[-q, 2q-1]` at each of the five widths
+and holds the octets to FIPS 203 computed in the test.
+
+**Redundant statements, measured as such (section 6.3).** Two mutants
+survive every suite and can fail none. The `c > eta` half of skDecode's
+range term: the decoder computes eta minus an unsigned field, which is at
+most eta whatever the field holds. And the normalisation in front of
+decapsulation's message decode: `poly_reduce` leaves `[0, q]`, the one value
+outside `[0, q-1]` is q, and `Compress_1(q) = Compress_1(0) = 0`. Each
+states a domain and guards nothing; the comment at each now says so.
+
+**What the unoptimised lanes found in this entry's own code, before it was
+pushed.** The strict-warning builds compile with no `-O`, and they failed
+twice. Test 7 of `tests/c/test_kyber_compress.c` declared a table under the
+name of the file's own (`-Werror=shadow`); it is renamed. And the vector
+S-box scan in `ama_aes_sbox_consttime`, the one user of it that no stack
+wipe covers: an unoptimised compiler gives every operand of every intrinsic
+a slot, and the leaf wrote 580 bytes below its caller under gcc 13.3 and 612
+under clang 18.1, broadcasts of its input among them, where
+`tests/c/test_stack_scrub.c` allows an unwrapped leaf 512. The leaf takes
+the vector scan only where the compiler optimises (`__OPTIMIZE__`) and the
+scalar one otherwise, which writes 100 and 84 bytes; SubBytes, whose callers
+are wrapped, keeps the vector form at every level. The harness's row is the
+guard's PIN in an unoptimised build (without it the row fails as above), and
+the optimised objects are unchanged to the instruction (the disassembly of
+`ama_aes_bitsliced.c.o` in the three library builds, before and after). The
+unoptimised x86-64 lanes therefore keep running the scalar scan and the
+optimised ones run the vector scan, and `tests/c/test_aes_bitsliced.c` holds
+whichever a build has to the FIPS 197 table on all 256 inputs.
+
+**Corrections (section 6.6).** `release.yml` said `manylinux_2_28` "has GCC
+12 baseline"; it compiles with GCC 14. `poly_normalize`'s comment, written
+this pass, said the SSE2 loop "is a ninth of the instructions the scalar one
+costs", which was never measured; it now carries the counts above. An
+earlier draft of the documentation of the S-box change quoted wall-clock
+figures from an unnamed host; they are replaced by the instruction counts.
+The taint lane's shared-object step said it ran every target whose driver
+uses public symbols only, and left out `hkdf` and `ed25519-sign-sse2fold`;
+the operand gate's shared-object step left out the second. Both are on the
+lists. That comment named six of the targets that cannot run on a shared
+object and `docs/constant-time-testing.md` four; there are twelve, each
+now named with the reason measured on the wheel compiler's shared object
+(three do not link, nine are reported at a declassification point).
+
+**Validation of this change, measured on this tree.**
+The secret-operand lane of `dudect.yml`, its steps as written. In the 26.04
+root with the lane's own compilers, gcc 15.2, clang 21.1.8 and Valgrind
+3.26: 94 of 94 runs (28 on the gcc archive, 27 on the clang archive, 25 on
+the adversarial archive, the two static listings and 12 on the LTO shared
+object), and `ed25519-sign-sse2fold` on that shared object under both gates.
+On this host with gcc 13.3, clang 18.1 and Valgrind 3.22: 69 of 69, and 25
+of 25 on the adversarial archive. The wheel compiler's steps, with
+`build-in-wheel-image.sh` run in the unpacked image (gcc 14.2.1 20250110, no
+warning): 80 of 80, which is 13 operand and 12 taint runs on the shared
+object and 28 and 27 on the archive. The count-and-taint job
+(`ghash-scalar-invariance`), its thirty-one steps as written, in the 26.04
+root: thirty pass on the first run, the extended `hkdf` driver on the
+archive and on the shared object among them, and one ended INCONCLUSIVE,
+which is recorded as observed. In the batched-X25519 step's run of the AVX2
+kernel, one measurement of sixteen read 71 instructions and 16 data
+references above the rest, and the same key class read the common figure
+when the sweep was repeated in reverse; the tool calls that a disagreement
+of its two sweeps and stops. Run again three times, the step passes. The
+cause was not found: the same measurement repeated 470 times, through the
+tool's own path and by hand, gave one total each way; process start-up
+alone gave one total in 4,000 runs; one more environment entry costs 238
+instructions or more, so it is not that; and the job's 35 completed runs on
+GitHub's runners since 2026-11-25 carry no such verdict. A count that
+depends on the key repeats in either order, so this is not one, and what it
+is stays open. `ctest` 187 of 187 (gcc 13.3, Release, no
+warning) and `pytest tests/` 11,751 passed, 33 skipped. The strict-warning
+lanes' flags with gcc and clang, unoptimised: no warning, 181 of 181 each;
+and the whole tree under `-std=c11 -Wall -Wextra -Wpedantic -Wshadow
+-Wconversion -Wsign-conversion -Werror` with both: no diagnostic. ASan with
+UBSan 181 of 181, MSan 182 of 182, TSan 119 of 119, gcc 14.2 181 of 181.
+MinGW under Wine: the stack coverage, the guard page, the register clear at
+8 levels and the harness's 130 entry points, three runs. Intel SDE as
+Nehalem, Haswell and Sapphire Rapids: the register clear at 1, 2 and 8
+levels, the harness and the coverage with no failing row, and the AVX-512
+Keccak KAT pinned. AArch64 (gcc 13.3 cross, QEMU 8.2.2): 180 of 180. The
+gate, sanitizer, MinGW and SDE runs were made before the two fixes of "What
+the unoptimised lanes found" above; those change one test's local name and no optimised object,
+and the two tests they touch were run again under ASan.
+
+**Not measured.** cl.exe: no taint instrument runs on Windows, so the
+Windows wheels' compiler is held by no lane of this kind; there the loops
+keep their scalar forms and the barrier is a `volatile` round trip (the
+`asm` one is GNU C), and what that compiler makes of either is read by
+nothing. Apple clang, which builds the macOS wheels: upstream clang 18.1 with
+Apple tuning does not run the select optimisation, which is a property of
+that compiler as measured and not of a library a lane here executes. gcc: no
+option was found that makes it emit a branch for every conditional it could,
+so its builds are held by the ordinary lanes and by the wheel-image lane. A
+select outside an innermost loop on AArch64 converts only with profile data,
+which no build here supplies. The AArch64 steps -- the clang archive, the
+adversarial archive and the two wheel-image libraries -- were written from
+cross listings and from the x86-64 runs; nothing on this host executes
+AArch64 under Memcheck, and CI's first run of them is their first
+measurement. The twelve targets that need `AMA_TESTING_MODE` are measured
+on an archive built without LTO and not on the object a wheel ships, under
+every compiler here, the wheels' included. And a path that handles a secret
+and that no driver takes is measured by nothing, which is what SHA3-512's
+second block was: the hashes are now driven through their public entry
+points at the lengths the `hkdf` driver gives them, and the released 5.0.0
+wheels were not read, only the release commit as the wheel image builds it.
+
+### What CI found in the register change: an exchange in CPU detection, two missing landing pads, a directive that outlived its statement, a CPU the runner cannot be, two counts over the line — 2026-12-05
+
+**How it was found.** CI on `f827341`, the commit of the entry below. Twelve
+checks were red, three of them roll-up gates, from five causes, and all five
+are in what that commit wrote or what it made reachable. None is a runner
+fault: each was reproduced here before it was changed, and each reproduction
+passes after. Four of the five were decided by something this host did not
+have -- the lane's compilers, Ubuntu 26.04's C runtime, a CPU with SVE -- so
+an Ubuntu 26.04 root was built here (debootstrap; gcc 15.2.0-16ubuntu1,
+clang 21.1.8, Valgrind 3.26.0, cmake 4.2.3, the packages the runner image
+has) and the lanes concerned were run in it before this was pushed.
+
+**An instruction outside the vendor list, consuming a secret (INVARIANT-12;
+the secret-operand gate's clang lane, and the Constant-Time Gate roll-up).**
+Every scrubbed exit now asks `ama_regs_wipe_level()` how far to clear, and the
+answer sits behind the once-primitive, so the first CPU detection of a process
+can run at the exit of a secret-handling call, with that call's residue still
+in the caller-saved registers. clang's `<cpuid.h>` saves `%rbx` on x86-64 by
+exchanging it with the register that receives the result: `xchg %rbx,%rsi;
+cpuid; xchg %rbx,%rsi`. The first exchange reads a register the function
+never wrote. clang 21.1 on the lane placed secp256k1 scalar-multiplication
+residue there, and XCHG is not on Intel's DOIT list: six sites in
+`detect_x86_features`, `secp256k1-scalarmult` failed. clang 18.1 emits the
+same six exchanges and passes the gate only because the register it picks
+happens to be untainted at that point, which is why the lane and not this
+host found it. gcc's header has no exchange on x86-64. Detection now issues
+CPUID in one statement of its own with `%rbx` as an ordinary output, so the
+compiler keeps it as it keeps any callee-saved register and no instruction
+of the function reads a register it did not write; the 32-bit path, where
+`%ebx` can be the PIC register, keeps the header. The lane's four steps were
+then run here on this tree, step for step as `dudect.yml` writes them
+(results under "Validation" below).
+
+*What was not done before the push, and should have been:* the gate's clang
+configuration was not run here on `f827341`. The gcc one was. A change that
+adds a call to every scrubbed exit is a change to what every secret-operand
+target executes, and both lanes are its validation.
+
+**Two assembly functions without a landing pad (five AArch64 QEMU lanes and
+their roll-up gate).**
+`tests/c/test_first_call_residue.c` has two file-scope assembly functions on
+AArch64, and under `-fno-plt` both are reached through an address loaded from
+the GOT, which is an indirect call. The build is compiled
+`-mbranch-protection=standard`; where the C runtime's objects carry the BTI
+note as well, the executable is mapped `PROT_BTI` and an indirect call must
+land on `bti c`. Ubuntu 26.04's runtime carries the note and the first child
+died of SIGILL there ("FAIL control: a child did not return its stack");
+24.04's does not, so the same recipe enforced nothing where the test was
+written. Both functions now begin with `hint #34`. The library has no
+AArch64 assembly function of its own (`tests/test_stack_scrub_surface.py`
+counts them: two, both in this test). Reproduced here by linking the test
+with a start file of its own and `-z force-bti` and running it under
+`qemu-aarch64 -cpu max`: SIGILL without the two instructions; with them the
+control and all 14 first calls pass, in each of three runs.
+
+*Correction, section 6.6.* The entry below reports the first-call test's
+AArch64 rows as run under QEMU. They were, on a toolchain where BTI is not
+enforced. That is a narrower statement than the entry made.
+
+**A directive that outlived its statement (the aarch64 benchmark lane).** The
+register instruments name SVE to the assembler for their own statements and
+ended each with `.arch_extension nosve`. That directive holds for the rest of
+the file. The benchmark lane builds with `AMA_ENABLE_NATIVE_ARCH`, which is
+`-march=native`; on a runner whose CPU has SVE, gcc 13.3 vectorises the
+harness's own loops with SVE and the assembler then refuses them: 116 errors
+in `test_stack_scrub.c`. The directives are unchanged since `58b8f70`, and
+the lane had built them on `57bbbd9` and passed; compiled here for any SVE
+target that commit's harness fails the same way (184 errors), so what
+differed between the two runs was the CPU the runner had, not the tree. A
+lane's verdict depended on which machine it drew (and went on depending on
+it for a second reason; the entry "What CI found in the carry change", same
+date). Every directive is now
+written once, behind `__ARM_FEATURE_SVE`: a unit compiled with SVE emits
+none, and names the predicate registers it writes as clobbered, which a unit
+without SVE cannot. `ama_residue_sve_build` compiles the four sources that
+reach those statements with `-O3 -march=armv8-a+sve` on every AArch64 Linux
+build, objects only, so that configuration is built on every such lane
+whatever its CPU.
+
+**A CPU the runner cannot be (the AVX-512 lane, and the CI Gate roll-up).**
+The entry below added a third row to that lane's exit step: `test_regs_wipe`
+under Intel SDE as a Nehalem, a CPU with no AVX, where the exit must execute
+no VEX instruction and clear nothing. It is the only place CI runs the exit
+at level 0. The lane is on Ubuntu 26.04, and the hosted image installs that
+release's `amd64v3` packages: libc6 2.43-2ubuntu2.7 is compiled for
+x86-64-v3, so the dynamic loader executes a VEX instruction before `main`
+(`ld-linux-x86-64.so.2+0x23cc1` in the lane's log) and, where it gets as far
+as checking, refuses the CPU by name ("Fatal glibc error: CPU does not
+support x86-64-v3"). No process on that image can be a Nehalem, whatever
+this tree compiles; `test_regs_wipe` never reached its first row. The step
+had been run here on Ubuntu 24.04, whose runtime is baseline x86-64, and
+passed. The row was moved, not dropped: `test-regs-wipe-pre-avx` runs on
+`ubuntu-24.04`, configures as the AVX-512 lane configures, builds the two
+harnesses and runs the same `on_cpu` function as a Nehalem, and `ci-gate`
+needs it; the 26.04 step keeps Sapphire Rapids and Haswell. Both jobs fetch
+the emulator through `.github/scripts/fetch-intel-sde.sh`, so its version
+and SHA-256 are written once (INVARIANT-4's discipline for a download: two
+copies of a pin are two pins). Reproduced here with that libc6 unpacked
+beside the test: started through the `amd64v3` loader under `sde64 -nhm` it
+dies as the lane's did, and through the baseline loader it passes.
+
+*Correction, section 6.6.* The entry below says CI runs the exit "under
+Intel SDE as a Sapphire Rapids, a Haswell and a Nehalem". On `f827341` the
+third never ran. It does now, in a job of its own.
+
+**Two counts over the line (Instruction Count Regression (A/B)).**
+`aes_256_gcm_encrypt` 4,500 to 4,598 Ir and `chacha20poly1305_encrypt`
+11,080 to 11,321, +2.18% each against a tolerance of 2%, with no
+acknowledgement. Both had stood inside the band since the stack clearing, at
++1.44% and +1.88% of the merge-base, which is why their entries were retired
+on 2026-11-10; the exit's register clear is 30 instructions on each (the
+same tree with `AMA_REGS_WIPE()` compiled out, gcc 15.2) and carried both
+across. The entry below measured that cost and reported it "within 0.56%":
+of the previous head, with gcc 13.3 and 14.2. The gate compares with the
+merge-base, and the A/B comparison was not run before the push. Both
+operations are acknowledged now in
+`benchmarks/instruction-count-acknowledgements.json` at the runner's own
+figures, with the cause, and `benchmarks/instruction-baseline.json` is
+re-recorded from the same job: sixteen of its eighteen rows scrub and carry
+the clear, 28 to 30 instructions each; the two verifications do not. This
+is a cost the invariant requires and is recorded as one; nothing was tuned
+to get back under the line. In the 26.04 root the runner's table is
+reproduced: with the driver compiled `-march=x86-64-v3`, which is that
+image's compiler default, the merge-base measures the runner's count on 17
+of 18 operations (`ed25519_sign` 4 Ir over) and this tree the runner's count
+of `f827341` on 17 of 18 (`kyber_encapsulate`, which draws randomness, 6
+under), and the gate passes on that measurement with the two entries and
+fails without either.
+
+**Tests, each labelled by mutation (section 6.4).**
+`tests/test_stack_scrub_surface.py`, eight new, nine mutations. The
+directives exist only behind the guard (PIN: the off-directive kept in an SVE
+unit; a statement spelling its own). The object library lists exactly the
+sources that reach them, at `-O3`, with the flag last (PIN: a source left
+out; the flag moved; `-O3` dropped). An AArch64 assembly function begins with
+the landing pad (PIN: either `hint #34` removed). Detection does not take
+CPUID from the header on x86-64 (PIN: `__get_cpuid_count` restored in
+detection; the header's macro restored in the one statement). And four rows
+compile `ama_cpuid.c` and read the object for an exchange, gcc and clang,
+with and without `AMA_TESTING_MODE`: the clang rows are PIN (they fail under
+both of the last two mutations) and the gcc rows are the control, because
+gcc's header has no exchange, so they pass either way and say only that the
+listing is being read (CPUID must be found in it). Each mutation failed the
+tests named for it and no other.
+
+One more in the same module for the moved row, and one rewritten, nine
+mutations (N1-N9), each failing the one it was made for. The exit step's CPUs
+are exactly Sapphire Rapids at 8 levels and Haswell at 2 on 26.04 and Nehalem
+at 1 in the other job, through one `on_cpu` function whose text is the same
+in both (PIN: the Nehalem row put back on 26.04; the row deleted from its
+job; the function judging by other lines in one job). The job without AVX
+runs on `ubuntu-24.04`, with no condition on the job or on its payload step,
+is needed by `ci-gate`, and configures with the AVX-512 lane's command (PIN:
+the image moved to `ubuntu-26.04`; an `if:` on the step; the job taken out
+of the gate's needs; a different configure line). Both jobs fetch through
+the script, no workflow spells a pin of its own, and the script verifies the
+digest before it unpacks (PIN: the pin written inline in a workflow; the
+script unpacking first).
+
+**Validation of this change, measured on this tree.**
+The secret-operand lane of `dudect.yml`, its four steps as written, twice.
+In the 26.04 root with the lane's own compilers, gcc 15.2, clang 21.1.8 and
+Valgrind 3.26: 74 of 74 runs passing, `secp256k1-scalarmult` on the clang
+archive among them. And on this host with gcc 13.3, clang 18.1 and Valgrind
+3.22: 28 runs on the gcc archive (the 25 targets, `aead-bulk` pinned to
+AES-NI, two with `--assume-adx`), 27 on the clang archive, the two static
+listings and 12 targets on the LTO shared object, 69 of 69. The AVX-512
+lane's steps, as written, in the 26.04 root: both kernels' KATs and the exit
+on Sapphire Rapids and Haswell; the new job's steps on 24.04: the exit as a
+Nehalem. Strict warnings (`-Wall -Wextra -Wpedantic -Wshadow
+-Wconversion -Wsign-conversion -Werror`) with gcc and clang: no warning, 179
+of 179 tests each. ASan with UBSan 179 of 179, MSan 180 of 180, TSan 119 of
+119. MinGW under Wine: the stack coverage, the register clear at 8 levels and
+the harness's 130 entry points. Intel SDE as Nehalem, Haswell and Sapphire
+Rapids: the register clear at 1, 2 and 8 levels, the harness with no failing
+row. AArch64 (gcc 13.3 cross, QEMU 8.2.2): the SVE object library builds with
+no diagnostic, and the four instruments pass as `max`, as `max` at 512 bits
+and as Cortex-A72; with BTI forced, as above.
+
+*Not measured here:* an AArch64 C runtime that carries the BTI note, of
+which the forced-BTI link is a stand-in; a host whose `-march=native` has
+SVE, of which the object library is; and the 26.04 root's compiler is the
+`amd64` build, whose default is baseline x86-64, where the runner's is the
+`amd64v3` one. The tree pins its own `-march`, so that difference reaches
+only what is compiled outside it: the instruction-count driver, above.
+
+### Registers at the public exit: three builds the harness had not run in, and a process's first call — 2026-12-05
+
+**How it was found.** CI on `57bbbd9`, the commit that measured the registers
+whole (the entry "Registers measured whole" below). Four lanes were red, and
+each was the first run of `tests/c/test_stack_scrub.c` somewhere it had not
+run: the two strict-warning lanes, which build the library without
+optimisation; the MinGW lane, which runs it under Wine (job 145566907424,
+ten rows); and cppcheck 2.19 (job 145566907273). The first-call defect
+further down was found afterwards, by measuring what this fix itself added.
+
+**What was measured (Critical: INVARIANT-6).** `AMA_API`'s
+`zero_call_used_regs("all")` clears the low 128 bits of `%xmm0-15`. Every
+other vector register was held by something a callee does, and each of the
+three was found undone:
+
+- gcc 13.3 without optimisation ends an AVX function with `leave; ret`,
+  `-mvzeroupper` or not. The three Argon2id entry points returned with 16
+  input-dependent bytes in the upper half of `%ymm1`.
+- clang 18.1 without optimisation makes a libc `memcpy` call of every
+  structure assignment, 59 of them in `ama_secp256k1.c`, none of which a
+  source wrote, and glibc's EVEX `memcpy` copies through `%ymm16-31`. Four
+  secp256k1 entry points returned with 55 input-dependent bytes in `%zmm16`
+  and `%zmm17`. Control: with `GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX512VL,-AVX512F`
+  they did not.
+- On the Windows x64 build (MinGW gcc 13 under Wine 9.0) the three Argon2id
+  entry points returned with input-dependent bytes in `%k1` and `%zmm16`.
+
+The optimised ELF library, which is what the wheels and the Linux lanes
+build, passed all 130 rows before and after; the harness had simply never
+been run on the other three.
+
+**The remedy: the exit clears them itself.** Every scrubbed entry point now
+begins its exit with `AMA_REGS_WIPE()`, the first act of
+`AMA_STACK_WIPE_BELOW()` at all 102 sites (`src/c/internal/ama_stack_wipe.h`).
+It calls `ama_regs_wipe_avx512(level)`, a frameless assembly routine in
+`src/c/ama_consttime.c` that executes `VZEROUPPER`, clears `%k0-7` and zeroes
+`%zmm16-31`, each only if the level allows it, and writes none of
+`%xmm0-15` (the low halves of `%xmm6-15` are the caller's on Windows). The
+level is what this CPU and operating system let a program execute, read by
+`ama_regs_wipe_level()` behind the same once-primitive as every other CPUID
+answer (INVARIANT-15), and it is the CPU's capability, not the library's
+dispatch choice, because libc picks its routines from the CPU. Both symbols
+are local to the shared library; the ABI test failed on them until
+`cmake/ama_exports.map` said so.
+
+**What is load-bearing (section 6.3; gcc 13.3 Release, an AVX-512 host).**
+Each callee-side rule removed alone, then with the exit made a no-op:
+
+| Removed | exit in place | exit removed too |
+|---|---|---|
+| the AVX-512 kernel's own clear | 0 of 130 rows fail | 24 entry points and the exit row |
+| `-mvzeroupper` on the AVX kernels | 0 | 34 and the exit row |
+| `-march=native` kept the host's AVX-512 | 0 | 39 and the exit row |
+| nothing else | - | the exit row alone |
+
+So an optimised build holds the property twice and an unoptimised one by the
+exit alone. The three callee-side rules stay. **Corrected (section 6.6):**
+the "Registers measured whole" entry below calls two harness results a PIN
+of a callee-side rule ("without the statement the twenty-four rows fail",
+"thirty-four rows fail"). Both were true when written and are not now: with
+the exit in place neither removal fails a row. The harness pins the
+property; the mechanisms have a test of their own, next.
+
+**`tests/c/test_regs_wipe.c` (new).** It calls the routine at every level
+the host can execute (eight on an AVX-512 host) with the whole register file
+loaded, and compares the file afterwards with exactly what that level owes;
+it checks the level against CPUID and XCR0 read in the test; and it calls an
+AVX2 and the AVX-512 four-way Keccak kernel directly, with no exit behind
+them, to read what each kernel itself leaves. **PIN**, ten mutations of the
+routine and the detection (M1-M10): the exit a no-op, no `VZEROUPPER`,
+`%zmm23` skipped on either path, `%k3` not cleared, the level never setting
+the VL or the AVX-512 bit, the level always 0, `VZEROALL` in place of
+`VZEROUPPER` (which would write the caller's `%xmm6-15`) each fail it or the
+harness's exit row on gcc Release, gcc unoptimised and clang unoptimised;
+the level always 7 passes on this host and fails under SDE as a Haswell,
+which is why CI runs it there. Three more for the kernels' rows (K1-K3): the
+AVX-512 kernel's clear removed (753 bytes), the macro leaving `%xmm22-23`
+(64 bytes), the AVX kernels built `-mno-vzeroupper` (78 bytes) each fail the
+kernel row; by the table above the first and the third fail no row of the
+harness. CI runs it under Intel SDE as a Sapphire
+Rapids, a Haswell and a Nehalem, requiring 8, 2 and 1 levels and the kernel
+rows, and under Wine as the Windows form.
+
+**Three corrections to the instrument on Windows.** Of the ten rows the
+MinGW lane failed, three were the defect above. Four were Wine: after a
+system call it returned `%xmm6-15` from a stale save when the SSE state was
+still in its initial configuration, so the reset now writes one register to
+put the component in use (`tests/c/residue_regfile.h`; corrected per section
+6.6 the same day, in "What CI found in the select change" above: that held
+on one processor and not on CI's, and the reset leaves the caller's ten
+registers all-ones instead). Three were the
+probe: it was link-time optimised against the static archive, the entry
+points were inlined into it, and their epilogues were no longer in what was
+measured; a probe is now always compiled `-fno-lto` (`tests/c/CMakeLists.txt`).
+And the new row that judges the exit loads the input into every register,
+and on Windows `%xmm6-15` are the caller's to keep: the row clears its own
+there. Removal matrix (W1-W4): the reset write removed, four rows
+fail; the exit row keeping `%xmm6-15`, that row; the exit a no-op, the exit
+row and the three Argon2id rows; LTO restored failed one run in two, so it
+is held structurally instead.
+
+**The first call of a process (Critical, and older than this change).**
+The exit's clear reads its level through `pthread_once`, so every scrubbed
+exit now makes a call into libc where some made none. Measuring what that
+call leaves found something the harness cannot see, because it calls each
+entry point twice in one process: the first call through a lazily bound PLT
+slot runs the dynamic linker's trampoline (`_dl_runtime_resolve_xsavec`),
+which stores the register file on the stack below the caller, deeper than
+the wipe that follows. On `57bbbd9`, in a program linked lazily against the
+static archive whose first library call was `ama_hmac_sha256`, 77 bytes of
+dead stack differed between two keys after the call returned, 2,721 to
+2,896 bytes below the caller under a wipe of 2,048. The exit's new call
+would have added `ama_base64_encode` to that. The shared library is linked
+`-z now` and was never affected; the archive is linked by its consumer.
+The library's objects are now compiled `-fno-plt` on ELF (`CMakeLists.txt`,
+which refuses a compiler without it), so their calls into libc go through
+GOT slots the loader fills at start-up and none can reach the trampoline,
+however the consumer links.
+
+**`tests/c/test_first_call_residue.c` (new)** is such a consumer, linked
+`-z lazy`. For each of fourteen entry points it forks three children that
+make the call as the first thing they do with the library, on input 0, on
+input 0 again and on input 1, and compares the 64 KiB below the caller: the
+two runs on one input must agree byte for byte, and no byte may differ
+between the inputs. A control makes a lazily bound call of its own with a
+word of the input in `%xmm0` and must *see* the trampoline, or the run
+fails. Six rows are entry points whose first call also runs the
+dispatcher's one-time set-up, which leaves 615 to 646 non-zero bytes as deep
+as 29,304 bytes below the caller; none depended on the input in 25 runs.
+**PIN on x86-64** (F1-F3, three runs each): without `-fno-plt` five rows
+fail (`ama_hmac_sha256` 108 bytes, `ama_sha3_256` 77, `ama_base64_encode`,
+and two of the set-up rows, `ama_chacha20poly1305_encrypt` 16 bytes 25.8 KiB
+down and `ama_argon2id` 15 bytes 29.5 KiB down, stored by the trampoline
+inside the set-up); without the flag and with the exit making no call, four
+(all but `ama_base64_encode`, which is how the exit's own contribution is
+told apart); linked without lazy binding, the control fails. **SMOKE on
+AArch64**: under QEMU the same removal failed no row, and only the control
+shows the trampoline is seen there. The Linux `C Library` lanes run it by
+name and require the control's line and the fourteen rows, because under
+ctest its skip is a pass (INVARIANT-47); eight mutations of that step and
+of the lines it reads each fail `tests/test_stack_scrub_surface.py`. Four
+corrections to this instrument on the way, each a false failure traced to
+the test and not the library: a process id in a scratch register, the
+parent's vector state, the parent's GOT pointer pushed by the trampoline
+(the child now enters through a stub that zeroes every general register),
+and the test's own input flag in a register an entry point saved (both
+inputs are now written to one address before the stub).
+
+**Not measured.** Mach-O binds through `dyld` stubs, `-fno-plt` is an ELF
+option, and nothing measures a first call there. With the dispatcher's
+auto-tuner running (the default; the test turns it off), the set-up times
+its kernels and leaves up to 2,700 bytes that vary from run to run; the
+first `ama_hkdf` showed none stable on one input and different on the other
+in five runs of each, which is a measurement and not a pin. A library
+cl.exe builds has no exit that clears a register. AGENTS.md section 11
+carries all three.
+
+**cppcheck 2.19 (High: a gate red on a correct file).**
+`src/c/avx512/ama_sha3_x4_avx512.c` refused to compile without its
+register-clearing macro by testing `#if !defined(AMA_SIMD_CLEAR_REGS_AVX512)`.
+An analyser that enumerates configurations defines such a name itself to
+get past the `#error`, as an object where the header defines a function,
+and cppcheck 2.19 under `--force` then reported the statement using it as
+a syntax error (2.13 does not). The refusal now states the header's own
+condition. The object is byte-identical (objdump, gcc 13.3), and a test
+holds the two conditions together. cppcheck 2.19 itself could not be run
+here: 2.13 is what this host has, and it is clean with CI's command; the
+observation of 2.19 is CI's.
+
+**Smaller.** CodeQL's note on `tests/test_attack_surface_map.py` (a module
+imported both ways) is resolved by reading the docstring through
+`sys.modules`. `tests/c/residue_regfile.h` compiles nothing in an
+instrumented build, where its users skip: an ASan build of this tree had
+eight unused-function warnings from it.
+
+**A link dependency this change made, and three source lists kept by hand
+(High: a build that stopped; found by `pytest tests/` before the push).**
+`ama_secure_stack_wipe()` clears the registers too, so `src/c/ama_consttime.c`
+now needs `ama_regs_wipe_level()` from `src/c/ama_cpuid.c` to link. CMake
+builds every translation unit and saw nothing; three places name sources by
+hand. `tools/constant_time/Makefile` failed to link `dudect_harness`
+(undefined `ama_regs_wipe_level`), which two CI lanes build: `ama_cpuid.c`
+is in its list, and `tests/test_makefile_targets.py` now runs `make all`
+there with the binaries sent to a scratch directory (**PIN**: with the unit
+removed it and the assertion on the list both fail). The scaffold of
+`tests/test_ghash_constant_time_gate.py` compiled that one unit as its
+"library", the probe could not be built, and both rows read `None`: it links
+both units into one relocatable object (gcc 13.3, gcc 14.2, clang 18.1, and
+MinGW under Wine by hand: 0 at `-O0`, 1 at `-O2`). And thirteen fuzz harness
+headers carried a `clang -fsanitize=fuzzer` command listing translation
+units. Run with a stub driver against `57bbbd9`, **twelve of the thirteen
+did not link there either** (undefined `ama_get_dispatch_table`,
+`ama_hmac_sha256_inner`, the hybrid-signature references of `ama_core.c`,
+a kernel compiled without its ISA flag); this change broke the thirteenth.
+Nothing ran them. The headers now name the CMake target, which built all
+seventeen harnesses on this tree, and `tools/check_fuzz_target_registration.py`
+refuses a hand-kept compile command in a harness (INVARIANT-33, INVARIANT-53;
+three mutations of the rule each fail `tests/test_fuzz_target_registration.py`).
+
+**Cost.** `benchmarks/measure_instruction_counts.py` (callgrind, N=10, an
+AVX-512 x86-64 host dispatching the AVX2 tier, Release with LTO), `57bbbd9`
+against this tree. gcc 14.2: the exit's clear adds 24 to 28 instructions a
+call (`aes_256_gcm_encrypt` 4,622 to 4,648, +0.56%, the largest relative
+move of the eighteen operations); ML-KEM and ML-DSA fell by 116 to 284, their
+libc calls having lost a PLT stub each; everything within 0.56%. gcc 13.3:
+the same, except `x25519_scalarmult` +1.18% (1,014,402 to 1,026,398): that
+compiler laid out the 21 KiB inlined ladder with a frame 32 bytes smaller
+and other spill slots, and gcc 14.2 moved it by 24 instructions. CI measures
+with gcc 15.2, which this host does not have.
+
+### The attack-surface inventory counted comments: one exported function had no test — 2026-12-05
+
+**How it was found.** The register work above added a header under
+`tests/c` whose comment names `ama_kyber_keypair()`, and
+`docs/ATTACK_SURFACE.md` reported one more C test referencing that function.
+`tools/measure_attack_surface.py` searched each suite's whole text, so a
+comment was a reference.
+
+**What that had been hiding (High: a gate that could not detect what it
+claims).** The page's verdict, held by `tests/test_attack_surface_map.py`,
+is that no exported entry point is reached by neither a C test nor a fuzz
+harness. Measured with comments and literals blanked, one was:
+`ama_print_dispatch_info`. No C test and no fuzz harness called it; a
+sentence describing it in `tests/c/test_aes_gcm_backend_introspect.c` was
+the credit. Three fuzz credits were of the same kind: `ama_sha256`,
+`ama_hmac_sha256` and `ama_secure_alloc` were "referenced by fuzz" because
+build commands in harness header comments name `ama_sha256.c` and
+`ama_hmac_sha256.c`, and a comment mentions `ama_secure_alloc()`.
+
+**The instrument.** In a C source a reference is now the identifier in
+code: comments and string and character literals are blanked first, in one
+left-to-right scan. Against the page as it stood: nineteen C-test rows and
+four fuzz rows have a lower file count, and "Referenced by Fuzz" is 75, not
+78. The Python sources are still searched whole, and the page says so and
+why: the ctypes layer names symbols in strings, and binds
+`ama_secure_mlock`/`ama_secure_munlock` through a name composed at run time
+that only a docstring spells out. That column feeds no verdict.
+
+**The test the corrected measurement asked for.**
+`tests/c/test_dispatch_info_report.c` captures the report and holds it to
+the accessors it prints from: each tier row to `ama_get_dispatch_info()`,
+the wired-backend row to `ama_aes_gcm_active_backend()` (and it must follow
+the pointer when the scalar slot is forced, while the tier row beside it
+does not move), the banner's "DETECTED", and the frame's alignment. PIN:
+eight mutations of the printer each fail it (a row printing another row's
+field, the wired row printing the tier or a cached label, a narrower field,
+a removed row, a reworded banner or annotation). One limit, stated in the
+file: two rows whose tiers are equal on the host could be swapped without
+this host seeing it. It passes on x86-64 (gcc, and under ASan/UBSan and
+Valgrind) and on AArch64 under QEMU, and compiles under the strict flags
+with gcc 13.3, gcc 14.2, clang 18.1 and MinGW-w64; it has not been run on
+Windows here.
+
+**What holds the rule.** `tests/test_attack_surface_map.py` gained thirteen
+cases: five shapes of mention that are not a reference (a sentence in a
+block comment, a line comment, a build command naming a file, a string
+literal, a comment containing apostrophes), the header that exposed the
+defect, five shapes of real reference a careless scan would lose, token
+separation, and the Python column's stated limit. PIN: with the scan
+disabled seven fail; with any one of its four alternatives removed, or
+headers excluded, or Python blanked too, at least one fails. And with the
+new C test removed, the existing gap gate fails naming
+`ama_print_dispatch_info`.
+
+**Also corrected (INVARIANT-53).** The tool's usage text gave `--check` as
+its default mode and argparse refused the flag. It is accepted now, and a
+test runs both spellings.
+
+### Registers measured whole: the AVX-512 kernel left its state in `%zmm16-31`, and the native build three more — 2026-12-05
+
+A review comment on PR #434 said that `ama_keccak_f1600_x4_avx512` returns
+with sponge state in registers no public exit clears. It was right, and
+nothing in the tree could have said so.
+
+**Measured (Critical, INVARIANT-6).** A library built with
+`AMA_ENABLE_AVX512=ON` (gcc 13.3 `-O3`, LTO, on an AVX-512 host): twenty-four
+entry points returned with input-dependent bytes in `%zmm16-31`. They are
+every ML-KEM and ML-DSA key generation, signing, encapsulation,
+decapsulation and key-check row, and `ama_keypair_generate_hybrid`,
+`ama_sign_hybrid`, `ama_kem_encapsulate` and `ama_kem_decapsulate`. In key
+generation the kernel's last call is the noise PRF, so the state left behind
+is what the secret key is sampled from. All 183 C tests passed on that
+build, `tests/c/test_register_residue.c` among them, which stores
+`%zmm16-31` and searches them: it looks for words of the values its rows
+name, and a permutation state is none of them. The default build does not
+compile the kernel (`AMA_ENABLE_AVX512` is OFF and `setup.py` never sets
+it), so no wheel had the defect. CI's benchmark build sets it, and is the
+one place a library with it was being run. (Corrected per section 6.6 in the
+entry "What CI found in the carry change", same date: that library was built
+there and loaded by nothing.)
+
+**Why no exit cleared them.** `AMA_API` is `zero_call_used_regs("all")`. In a
+baseline translation unit that is `PXOR` on `%xmm0-15`. Compiled with
+`-mavx512f -mavx512vl` it is `VZEROALL` and `KXORW` under gcc 13.3 and 14.2
+and `VXORPS` on `%ymm0-15` under clang 18.1: on none of the three does it
+emit an instruction that names a register above 15.
+
+- **The cure.** `AMA_SIMD_CLEAR_REGS_AVX512()`
+  (`src/c/internal/ama_simd_clear_regs.h`) zeroes all thirty-two registers
+  and is the last statement of the kernel, which does not compile without
+  it. Thirty-two instructions on a permutation of about 570 ns; timed at
+  570-585 ns a call with them and 560-579 without (gcc 13.3, the kernel's
+  own flags, best of fifteen runs of two million, three times each, on the
+  same shared host: inside its spread).
+- **The instrument.** `tests/c/test_stack_scrub.c` already ran 130 entry
+  points on two sets of inputs and compared what each left on the stack. It
+  now zeroes the whole vector and mask register file before each call and
+  stores it after, and a byte that differs between the two inputs fails the
+  row (`tests/c/residue_regfile.h`: `XRSTOR` and `XSAVE` over whichever of
+  `%xmm`, `%ymm`, `%k`, `%zmm0-15` and `%zmm16-31` the operating system
+  enabled, their offsets read from CPUID; on AArch64 `q0-q31`, and `z0-z31`
+  and `p0-p15` where SVE is present). It names no secret. Its summary line
+  says which registers were measured.
+- **PIN, by removal** (gcc 13.3 and clang 18.1): without the statement the
+  twenty-four rows fail; with `%xmm0-15` cleared and not `%xmm16-31`, the
+  same twenty-four; with `%xmm23` alone left out, the same. (Corrected the
+  same day, section 6.6: true when measured, and not since the public exit
+  clears these registers too. The removal now fails no row of the harness
+  and fails `tests/c/test_regs_wipe.c`; the entry above has the matrix.) With only
+  `%xmm16-31` cleared every row passes, so the lower sixteen are cleared
+  twice (here, and by the entry point's exit with the kernel's
+  `VZEROUPPER`) and the header says so.
+- **The harness, by mutation.** Ten defects planted in the measurement
+  itself, one build each: the AVX halves read from another component's
+  offset, the comparison starting eight bytes in or stopping eight bytes
+  short, the reset or the store dropped, `%zmm16-31` or `%k0-7` not copied
+  out, `%zmm16-31` left out of the components asked for, the control loading
+  nothing, and a failing row not counted. Each fails a control, the set-up
+  or the final count. Some passed the first version of the controls, which
+  was strengthened until none did: a different word is planted in each kind
+  of register and looked for at the first and the last position of each.
+
+**`VZEROUPPER` was load-bearing and unstated.** The exit's `PXOR` leaves bits
+128 and up alone, so the upper halves of `%ymm0-15` are cleared only by the
+`VZEROUPPER` a compiler puts before an AVX function's return. That is a
+tuning default: gcc 13.3 and clang 18.1 omit it under `-mtune=knl`, clang
+under `-mtune=btver2` too. With it off for the whole build
+(`-DCMAKE_C_FLAGS=-mno-vzeroupper`) thirty-two entry points returned with
+input-dependent bytes in those halves: Ed25519, Argon2id, FROST, ML-KEM,
+ML-DSA and the hybrid ones. The build pins `-mtune=generic`, so the shipped
+library was not affected (its 636 functions are unchanged by this, below);
+every AVX kernel's flags now carry `-mvzeroupper`, after which the same
+`-mno-vzeroupper` build passes all 130. **PIN:** with the kernels' own flag
+turned to `-mno-vzeroupper`, thirty-four rows fail. (Corrected the same day,
+section 6.6: with the public exit's clear in place none does, and the
+kernel row of `tests/c/test_regs_wipe.c` fails instead.)
+
+**The native build (`AMA_ENABLE_NATIVE_ARCH`), never measured before.** CI's
+benchmark lane builds it with `AMA_BUILD_TESTS=OFF`. Run on it for the first
+time, on an AVX-512 host:
+
+- **Forty-one entry points left input-dependent bytes in `%zmm16-31`** (gcc
+  13.3): with `-march=native` the general code is compiled with AVX-512 and
+  nothing can clear what the compiler puts there. `CMakeLists.txt` now takes
+  the host's AVX-512 away from the native flags, so that it stays in
+  `src/c/avx512` as in the default build. Which flags do that had to be
+  measured: gcc 13.3 needs `-mno-avx512f`; gcc 14.2 on that host (AVX10.1)
+  answers `-mno-avx512f` with a warning and leaves `__AVX512F__` defined;
+  clang 18.1 leaves it defined silently; both need `-mno-avx10.1` too, which
+  gcc 13.3 rejects. The build compiles each candidate with `-Werror` against
+  `__AVX512F__` and `__AVX10_1__`, uses the first that leaves neither, and
+  does not configure when none does.
+- **`ama_aes_sbox_consttime` kept its input in a frame** (gcc 13.3: 27 bytes
+  kept, 124 input-dependent; gcc 14.2: 35 and 124): with AVX the scan
+  becomes 256-bit code in an aligned frame, and this leaf has no wipe. gcc
+  is told not to vectorise the function where the translation unit has AVX.
+  **PIN** on both gcc versions. clang 18.1 was measured without any
+  directive and keeps nothing, so none was added for it.
+- **clang's bitsliced AES wrote 3,952 bytes under a 2,048-byte wipe** and
+  left 307 uncleared. The AES family's depth is 8,192 now (the header's rule:
+  half as much again, to the next frame function). **PIN.**
+
+After the three, the native build passes all 130 rows, stack and registers,
+on gcc 13.3, gcc 14.2 and clang 18.1, with and without the AVX-512 kernel.
+
+**AArch64: measured, nothing found.** Under QEMU (gcc 13.3): 130 rows with
+`q0-q31` as Cortex-A72, with `z0-z31` and `p0-p15` as `max`, and with the
+SVE2 kernels built at vector lengths of 128, 256 and 512 bits under the
+default selection and under each of `kyber-sve2`, `sha3-sve2` and
+`dilithium-ntt-sve2`. With `AMA_SIMD_CLEAR_REGS` emptied, 58 rows fail, so
+the check sees what that attribute does. A 2,048-bit run did not finish
+inside the time it was given and is not claimed.
+
+**Where CI measures it.** No hosted runner is sure to have AVX-512. The
+`AVX-512 SHA3 4-way KAT` lane already ran the kernel under Intel SDE; it now
+runs the harness there too, under the default selection and pinned to the
+kernel, and requires the line that names `%zmm0-31 and %k0-7`: a run that
+measured less exits 0 and would otherwise pass. Run here under the same SDE
+build (10.13.1): passes; presented with a Haswell (`-hsw`) it fails on that
+line; with the kernel's clearing removed it fails with the twenty-four rows.
+The benchmark lane builds a second tree with the tests and runs the harness
+on its native library. `tests/test_stack_scrub_surface.py` holds the text of
+all of it on hosts that cannot measure (six tests; fifteen mutations of the
+sources, the build files and the workflow, each caught).
+
+**What the default library is now.** gcc 13.3 Release with LTO, before and
+after: of 636 functions, the two AES entry points differ (they call the
+8,192-byte frame function), the 2,048-byte frame function's placement, and
+one static helper has a new name (next paragraph), with the call to it in
+`ama_keccak_f1600_x4_avx2`. `-mvzeroupper` changed no instruction. No
+operation of the instruction-count gate executes either AES entry point.
+
+**A gate this branch had been failing on one compiler.**
+`tools/check_avx_scoping.py` reads a symbol's ISA from its name. This
+branch's plane-by-plane rewrite of the AVX2 Keccak kernel added a static
+helper, `kx4_round`. gcc 13.3 `-O3` keeps it out of line, and there the
+gate reports 225 YMM instructions in a non-kernel symbol, on `480aedd` and
+on this tree alike. The gate runs in one workflow (`dudect.yml`, gcc 15.2),
+where it passed with the old name, and had not been run on a gcc 13 library
+since the helper was added. It is `kx4_round_avx2` now, the remedy the
+gate's own message names, and the gate passes on the gcc 13.3 library. No
+instruction changed.
+
+**What the native build costs.** `benchmark_c_raw` on the AVX-512 host that
+made the measurements above (gcc 13.3, Release, `-march=native`,
+`AMA_ENABLE_AVX512=ON`, one pinned core; `480aedd` against this tree, runs
+alternated, the median of three runs' medians): of 60 operations 39 are
+within 3% and the median change is -0.4%. AES-256-GCM is 8 to 9% slower at
+every size (1 KiB: 0.367 to 0.400 us), the VAES kernel no longer being
+compiled with the host's EVEX forms, and ML-DSA-65's dispatched NTT 7.5%
+slower. The other rows that moved more than 5% moved by less than their own
+run-to-run spread, or from 6 ns to 7. That lane's floors are held to 45%.
+A host without AVX-512 builds what it built before.
+
+**Corrected (section 6.6).** `INVARIANTS.md` said
+`tests/c/test_register_residue.c` held the register rule on `%zmm16-31`; it
+held it for the values it names, and the invariant now says what each test
+measures and what clears what. That test's header records the limit.
+`include/ama_cryptography.h` said the exit clears "%xmm0-15" as if that were
+the vector registers; it is their low 128 bits. The comment on
+`ama_aes_sbox_consttime` said gcc and clang vectorise the scan without
+spilling; true of the baseline and of AArch64, not of gcc with AVX. And the
+benchmark acknowledgement for `src/c/avx512/ama_sha3_x4_avx512.c` said the
+benchmark-regression build never sets `AMA_ENABLE_AVX512`; it does
+(`.github/workflows/ci.yml`), and the package loads that library first.
+(Wrong, and corrected per section 6.6 in the entry "What CI found in the
+carry change", same date: the package loads setup.py's build first, with the
+option OFF, and the acknowledgement had been right that no floored object
+contains the kernel.)
+
+**Not measured.** The registers of a library cl.exe builds: it has no such
+attribute, no exit of a Windows wheel clears a register, and the register
+check is GNU C (AGENTS.md section 11 carries it). The general registers
+under the two-input rule. `AMA_ENABLE_NATIVE_ARCH` on AArch64, which a cross
+compiler cannot build; CI's benchmark lane will be its first measurement.
+
+### The ML-KEM Montgomery test said "every input" and sampled; it now runs every one — 2026-12-05
+
+`tests/c/test_kyber_montgomery.c` holds `montgomery_reduce`'s unsigned-residue
+form (PR #434, no `CWDE` on the secret residue) bit-identical to FIPS 203's
+signed form. Its header said "over every input the library feeds it", and the
+comment on the function in `src/c/ama_kyber.c` said "checked exhaustively".
+The sweep was every `a` in [-2^20, 2^20], the int16 x int16 products on a
+stride of 7 in each factor, and the inverse NTT's `zeta * (c - t)` products on
+strides of 13 and 17: 93,737,395 of the 2,147,483,651 inputs in the documented
+domain `|a| <= 2^30 + 1`. A review comment on PR #441 pointed at the strides.
+
+- **Measured, not argued.** With the reduction made wrong by one at a single
+  input (`a` = 123456791, then -987654321, then 1073741823; one build each),
+  the sampled test printed `93737395 inputs checked, 0 mismatch(es)` and
+  passed all three. A coefficient off by one is a wrong shared secret.
+- **The sweep is the domain now.** One contiguous loop over every `a` with
+  `|a| <= 2^30 + 1`, which contains every int16 x int16 product and every
+  `zeta * (c - t)`. The same three builds fail it, each naming its input, and
+  so does the dropped correction term (1,073,741,825 mismatches). **PIN.**
+  The test also fails if its own loop covers fewer than 2^31 + 3 inputs (a
+  loop one short: `FAIL: the sweep did not cover the domain`; without that
+  count check the short loop passes).
+- **Cost, measured** (gcc 13.3.0, x86-64, this container): 2.0 s in the
+  Release build, 7.6 s at `-O0` under ASan and UBSan, 19 s under QEMU AArch64
+  and 33 s there with UBSan, the last three on a standalone copy of the loop.
+- The header, the comment in `ama_kyber.c` and the registration comment in
+  `tests/c/CMakeLists.txt` now state the sweep that runs. The old header's
+  "every zeta * (c - t)" and the source comment's "exhaustively" are withdrawn
+  (section 6.6); the reduction itself is unchanged and no mismatch was found.
+
+### The first stack measurement of a cl.exe library: the wipe failed it, and is assembly now — 2026-12-05
+
+The Windows wheels are built by cl.exe, and nothing that measures the stack
+clearing of INVARIANT-6 had ever run on a library it built: the two tests
+needed GNU C inline assembly.  `79eecfa` ported them and added a lane
+(`C Library (MSVC x64) stack tests`), with the library untouched so that
+the lane measured what ships.
+
+**Measured (Critical, INVARIANT-6).**  Run 47452133058, job 145456918265,
+runner `windows-2025-vs2026`, cl.exe 19.52.37029.0 x64, Release (`/O2`,
+LTCG), `tests/c/test_stack_wipe_coverage.c`: 13 of 13 verdicts failed.
+
+- A return address 72 bytes under every depth.  The frame function zeroed
+  its array by calling `memset` through a `volatile` pointer, and carries a
+  `/GS` cookie whose check is a call too; the address stayed below the
+  32-byte home area the function reserved for its callee.
+- Sixteen unwritten bytes directly under the calling frame, at 1,024 and
+  2,048.  cl.exe lays a frame's padding at its top; the cap's fifteen
+  scalars sat sixteen bytes lower than a GNU compiler puts them.
+- From 4,096 up, those sixteen bytes held `__chkstk`'s return address and
+  the `%r11` it saves, a call-clobbered register with whatever the primitive
+  last computed in it.
+- `ama_secure_stack_wipe()` kept a named word to fill its frame's padding.
+  cl.exe put the word in the home area and kept the padding: sixteen
+  unwritten bytes.
+
+No other lane could have shown any of this: MinGW shares the calling
+convention and none of the layout.
+
+**Fixed at source.**  On cl.exe x64 the wipe is assembly,
+`src/c/ama_stack_wipe_win64.asm` (ml64): each frame function allocates
+nothing, calls nothing and moves no stack pointer, zeroes exactly its depth
+from its own return address down, clears its home area, and leaves the
+return address the call pushed and nothing else.  `%rdi`, which `rep stosq`
+needs and the convention keeps, is saved in the first home slot under
+unwind data and the slot is zeroed by the last instruction before `ret`.
+One zero word per page is written from the top down first, so that a stack
+too small for the depth overflows on its guard.  There is no cap on that
+build, `AMA_STACK_WIPE_BELOW()` is one call there, and
+`ama_secure_stack_wipe()` is the same routine under its public name,
+exported to the linker by name.  `src/c/ama_consttime.c` keeps every other
+build's wipe unchanged; the cl.exe-only C cap is removed.
+
+**Harness defects the same run exposed.**  The lane's shell runs with `-e`,
+so the first failing test ended the step and `test_stack_scrub` never
+started; it now runs every test.  cl.exe made the home-area helper's last
+call a jump, so the control read the wrong frame (`0 of 4 written`); the
+call is no longer the function's last act.
+
+**What holds it, each by mutation (PIN)**, on the assembled routines linked
+into the MinGW build (gcc 13.2, llvm-ml 18.1, Wine 9.0), seven mutations,
+each failing at least one test: home slots not zeroed; the parked `%rdi`
+not zeroed; `%rdi` not restored; no top-down pass (the guard test, by a
+fault outside the stack); half the words; the region 64 bytes low; the
+exported wipe at 2,048.  New for this:
+`test_stack_wipe_coverage.c` calls each routine with every kept register
+holding a value and requires each back, and the routine's home area zero;
+`tests/c/test_stack_wipe_guard.c`, Linux-only until now, measures the
+overflow on Windows x64 (MinGW and cl.exe); `tests/test_stack_scrub_surface.py`
+holds the assembly's list of depths and its public depth to the headers,
+and the build's selection of it to the header's (five mutations, each
+failing).  The cl.exe lane also reads the DLL's export table back against
+the declared ABI.
+
+**Measured on cl.exe after the fix.**  Run 47460031352, job 145483207398,
+same runner and compiler, head `333d09b`.  ml64 assembled the file as
+written.  `test_stack_wipe_coverage`: every depth `wrote depth+8, 0
+unwritten, its own to 8 down`, `ama_secure_stack_wipe()` 4,104 of 4,096,
+the home area zero, the kept registers back for all twelve routines.
+`test_stack_wipe_guard`: `code c00000fd, 15728 bytes above the stack's
+lowest, called with 97696 left`.  The DLL exports the 199 names the header
+declares, `ama_secure_stack_wipe` among them.
+
+**The entry points, measured on that build for the first time (a second
+finding, Critical, INVARIANT-6).**  `test_stack_scrub` had never produced a
+verdict on a cl.exe library.  Of its 130 rows 129 passed: every wrapped
+entry point clears its depth and leaves nothing that varies with its
+input, at the depths measured on Linux.  (This entry, and the message of
+the commit that carried it, first said 130 of 131: the count had taken in
+a line of the other test.  Corrected per section 6.6.)  One failed:
+`ama_aes_sbox_consttime`, which takes a secret byte by value and is not
+wrapped, kept a 96-byte frame and left eighteen bytes of it differing with
+the input.  cl.exe vectorises the 256-entry scan, the Windows convention
+gives a function six vector registers of its own, and the compiler spilled
+the broadcast of the input byte to its frame.  Reproduced outside CI on
+the vendor's compiler (19.latest, `/O2`: the same 96-byte frame, the same
+spill).  The library's own callers were not exposed, because the key
+schedule that calls it clears 2,048 bytes below itself and its row passed;
+a direct caller of the exported function was.
+
+Fixed at source: the scan is not vectorised on cl.exe (`#pragma
+loop(no_vector)`, that compiler's own directive, in
+`src/c/ama_aes_bitsliced.c`).  The scalar scan needs five values, keeps
+them in registers and stores nothing of the input (read from the
+compiler's output for 19.29, 19.44, 19.51 and the current release).  The
+cost, read from the same output and not timed: 14 instructions per table
+entry where the vectorised loop took 62 per eight, in this function, on
+this compiler, which reaches it only from the table-scan key schedule (the
+AES-NI path has its own).  No other compiler's output changes.  The row
+that failed is what holds it (PIN: red without the directive, in the run
+above).  Measured with it, run 47463918132, job 145496491420, head
+`44d8d9d`, the same compiler: `ama_aes_sbox_consttime used 8 of 0, own
+frame 8 byte(s), input-independent`, and `130 entry point(s): cleared, and
+input-independent`.
+
+**Still measured by nothing.**  MSVC for ARM64, 32-bit x86, clang in MSVC
+mode and unoptimised builds takes the C form that failed here.
+
+**Also.**  `tools/check_headers.py` selected no `.asm` file: two tracked
+MASM sources, one under `src/c`, carried a licence header only because
+their author wrote one.  It holds them now (`;` style; PIN, two mutations).
+
+The assembly is an object library of its own in `CMakeLists.txt`, so the
+assembler is handed none of the C targets' definitions, one of which is a
+quoted string.
+
+Both benchmark baselines acknowledge the new file, which the first push of
+this entry did not (the guard needs the calibration commit, a shallow
+checkout skips it, and CI said so on five lanes).  The acknowledgement is a
+measurement: the Linux x86-64 Release library built before this pass and
+after it is the same file, byte for byte (gcc 13.3.0, SHA-256
+`555180ae…f2ee2c`), and the AArch64 disassembly of the three C files it
+edited is unchanged.
+
+**An intermittent test, made deterministic (section 5).**
+`tests/test_reference_integrity_gate.py::TestTheScanIsLinear` failed two of
+its seven rows in the full run of this pass (spans of 9.4x and 8.1x against
+a ceiling of 8, `pytest -n 8`).  The scan it times is linear; the estimator
+was not sound under load.  It took the floor of wall-clock timings, and a
+floor converges only while one scan fits inside a scheduler slice: under
+sixteen spinning processes the row failed 15 runs of 15, and still 15 of 15
+with more rounds.  It now reads the thread's CPU time where that clock
+resolves finely enough (probed at run time; wall clock otherwise) and takes
+the best of three attempts: 0 of 15 under the same load.  A control was
+added, because a timing test nothing fails is a SMOKE test: a deliberately
+quadratic scan must be refused by the same estimator (it spans about 19x),
+and a ceiling raised far enough to admit it (80) fails the control (PIN).
+
+### DIT can be set on Apple arm64, and three statements that claimed more than was true — 2026-12-05
+
+Review findings on this pull request, each checked against the tree before
+it was acted on.
+
+**`ama_ct_hw_mode_enable()` did nothing on Apple arm64 (High: a contract
+the implementation did not meet, INVARIANT-37).**  `include/ama_dispatch.h`
+said the call sets PSTATE.DIT "where FEAT_DIT is implemented", and
+`docs/constant-time-testing.md` tells every AArch64 deployment to call it
+on each thread and check for ENABLED.  The implementation had a probe for
+Linux only (HWCAP_DIT).  The macOS arm64 build, the one AArch64 platform a
+wheel is made for besides Linux, answered UNKNOWN to everything and wrote
+nothing, on cores that all implement the feature.  The mechanism was
+missing, so it was built rather than the sentence narrowed: the Apple
+build asks the system (`hw.optional.arm.FEAT_DIT`, the name Apple
+documents) and then runs the code Linux runs.  A system that does not know
+the name has not said the control is absent: the answer is UNKNOWN and the
+register is neither read nor written.  Windows on Arm still has no probe,
+and the header, `INVARIANTS.md` and the deployment requirement now say so
+and say what UNKNOWN obliges the caller to do.
+
+What holds it.  `tests/c/test_ct_hw_mode.c` asks the system itself and
+reads the register itself on Apple as on Linux.  The Apple branch was run
+under QEMU on AArch64 Linux with a stand-in for the one Apple call, on a
+core with FEAT_DIT and one without, for each of the three answers, and
+five planted defects each fail it (PIN, on that stand-in): unknown
+answered as absent; unknown not handled; enable writing when unknown (an
+illegal instruction on the core without the feature, and undetected on the
+core with it, where the test must not read the register); enable writing
+nothing; a wrong name in the library.  A wrong name in the library and the
+test alike would be UNKNOWN twice and pass, so the macOS arm64 jobs
+require the test's ENABLED line.  Measured there, run 47463918132, jobs
+145496491572 (clang) and 145496491641 (gcc), head `44d8d9d`: `probe:
+hw.optional.arm.FEAT_DIT answered (1)`, `status() matches DIT bit 24 = 0
+before enable`, `enable() leaves DIT bit 24 set in PSTATE`, `enable()
+reports ENABLED`.
+
+**A gate that read a quoted `|` as the end of a command (High: a gate that
+could not detect what it claims).**
+`tests/test_documentation_integrity_gates.py` holds every workflow line
+that runs a `tools/check_*.py` gate to flags that gate's parser declares.
+It cut the command at the first shell operator after `shlex.split` had
+dropped the quoting, so `--cc "|" --not-a-real-flag` ended at `--cc` and
+the flag was never shown to the parser.  The same cut missed an operator
+written without spaces and split a GitHub expression holding `||`.  The
+cut is now made on the line as written: quotes, escapes, `$( )`,
+backquotes, `${{ }}` and redirections are read as the shell reads them.
+Seventeen cases; five planted defects each fail (PIN).  No workflow line
+in the tree was being misread.
+
+**`wiki/Security-Model.md` said a library MSVC builds "takes the same code
+and is not measured" (Low).**  Neither half is true of x64 since the entry
+above; the sentence now says which MSVC builds are measured and which are
+not.
+
+### Two gates that passed with their property gone (issues #440, #442) — 2026-12-04
+
+Both were reported from outside against `c0f2254`, both reproduce on this
+tree, and both are the defect class of section 7's High row: a gate that
+cannot detect what it claims.
+
+**Fixed (High): the keypair-convention gate classified by name (#442).**
+`tests/test_keypair_conventions.py` promises that a new keypair function
+cannot return `(secret, public)` unnoticed.  A function named `generate_*`
+was assumed to return a dataclass and never called; two of the five were
+inspected, by a loop that skipped a name it could not find.  The six
+`*_keypair_from_seed` functions were described as "covered transitively"
+and were not discovered at all, since the pattern asked for a name ending in
+`_keypair`.  Measured on the old gate: a planted
+`generate_other_keypair` returning `(secret, public)`,
+`native_kyber_keypair_from_seed` returning secret first, and
+`generate_sphincs_keypair` degraded to a `(secret, public)` tuple each left
+it at 13 passed.  Nothing is classified by name now.  Discovery reads the
+package's syntax tree for every public function and method with `keypair`
+in its name (29, in three modules); each has a row, held to the tree in
+both directions, and each row is executed: the half offered as public must
+work as the public key of the other (re-derivation, a signature that
+verifies, an encapsulation that decapsulates) and must not with the two
+exchanged.  A dataclass is held to the same proof through its field names
+and must not be unpackable by position.  The two abstract methods are the
+only rows not called, and are checked to be abstract.  PIN: all three
+plantings fail the new gate.  Discovery remains a naming convention, and
+the module says so: a keypair function without the word in its name is not
+found.
+
+**Fixed (High): the key-format corpus gates did not read a record's class
+(#440).**  `verify_offline` required the two post-quantum corpora to carry
+`inconsistent` records and never `valid` ones, so relabelling every valid
+record passed with the positive half gone.  `verify_upstream` keyed a record
+on section, label and payload: `kind` stood in only where there was no
+label, and `arm` never, so the same relabelling matched the source
+documents; and the key was a set, so a record carried twice matched one
+published once.  Offline, `kind` and `arm` are now re-derived per record
+from its own section and label (`classify_pq` is a pure function of the
+two), both classes are required, and the number in each is pinned.
+Upstream, whole records are compared, every field, with multiplicity, and a
+difference is reported by field.  Run against the live documents on this
+date: 0 problems on all five corpora, so the stricter comparison found
+nothing the old one had missed.  PIN, each guard removed on its own: the
+positive-class check, the per-record derivation, the composition pin, the
+full-record key, the multiplicity, and the call from `verify_upstream`.  A
+move made consistently (heading, `kind` and `arm` together) passes the
+per-record check and is refused only by the pinned composition; the test
+for it says so.
+
+### Two scheduled lanes red on main, each for a reason in this tree — 2026-12-04
+
+Neither was a product defect and neither was "a flake".  Both were CI code
+that had stopped describing the runner it ran on.
+
+**Fixed: `apt-install.sh` moved off a mirror by name.**  After a stalled
+attempt the helper retries on "the other mirrors" of the image's list, and
+it knew which mirror had stalled by a constant, `azure.archive.ubuntu.com`.
+The Ubuntu 26.04 image lists a regional host at priority 1 instead.
+Measured on main, `MemorySanitizer (fast KAT lane, per-PR)`, scheduled runs
+44234913640 (2026-11-18, `us-east-2.ec2.archive.ubuntu.com`) and 46807617714
+(2026-12-02, `us-west-2.ec2.archive.ubuntu.com`): the first attempt stalled
+on the priority-1 host, the copy dropped a host that was not on the list,
+the log said "the retries use the other mirrors on it", and both retries
+fetched from the host that had stalled until the job's 360 s budget was
+spent.  The stalled mirror is now read from the list: apt fetches from the
+lowest `priority:` number (apt-transport-mirror(1)), so the best-ranked
+entry is the one left out, whatever its name.  A list that ranks no mirror
+above another cannot say which stalled; the helper says so and retries
+through it rather than guess.  `tests/test_apt_retry_gate.py`: the exact
+list of run 46807617714, a list whose preferred entry is not its first line,
+and the unranked cases, PIN by mutation (the constant fails four of them,
+"drop the first line" fails three), and a test that the script's code names
+no mirror host.
+
+**Fixed: the weekly ClusterFuzzLite prune could not finish.**  `Prune the
+corpus` failed on six of the last ten Sundays, the last three in a row
+(runs 37184225385, 38114116069, 39099727615, 43679771436, 44988104475,
+46227872449), each time with `TimeoutError: Merging new testcases timed
+out` on `fuzz_sphincs`.  `fuzz-seconds: 600` is the whole run's budget;
+cifuzz gives each of the 17 targets an equal share, 35 s, as the timeout of
+its corpus merge.  `fuzz_sphincs` signs with SLH-DSA on every input and
+merges about 10 a second under ASan (116 inputs in 12 s, run 42449562917),
+and its corpus was 521 to 649 inputs.  A merge that times out raises and
+ends the run, so the corpus is not replaced and is larger the next week:
+the failure sustains itself.  The budget is now 5100 s, 300 s a target, 4.6
+times the largest merge on record, and the job's timeout 120 minutes; a
+share is a ceiling, and the run that pruned all 17 spent 83 s there.
+`tests/test_fuzz_corpus_persistence_gate.py` holds the share to the number
+of targets `oss-fuzz/build.sh` builds and the timeout to the budget (PIN:
+restoring 600 fails it).
+
+**Corrected (section 6.6): `hybrid_combiner.py` named a construction that
+does not exist.**  Its docstring said the module used HKDF-SHA3-256 "rather
+than the experimental Double-Helix KDF", which "may be evaluated in a
+dedicated research module".  There is no such KDF:
+`double_helix_engine.py` is the non-cryptographic module its own heading
+says it is, and derives no key.  The sentence is gone and
+`tools/check_crypto_construction_docs.py` refuses the name (two cases in
+`tests/test_documentation_integrity_gates.py`; the gate fails on the old
+docstring).
+
+### An opt-in kernel left its stack uncleared; the gates that could not see it — 2026-12-04
+
+A review of this branch's own changes, each finding reproduced before it
+was touched.  Host for every figure: x86-64 with BMI2, ADX, AVX2 and VAES,
+gcc 13.3.0 and clang 18.1.3; AArch64 figures are gcc 13.3 cross-built and
+run under qemu-user 8.2.
+
+**Fixed (High, INVARIANT-6): `ama_x25519_scalarmult_batch` returned with
+3,457 bytes of scalar-dependent stack uncleared under
+`AMA_DISPATCH_USE_X25519_AVX2=1`.**  The entry point shared the X25519
+family's 4,096-byte wipe, measured under the default selection; the opt-in
+four-way AVX2 ladder writes 11,280 bytes (`-O3`, LTO; 10,032 at `-O2`,
+10,424 at `-Os`, 8,512 with clang `-O3`; 25,424 and 26,352 unoptimised).
+`test_stack_scrub` with the variable set says so in one line; no lane ran it
+that way.  The entry point now has a depth of its own, `X25519_BATCH`
+(16,384 optimised, 196,608 unoptimised), and the public header's stack
+requirement names it.
+
+**The gate that missed it.**  `tests/c/test_stack_scrub.c` ran once, under
+the default kernels.  It now runs once more under every `AMA_DISPATCH_ONLY`
+slot (`stack_sweep__<slot>`, 18 cells, behind the known-answer sweep's
+guard so a pin the host did not honour is not a second scalar run):
+eight x86-64 cells pass here, six NEON cells pass under QEMU, the SVE2 and
+AVX-512 cells skip on hosts without the silicon.  PIN: restoring the old
+depth fails `stack_sweep__x25519-avx2`; removing a cell fails
+`tests/test_stack_scrub_surface.py`.
+
+**Fixed (Medium): on a stack too small for it, the stack wipe zeroed the
+neighbouring mapping before it faulted.**  The wipe's frame is the whole
+depth and its wide store starts at the lowest byte, which on a short stack
+is past the guard page.  A compiler that probes large frames
+(`-fstack-clash-protection`, Ubuntu's gcc default) faults first; clang and a
+stock gcc do not, and there 8,384 bytes of the mapping below a 16 KiB stack
+were zeroed before SIGSEGV.  Both assembly forms now write one word per
+4,096 bytes from the top of the frame down before the wide store, so the
+first write to leave the stack lands on its guard.
+`tests/c/test_stack_wipe_guard.c` (Linux, x86-64 and AArch64) measures it:
+PIN with clang, with `gcc -fno-stack-clash-protection` and with the AArch64
+cross gcc under the same flag; SMOKE with Ubuntu's gcc, where the compiler's
+probe is a second guard (AGENTS.md 6.3).  Not changed, and stated here
+rather than implied: the library's own large frames (ML-DSA signing,
+154 KiB) are probed only where the compiler does it, and an argument error
+now needs the family's depth of stack as a successful call does.
+
+**Measurement gap closed: the secret-taint lane ran one P-curve and one
+ML-DSA parameter set.**  `nistp-ecdsa` ran P-256 while
+`CONSTANT_TIME_VERIFICATION.md` credited it with P-384 and P-521; `ml-dsa-sign`
+ran ML-DSA-65's deterministic signer, which never enters the eta = 2 arms
+of ML-DSA-44 and -87.  Both drivers now run every curve (key derivation,
+two raw signatures, ECDH) and every parameter set (deterministic and hedged
+signer).  First runs: no report.  PIN, by planting a key-dependent branch
+in `nistp_mont_mul` for six limbs only and for nine only, and a
+secret-coefficient branch in `dil_polyeta_pack` for k = 4 only and k = 8
+only: the old drivers pass all four libraries, the new ones fail all four.
+
+**Fixed (High): the operand gate passed a secret-selected indirect call.**
+A branch-only site is adjudicated by a Memcheck run of the same driver, and
+the gate recounted that run's log for "Conditional jump or move" lines only.
+Memcheck words a secret used as a call target, a jump target or an address
+"Use of uninitialised value": a `call rax` through a table indexed by a
+password-derived bit, planted in `ama_argon2id_core`, was adjudicated at
+"0 report(s)" over a log holding the report, and passed.  The gate now keeps
+the taint lane's own count.  PIN (the planted archive fails; restoring the
+recount passes it).  An unconditional Memcheck run for the operand-only
+`argon2id` target was tried and withdrawn in the same pass: on the shipped
+shared object, where the declassification points are no-ops, it reports
+RFC 9106's reference index (4 reports), which is the algorithm.  On the
+testing archive that run reports nothing (gcc 13.3; `ama_argon2.c` rebuilt
+with clang 18.1); it is a measurement of this date, not a standing lane.
+
+**Fixed (Medium): four gates that could pass with their property broken.**
+`check_ct_markers.py` pinned how many declassification points a file has,
+not what each declassifies, and looked for a later write only inside the
+enclosing block: re-pointing ML-KEM's verdict marker at the shared secret
+passed.  It now pins the argument of all 54 points in source order and
+scans to the end of the function, through member, index and dereference
+forms (writes through an alias are still not seen, and its docstring says
+so).  `check_ct_operand.py --static`, the only lane over AVX-512, VAES and
+SVE2 code no runner executes, required one instruction in total: an empty
+or stub member passed.  Each member now names the kernels it must define
+and an instruction that proves they were compiled as such; the five SVE2
+placeholders must be empty.  `check_workflow_commands.py` dropped every
+`runs-on` it could not resolve (a conditional expression, `fromJSON`, a
+group with string `labels`, a dotted matrix key); each is now resolved or a
+finding.  `check_ghash_constant_time.py --assume-adx` passed on the wiring
+line alone; the count and taint lanes now require the MULX kernels to have
+executed, as the operand lane already did.  Each PIN by mutation, in the
+gate's own test module.
+
+**Fixed (Low): a negation anywhere in the 40 characters before it exempted
+a constant-time claim from the registry.**  "Never branches on its input and
+is constant-time" counted as a non-claim.  A negator now exempts the phrase
+only when it governs it.  The test that "every registered lane runs" was one
+substring assertion; it now reads `dudect.yml` and requires every registry
+target to run, on the test archive, in a job the gate both needs and checks.
+
+**Corrected after the first push (section 6.6): three red lanes, two causes,
+both in what this entry added.**  The `--static` cases above were assembled
+with the host's `as` and ran wherever one exists, but the lane judges ELF
+members: on Windows the objects are PE-COFF, and both Windows pytest lanes
+failed five cases with the tool's own INCONCLUSIVE.  Those cases now run
+where the assembler writes ELF; what a non-ELF member gets is held on every
+host by a case of its own; and `object_isa` answers "not ELF" on a host with
+no `readelf` (stock macOS), where it raised.  PIN by mutation, both.  And
+CodeQL read `"ubuntu.com" in line`, in the test that the apt helper names no
+mirror host, as a URL check that a prefix could defeat.  It is a search of
+script text and is now written as one, a pattern that also covers the
+escaped spellings; PIN against three spellings of a host planted in the
+helper.
+
+**Not changed, recorded.**  The register-clearing scan's three controls
+still skip on AArch64 (the compiler there emits neither the cold partition
+nor the tail call they plant), so the scan runs there without them.
+
+### Hybrid KEM decapsulation accepts the `bytes` key its signature promises — 2026-12-03
+
+**Fixed.**  `HybridKEMProvider.decapsulate`, and so
+`AmaCryptography(algorithm=HYBRID_KEM).decapsulate`, raised `TypeError` for
+every `bytes` secret key, a type its `Union[bytes, bytearray]` annotation
+accepts.  It cut the X25519 and ML-KEM parts as `memoryview` slices of the
+caller's key, and the ctypes boundary (`pqc_backends._borrow`) refuses a
+read-only view of part of a buffer rather than copy it.  A `bytearray` key
+worked, which is what `KeyPair.secret_key` holds, so every round trip in the
+suite passed.  Measured across the six providers and six facade algorithms
+that mint a keypair: this was the only path refusing `bytes`.  The secret
+parts are now cut by `_borrowed_part`, the rule hybrid signing already
+follows: a plain slice of `bytes`, a borrowed writable view of a `bytearray`.
+The wire format, the transcript and the `bytearray` path are unchanged.
+
+`tests/test_secret_wipeability.py`, both PIN by mutation.
+`test_hybrid_decapsulation_accepts_either_key_type` (provider and facade,
+`bytes` and `bytearray`): restoring the views fails its two `bytes` cases.
+`test_hybrid_decapsulation_lends_a_bytearray_key_without_copying_it`:
+cutting plain slices, which would hand both component calls unwiped copies
+(INVARIANT-6), fails it.  The zero-copy split had no test before.
+
+**Fixed, same method.**  A decapsulation that raised left the caller's
+`bytearray` key pinned for as long as the caller held the exception:
+`secret_key.clear()` raised `BufferError`, because the traceback kept the
+frame, and the frame kept the views of the key (in-place zeroing still
+worked, so no secret outlived its wipe).  Reported by Copilot on #441's
+P-384 suite; measured on main's X25519 suite too.  The public halves are now
+copied out through a view released before either component call, and the
+secret parts are lent through `_Borrowed`, which ends the loan on every path
+and clears a failed callee's finished frames -- what hybrid signing already
+did.  `test_a_failed_hybrid_decapsulation_does_not_pin_the_callers_key`
+(the library's own low-order refusal, and a refusing ML-KEM half) is PIN:
+leaving either the public view or the plain secret views in the frame fails
+both cases.
+
+### Every constant-time claim measured or withdrawn; declassification points and barriers that cannot move unseen — 2026-11-22
+
+Measured on an Intel Xeon @ 2.10 GHz (x86-64), gcc 13.3.0 and clang 18.1.3,
+Release, LTO off; dudect at 100,000 measurements on one core.  Details and
+every figure: CONSTANT_TIME_VERIFICATION.md, "Claim Registry, Repairs and
+Review (2026-11-22)".
+
+**Claims.**  `tools/check_ct_claims.py` (new, CI `ci.yml`) attributes every
+sentence in `include/*.h` that claims constant time to a public function and
+requires a dudect lane that calls it, plus a blocking count or taint target
+where every lane is info-only.  25 errors on the prior tree, 0 now: 19 claims
+registered and measured, 3 withdrawn.  Eight lanes added to
+`tests/c/test_dudect.c` (Base64 encode/decode, the three AES-256 consttime
+entry points, secp256k1 seckey verify/tweak-add, and pubkey-from-privkey
+info-only); first run |t| <= 2.53, run PASS.  A planted early exit in
+`ama_aes_sbox_consttime` failed its lane at |t| = 1560 in 3 of 3 rounds.
+`ama_keypair_generate`, `ama_sign` and `ama_verify` lose the "(constant-time)"
+they carried (ML-DSA signing is the INVARIANT-12 carve-out, ML-DSA/ML-KEM key
+generation rejection-samples, verification has no secret); the AES S-box's
+header described a tower-field circuit the code never contained.
+`DUDECT_MAX_LANES` and `DUDECT_ROUNDS_MAX_LANES` go to 48, tied by a
+`_Static_assert` -- raising the first alone aborted a run after a full round.
+
+**Secret-dependent paths.**  21 public entry points taking secret material
+were reached by no taint driver; the new `api-surface` taint target reaches
+them and reported 23 sites, every one a branch on a value the function
+publishes with no declassification point.  Repaired in `ama_ascon.c`
+(decrypt verdict), `ama_nistp.c` and `ama_secp256k1.c` (r, s before DER),
+`ama_dilithium.c` (private-key check: three predicates folded into one
+branch-free verdict, so its timing no longer separates a t0 mismatch from a tr
+mismatch), `ama_kyber.c` (pairwise verdict) and `ama_agent_binding.c`
+(binding verdict in context derivation and the bound HKDF).  0 reports after,
+under gcc and clang; the secret-operand gate passes on both; removing any of
+the six new points fails the target again (1 to 8 reports).
+
+**Markers.**  `tools/check_ct_markers.py` (new, CI) pins 54 declassification
+points and 72 optimizer barriers per file, fails a write to a declassified
+object later in its block, and requires each point's argument comment.
+`tests/test_ct_barrier_opacity.py` shows the barrier hides a mask's range
+from gcc and clang at -O2, -O3 and -O3 -flto, and fails in all six with the
+barrier's `asm` removed.  The Memcheck taint lane gains a positive control: a
+no-op `TAINT` used to print PASSED, and now reports INCONCLUSIVE.
+
+**Composition claims.**  docs/DESIGN_NOTES.md section 5 states, in one place,
+what the hybrid signature, the KEM combiner, the adaptive posture and the
+composed package claim and where each claim stops, pinned by
+`tests/test_composition_claim_boundaries.py`.  Corrected on the way: the
+package's quantum bound (category 2 -- SHA3-256 collision -- not "2^128 via
+Grover"), "all layer keys are HKDF-derived" (the HMAC key never was),
+"pending actions require acknowledgement" (they execute when the grace period
+expires), CRYPTOGRAPHY.md's v1 hybrid pseudo-code and unprefixed combiner,
+and the combiner docstring's "formal IND-CCA2 security proofs".  No claim was
+added.
+
+**AI-assisted code.**  Every line of the 34 secret-handling C files traces to
+an AI-authored or AI-co-authored commit.  The review recorded in
+CONSTANT_TIME_VERIFICATION.md maps each to its official vectors and its
+constant-time instruments; it was performed by an AI agent and is not a
+substitute for human review, which remains outstanding.
+
+### Dead stack cleared at every secret-handling entry point, once per call, on three platforms; the review notes left open on #434 — 2026-11-10
+
+Copilot's overview of `ab184a2` ended with two findings it did not publish as
+threads, "overstated SHA-3 guard effectiveness" and "SVE2 security coverage",
+and three of its threads had asked for a probe and been answered with a fix
+and a unit test: a packed-conversion probe, a failed-exclusive-store probe,
+and an assertion that a named kernel executed in the count and taint lanes.
+This entry is those five. Each was taken to the instrument it was about, and
+the first turned out to be a Critical (section 7): secret material in dead
+stack, in the shipped build, under rows that read clean.
+
+**The SHA-3 guard (INVARIANT-6).** `src/c/internal/ama_keccak_round.h` said
+an optimised build keeps the Keccak lanes in registers, and cited the
+dead-stack row of `tests/c/test_register_residue.c` as clean on every Release
+lane. The row is clean because it looks for the whole 32-byte value. Looked
+for one 8-byte word at a time, the shipped build (gcc 13.3 -O3, LTO, x86-64)
+had in its dead stack after the call: three of the four words of an
+HKDF-SHA3-256 output, three of four of a SHA3-256 digest and one of its
+message, seven of eight of a SHA3-512 digest, three of four of a SHAKE256
+output, two words of ML-KEM's implicit-rejection seed `z`, and sixteen bytes
+of a SHA-256 digest. The scalar permutation spills 8 of its 25 final lanes
+and the AVX2 four-way kernel 69 of 100; x86-64 has fifteen general registers
+for twenty-five lanes. The comment is corrected (section 6.6). The cause was
+not SHA-3's: a compiler's spills have no names, `ama_secure_memzero` scrubs
+names, and every primitive has spills.
+
+*Cure.* Every secret-handling export is two functions
+(`src/c/internal/ama_stack_wipe.h`): an implementation that is never inlined,
+and an exported half that holds its caller's pointers and lengths and nothing
+else, calls it, and zeroes the stack below itself. A function cannot do this
+to its own frame, which is live, nor reliably to its callees': it may hold a
+word of the secret in a callee-saved register, and the next function it
+calls, the wipe included, pushes that register into the region being cleared
+(measured: a SHAKE256 message word eight bytes under a return address). 91
+exports have the shape, the two Ascon-AEAD128 entry points that already had
+it among them, and hybrid signing has it inside `ama_sign`. Eleven more are
+one call of such an entry point and nothing else (the `ama_kyber_*` and
+`ama_dilithium_*` names, three ECDSA conveniences); they cleared their stack
+too until the instruction counts showed each call zeroing its depth twice.
+Each entry point clears a depth measured for its family, 22 families from
+1,024 to 176,128 bytes, taken as the largest stack any entry point of the
+family wrote over seventeen optimised builds (gcc 13.3, gcc 14.2 and clang
+18.1 on x86-64; gcc 13.3 and clang 18.1 on AArch64 under QEMU; -O1 to -O3,
+-Og, -Os; with and without LTO, AVX-512, SVE2 and UBSan) and five unoptimised
+ones, which have a column of their own because an unoptimised build is a
+different program (the X25519 batch entry point writes 109 KiB there and
+under 5 KiB optimised). The figures were measured again on the shape this entry ends with; no row
+moved by more than 249 bytes.
+
+The wipe is `AMA_STACK_WIPE_BELOW(depth)`: one frame of exactly the depth,
+zeroed by `rep stosq` on x86-64 and by `stp xzr, xzr` on AArch64, and then a
+cap of scalar stores over the top of that frame, where its padding and its
+stack-protector canary are. It is a macro, the zeroing is inline assembly and
+the order is what it is for measured reasons, each of which the tests below
+failed on the shape before it:
+
+- one frame, not a chain of 8 KiB frames: every link began with sixteen
+  bytes its own function never wrote, the padding beside its return address
+  and canary, deep inside the region being cleared;
+- two calls made by the clearing frame itself, not by an inline function: in
+  an unoptimised build the function was a real one, and four key-dependent
+  bytes of the AES-256 key expansion stayed in its alignment word after
+  `ama_aes256_key_expansion_consttime` returned (gcc 13.3, no -O);
+- no helper and no parameter: the helper that held `memset` left its own
+  return address, frame pointer and arguments below the array it zeroed in an
+  unoptimised build (36 bytes, gcc 13.3 -O0; 60, clang 18.1 -O0), which a
+  reader of that stack cannot tell from a primitive's residue;
+- `ama_secure_stack_wipe()` keeps no local and takes its own frame address,
+  which makes the compiler keep a frame pointer there: without it the
+  function's own frame had eight unwritten bytes, where the first words of
+  the caller's last callee had been, in an unoptimised x86-64 build and, on
+  AArch64, in the Release build itself (`-fomit-frame-pointer` saves the link
+  register alone in a sixteen-byte slot; gcc 13.3 and clang 18.1 at every
+  level). The header had said AArch64 has no such word;
+- the cap last, not first: see Windows, below. On the other two platforms
+  the order was not a defect, and last is still better: the canary the frame
+  function leaves is overwritten too, and nothing of the wipe's own remains
+  under the caller but one return address.
+
+*One wipe per call.* The entry points were first called by the library
+itself, because that is what the code already did: HMAC called `ama_sha3_256`,
+ML-KEM and ML-DSA called `ama_shake256` and the incremental SHAKE functions,
+FROST called the Ed25519 scalar functions, AES-GCM's portable path called the
+constant-time block function for every block. Each of those calls cleared a
+depth under a caller that was about to clear it again, or under verification,
+which holds nothing to clear. Attributing the instruction-count A/B function
+by function found it: thirteen wipes in one HKDF-SHA3-256 derivation, and,
+measured under callgrind (gcc 14.2 -O3, LTO; `5536e51`, then the library
+calling the public names, then this commit), SLH-DSA-SHAKE-128s key
+generation at 1,671,969,251, 2,077,690,027 and 1,637,443,236 instructions and
+its verification at 12,296,127, 15,256,243 and 12,044,167. A quarter more,
+for an operation that handles no secret, and no gate would have said so:
+nothing in CI counts instructions for SLH-DSA. Twenty-five entry points now
+have a third function, `ama_x_inner`, which is the work and clears nothing
+(`src/c/internal/ama_scrubbed_inner.h`); the implementation half is one call
+of it, and 93 places in the library name it. An inner function may be
+inlined into its caller, as these calls were before, which is why the two
+SLH-DSA figures end below where they started. The exception is deliberate:
+hybrid signing calls two entry points, each of which clears its own depth,
+and its pair clears only what it wrote outside them (2 KiB, where an inner
+call of ML-DSA signing would make it 172).
+
+*Windows x64.* The two stack tests ran on Linux only (so this said; they ran
+on macOS too, corrected below). Built for Windows with
+MinGW (gcc 13.2) and run under Wine 9.0, `test_stack_scrub` failed 29 of 132
+verdicts with up to eight input-dependent bytes, and
+`ama_secure_stack_wipe()` left 32 bytes of its own frame unwritten. The
+convention does two things System V and AAPCS64 do not. A caller reserves a
+32-byte home area above every return address, which is the callee's to write;
+a primitive may leave anything there, it is inside the frame that then clears
+its stack, and nothing laid below that frame reaches it. And a frame of a
+page or more is probed by `___chkstk_ms` before it is allocated, which pushes
+`%rcx`, a call-clobbered register that holds whatever the primitive last
+computed in it; the push landed in the frame function's padding after the
+cap had zeroed it. On Windows x64 the cap is therefore a function of its
+own: it runs second, and writes the home area and the fifteen words under
+its return address. With a GNU compiler it is assembly, so that its layout is
+no compiler's choice. For MSVC, which has no inline assembly on x64, it is
+the same stores in C through `_AddressOfReturnAddress()`. Two things stood
+in the way of measuring any of this and are fixed where they were: a consumer
+of the static test archive was given `__declspec(dllimport)`, so every C test
+linked on Windows only where `-flto` happened to resolve it; and the test
+archive called a path helper that does not exist on Windows, an implicit
+declaration (an error from GCC 14 on). Both tests now build and pass there in
+five configurations (Release, `CMAKE_BUILD_TYPE=None`, Debug, MinSizeRel, LTO
+off), `test_stack_wipe_coverage` reads the home area back, and the gated
+MinGW job of `ci-build-test.yml` runs both under Wine on every pull request,
+where a skip is a failure (INVARIANT-47).
+
+*What holds it.* Three tests, none of which names a secret.
+
+- `tests/c/test_stack_scrub.c`, 130 rows, one per entry point, against the
+  shared library. The stack is filled with a pattern; after the call every
+  byte under the entry point's own frame must be zero or still the pattern,
+  the lowest byte written must be as deep as the family's depth, and the
+  bytes of the frame itself must be identical after a second call on
+  different keys, messages and seeds. Two controls must fail their own check
+  or the run is void.
+- `tests/c/test_stack_wipe_coverage.c`, 12 rows, the wipe alone: filled with
+  one value and wiped, then with another and wiped again, no byte within the
+  depth may hold both fills (it was written by neither wipe); the lowest
+  byte written is no more than 128 past the depth; and nothing but zero lies
+  under the wipe frame's own header. On Windows a thirteenth writes the home
+  area as a callee would and reads it back after a wipe.
+- `tests/test_stack_scrub_surface.py`, 8 tests, on every host: each of the
+  199 exports is a scrubbed entry point (92, with `ama_secure_stack_wipe`),
+  or has a row of its own (six leaf helpers, four generic forwarders, the
+  eleven one-call forwarders), or is on an inventory of 86 functions that
+  are given no secret, grouped by what they are given; an exported half is
+  exactly call, wipe, return; its row names the family it clears; both depth
+  columns give every family a depth, the unoptimised never the shallower;
+  every depth has one frame function, declared, defined, kept out of the
+  export table and measured; no code under `src/c` names a scrubbed entry
+  point but the forwarders and hybrid signing; and every inner function is
+  declared, localised in the version script, free to be inlined, and reached
+  from its entry point by a half that is one call of it.
+
+Mutation (section 6.2), on the settled tree: x86-64 gcc 13.3, Release with
+LTO and `CMAKE_BUILD_TYPE=None`; AArch64 gcc 13.3 Release under QEMU; Windows
+x64 MinGW gcc 13.2 Release under Wine. Every mutant rebuilt from a touched
+source.
+
+| Mutation | Result | Label |
+|---|---|---|
+| the wipe removed from `ama_sha3_256`'s exit | `test_stack_scrub` fails that row on x86-64, both builds, and on Windows (233 bytes kept at 767 down, 8 input-dependent, x86-64 Release) | PIN |
+| the cap removed | `test_stack_wipe_coverage` fails all 12 rows on x86-64, both builds, and on AArch64 (15, 8 and 7 unwritten bytes); on Windows 4 of its rows and 28 verdicts of `test_stack_scrub` | PIN |
+| the cap first, the frame second | nothing on x86-64 or AArch64, where both orders hold; 28 verdicts of `test_stack_scrub` on Windows | PIN on Windows |
+| implementations may be inlined | 18 verdicts of `test_stack_scrub`, 4 rows of the coverage test, 3 of `test_aead_stack_residue` | PIN |
+| Ed25519's depth 16,384 to 4,096 | 4 verdicts of `test_stack_scrub` (533 bytes kept at 6,391 down); `test_ed25519_stack_residue`, which looks for named values, passes | PIN |
+| the 1,024-byte frame function lays 2,048 | the coverage test's EXACT check, that row | PIN |
+| the frame function zeroes half of its array | 222, 219 and 227 verdicts of `test_stack_scrub` on x86-64, AArch64 and Windows, all 12 coverage rows on each, 3 AEAD and 4 Ed25519 residue rows | PIN |
+| no frame address taken in `ama_secure_stack_wipe` | the coverage test, 7 unwritten bytes, on x86-64 Release, AArch64 Release and Windows; nothing in the unoptimised x86-64 build, where the compiler keeps a frame pointer anyway | PIN |
+| hybrid signing's wipe removed | `ama_sign_hybrid` fails in both unoptimised builds (3 input-dependent bytes on x86-64, 4 on AArch64); nothing optimised, where the address stays in a register | PIN, unoptimised |
+| the heap not moved before the second pass, with that wipe removed | nothing: the row passes again (x86-64 Release, AArch64 unoptimised) | what pins the row above |
+| Windows: the cap does not write the home area | the coverage test: `ama_secure_stack_wipe()` (31 unwritten bytes) and the home-area row (4 of 4 words) | PIN |
+| Windows: the cap writes thirteen words, or three, in place of fifteen | nothing: three reach all the frame function leaves on this build | margin, not a pin |
+| Windows: the harness leaves `%xmm6` to `%xmm15` as they are | the `ama_aes_sbox_consttime` row (16 bytes) | PIN, of the harness |
+| `AMA_KECCAK_WIPE_LOCALS` compiled out of the unoptimised build | nothing | SMOKE: second of two |
+| SLH-DSA's two error-exit wipes removed | nothing, either build | SMOKE: first of two |
+| the value barrier removed from `fe64_store64_le` | nothing | SMOKE for the residue rows |
+| ten edits of what the two new surface tests read (a call, a macro and a function pointer naming an entry point; an inner function undeclared, exported, never-inlined, or for no entry point; a half that does more than call; the exception list) | one test each | PIN |
+| eight edits of what the other six read | one test each | PIN |
+
+The hybrid row was not a pin until the harness moved the heap. Both passes of
+`test_stack_scrub` used to see the same heap, so the address hybrid signing
+keeps of its wrapped message compared equal, and with that wipe removed, and
+then with the pair merged back into one function as well, every row passed on
+five builds. The test now takes and keeps a block of every size before its
+second pass, a third control requires an allocation's address left in a frame
+to show, and the row fails as above. On Windows the first run of this batch
+missed one mutation for a reason of the harness's own: the leaf that marks
+where a read ends had a frame there, seventeen bytes under the caller where
+System V puts it nine, and the word directly under a return address was never
+read. The mark is taken without a frame on Windows (and, since the
+correction below, is the calling frame's stack pointer on every platform).
+
+Three older guards are redundant for the residue property, and their comments
+and the tests that cited them say so: the Keccak local scrub, the SLH-DSA
+error-exit wipes, and the X25519 value barrier (which has another purpose,
+stated where it is defined). The hybrid pair exists for what an unoptimised
+build keeps in the helper's frame, the address of the wrapped message's
+allocation. That is no secret, but it is not the caller's pointer either,
+which is the shape's own rule.
+
+*Corrections to the harnesses themselves* (section 6.6), each found by a
+configuration and not by reading: the uncleared-frame control put its copy
+above its gap under clang with a frame pointer and saw nothing, so it is two
+functions now; a leaf helper's frame under UBSan had a clean gap longer than
+the run heuristic allowed, so the rule is a fixed 512 bytes and not a run;
+under LTO the exported wipe was inlined into the test's call site, so the
+frame being measured did not exist and the row passed against a function with
+an unwritten alignment word (it is called out of line, which is what let the
+AArch64 Release build fail it); and on Windows the harness left `%xmm6` to
+`%xmm15`, which that convention keeps across a call, as it found them, so a
+leaf helper that saves them showed sixteen bytes of the harness's own state.
+
+*What it costs, and what it asks.* A depth is stack the entry point touches
+whether or not a call used it, so the depths are also each family's stack
+requirement, and `include/ama_cryptography.h` says so beside
+`ama_secure_stack_wipe`. `tests/c/test_pq_parser_stack.c` already budgets
+the stack of the entry points a key file or a signature can reach, and the
+first depths, set at half as much again as measured, failed it (63,688 bytes
+against 49,152; 96,456 against 81,920; 194,760 against 180,224). The budgets
+were right and stand; the four post-quantum families clear 1.14 to 1.46
+times what was measured instead of 1.5, which their fixed-size frames allow.
+Instruction counts, `5536e51` against this commit (callgrind, gcc 14.2,
+x86-64 with AVX2 and BMI2, difference method at N=10):
+
+| Operation | Before | After | Change | Of which |
+|---|---:|---:|---:|---|
+| `aes_256_gcm_encrypt` | 5,091 | 4,617 | -474 | the 4 KiB wipe was an 8,192-byte frame whose upper half one `rep stosl` cleared in 1,024 counted steps (1,041); it is one `rep stosq` of 512 and a cap (564) |
+| `chacha20poly1305_encrypt` | 11,507 | 11,033 | -474 | the same |
+| `sha512`, `x25519_scalarmult` | | | +564 | one 4,096-byte wipe |
+| `sha3_256`, `sha3_512` | | | +311 | one 2,048-byte wipe |
+| `hmac_sha3_256` | 53,535 | 53,859 | +324 | one 4,096-byte wipe, less what the inner calls save |
+| `hkdf_derive` | 40,678 | 41,280 | +602 | one 8,192-byte wipe (1,042), less the same |
+| `kyber_keygen` | 508,667 | 521,618 | +12,951 | 45,056-byte wipe 5,691; the rest is the benchmark's link |
+| `kyber_encapsulate` | 580,523 | 592,443 | +11,920 | the same |
+| `kyber_decapsulate` | 750,274 | 763,481 | +13,207 | the same |
+| `dilithium_keygen` | 910,247 | 926,048 | +15,801 | 77,824-byte wipe 9,819; the rest as for ML-KEM |
+| `dilithium_sign` | 6,351,422 | 6,371,594 | +20,172 | 176,128-byte wipe 22,203 |
+| `dilithium_verify` | 989,483 | 988,422 | -1,061 | no wipe: verification holds no secret |
+
+"The benchmark's link" is a property of the instrument and not of the
+library, and it is recorded because the gate cannot tell the two apart. The
+instruction-count driver is linked whole-program from the static archive, and
+that link used to specialise the ML-KEM-1024 and ML-DSA-65 paths for constant
+sizes; with the implementation half out of line it no longer does, and an
+8 KiB zero fill in `kyber_keygen_internal` is emitted as `rep stosb` where it
+was `rep stosl`, which callgrind counts four times over. The shared library
+never had the specialisation: `rep stos %al` in that function at `5536e51`
+and at this commit. The acknowledgement file's entries for the six
+operations that leave the 2% band were recorded as predictions, from the
+runner's own count of `5536e51` and these local changes, and carry the
+runner's own measurement since 2026-11-11 (below). The two AEAD entries are
+retired, since those operations are back within tolerance of the merge-base.
+
+*What an unoptimised build cannot have.* The six leaf helpers
+(`ama_consttime_memcmp`, `_copy`, `_swap`, `_lookup`, `ama_secure_memzero`,
+`ama_aes_sbox_consttime`) keep no frame when optimised, and their rows hold
+them to that. Unoptimised, a compiler homes every parameter and local in the
+function's own frame, three of the six take their secret by value, and a
+wrapper would home the same argument: one to three input-dependent bytes
+remain (measured). Their rows are judged in optimised libraries only, and in
+an unoptimised one must show the frame that is the reason. The library's
+flags, not the test's, decide which: a residue probe is always compiled -O2,
+and against a `CMAKE_BUILD_TYPE=None` library it had named 2,048 bytes for
+SHA-3 where the library cleared 8,192, so the depths and the answer reach
+the test as data from an object compiled with the library's flags.
+
+*Found by running the lanes here before pushing, and fixed before anything
+was pushed:* a loop counter in `src/c/sve2/ama_kyber_sve2.c` shadowed by the
+vector it loads, which `-Werror=shadow` refuses in the strict AArch64 SVE2
+lane; and a sketch in `ama_stack_wipe.h`'s comment that carried the export
+attribute, which `cmake/generate_pe_def.cmake` read as a declaration and
+stopped the Windows configure on ("declared AMA_API but defined nowhere:
+ama_x").
+
+Sweep: both stack tests pass in 30 configurations of this tree. x86-64: gcc 13.3
+(Release, `CMAKE_BUILD_TYPE=None`, Debug, -O1, -Og, RelWithDebInfo,
+MinSizeRel, LTO off, static only, AVX-512, UBSan, native PQC off), gcc 14.2
+(Release, None) and clang 18.1 (Release, None, -O1, AVX-512, UBSan). AArch64
+under QEMU: gcc 13.3 (Release, None, UBSan, SVE2) and clang 18.1 (Release
+with SVE2, None). Windows x64 under Wine 9.0: MinGW gcc 13.2 (Release, None,
+Debug, MinSizeRel, LTO off). The strict-warnings lanes of
+`static-analysis.yml` were replicated here (gcc 13.3 and clang 18.1 at None,
+Release and native PQC off; AArch64 with NEON and with SVE2): no warning
+outside the allowlist, and ctest 157 of 157 in both None builds. cppcheck
+2.13 and clang-tidy 18.1, invoked as CI invokes them, report nothing on the
+changed sources. The MinGW cross-link lane was replicated: the DLL links
+and its export table is the generated `.def`, 104 names.
+
+**SVE2.** Valgrind executes no SVE and no CI runner has it for the dispatcher
+to select, so the secret-operand gate had never reached the SVE2 kernels, and
+could not have admitted them by reading them: their loops were
+`svwhilelt`-predicated with `svcntp` for the active count, the compilers'
+vectorisers had turned the scalar reductions and the scalar Keccak into
+`WHILELO`, `UQDECD`, `CNTP` and `FMOV` (gcc 13.3) and formed trip counts with
+`UDIV` (clang 18.1), and none of those is on Arm's DIT list. Cured in the
+kernels: every vector loop steps one whole vector under a constant `svptrue`
+predicate and counts vectors with a shift; NTT layers are walked by the log
+of their stride and blocks by their count, so no bound is a quotient; a
+vector length that is not a power of two (the architecture allows 384 bits)
+takes the scalar path throughout; and `src/c/sve2` is compiled without the
+auto-vectoriser. `tools/check_ct_operand.py --static` now lists an archive
+against the ISA its members were compiled for: on AArch64 every instruction
+must be on the DIT list, a control transfer or hint, one of ten named
+instructions that read no register (`MOVZ`, `MOVN`, `ADRP`, `PTRUE`,
+`PFALSE`, `RDVL`, `CNTB/H/W/D`), or a `MOVK` into a register that still holds
+a move-wide immediate, decided from the listing alone (same straight-line
+run, register not named in between). The `secret-operand-check-arm64` job
+builds the production archive with the kernels under gcc and clang and lists
+all eight files of `src/c/sve2`. Measured here on cross-built archives: the
+kernels as they were are refused, 62 instructions under gcc 13.3 (`WHILELO`
+33, `WHILELT` 10, `CNTP` 8, `DUPM` 3, `MVNI` 3, `FMOV`, `INDEX`, `UQDECD`)
+and 23 under clang 18.1 (`WHILELT` 10, `CNTP` 8, `DUPM` 3, `UDIV` 2); as they
+are they pass (3,376 instructions and 1,455). The rewritten kernels match the
+scalar reference in `test_kyber_ntt_equiv`, `test_kyber_poly_equiv`,
+`test_dilithium_ntt_equiv` and `test_keccak_equiv` under QEMU at 128, 256,
+384, 512, 1,024 and 2,048 bits, and `test_kat` passes 49 of 49 at four of
+them. Mutation: removing the register-named kill, the branch-target reset or
+the control-transfer reset of the `MOVK` rule each fails the gate's tests.
+What the listing does not judge, on either architecture, is what a control
+transfer branches on.
+
+**Packed conversions.** `test_op_class` held the name rule; nothing executed
+a packed conversion on a secret. `test_a_packed_conversion_of_a_secret_is_a_
+blocking_fp_site` runs eight (`cvttps2dq`, `cvtps2dq`, `cvtdq2ps`,
+`cvttpd2dq`, `cvtpd2dq`, `cvtdq2pd`, `cvtps2pd`, `cvtpd2ps`) in both
+encodings, each named in the source, and requires the conversion itself, and
+nothing beside it, to block with class FP, and the same instruction on a
+public value to leave no site. Valgrind 3.22 lifts the single-precision
+pairs to the packed `F32toI32Sx4` and `I32StoF32x4`. Mutation: with the
+conversion operations unclassified the new test fails in both encodings and
+the existing class test still passes, because its one conversion shares a
+function with a multiply.
+
+**Store-conditional and compare-and-swap.** The tool's shadow store for
+`Ist_LLSC` is guarded by the statement's own result and the one for `Ist_CAS`
+writes the union of what was loaded and offered; neither had a probe. Two
+now: a secret word must still be a secret after a public store that does not
+happen (`clrex; stxr` on AArch64, a mismatched `lock cmpxchg` on x86-64), a
+secret that is stored makes its word one, and a public exchange on a public
+word makes nothing. Each test also builds the tool with that one line
+changed and requires the mutant to lose the first case, so the probe cannot
+pass on a host where the path under test is not taken. The x86-64 test and
+its mutant were run here. The AArch64 probe was compiled and run under QEMU
+(exit 0: the store-conditional fails, the loop succeeds); Valgrind for
+AArch64 is not available here, so its first run under the tool is CI's.
+
+That lane did not exist. `secret-operand-check-arm64` installed Valgrind and
+ran the gate, and no job ran the instrument's own tests on AArch64, so the
+guarded-write test written on 2026-11-08 had never executed, and could not
+have failed if it had (section 6.6): it matched sites by a symbol that only
+`classify` assigns, which it did not call, and compared the address objdump
+prints with the one the instruction is loaded at. Both are corrected, the
+probe function must show a site of its own, and the job now builds and binds
+the shared library and runs `-m requires_memcheck` on the module under
+`AMA_CI_REQUIRE_MEMCHECK` before it uses the instrument. The x86-64 tests in
+the module name their instruction set (`requires_host_isa`), which is what
+lets that job fail on a skip.
+
+**Kernel execution.** The dispatcher confirming a pin says which function it
+wired, not that the workload reached it. `_REQUIRED_KERNELS`, now in
+`tools/check_ghash_constant_time.py` and keyed by pin, names the kernels a
+target exists to measure; the count lane reads callgrind's own record of
+which functions ran, the taint lane replays its driver under callgrind, and
+the operand gate reads the same table. A target that names kernels and has
+no row for the pin it was given is refused. Measured on the real drivers and
+library: `aead-bulk` passes all three lanes as dispatched and pinned to
+`aes-gcm-aesni`; with the two drivers put back to 256 bytes the count and
+taint lanes exit 2 naming `ama_chacha20_block_x8_avx2`, where both passed
+before.
+
+**Corrected after the first CI run (`6cc2d14`, section 6.6).** Two jobs
+failed. Neither was a defect in the library, whose shared object is
+byte-identical before and after what follows; each was a statement of this
+entry that had not been measured.
+
+*The stack tests on macOS.* This entry said the two stack tests ran on Linux
+only before the Windows lane. They run on macOS arm64 as well, and had since
+the commit that added them: `C Library (macos-latest, ...)` runs `ctest` with
+AppleClang and with GCC. With GCC 12.5 both passed there, all 130 entry
+points (job 130182175017). With AppleClang 21 `test_stack_scrub` stopped at
+its own second control, "a word of the input left in a frame is not seen"
+(job 130182175215), and judged nothing.
+
+The harness read down from the address of a local in a leaf it called and
+took that for the calling frame's stack pointer. Where that local sits is the
+compiler's choice. `add_ama_residue_probe` gives every probe `-O2
+-fno-stack-protector`, "because the probe's frame arithmetic assumes a plain
+prologue", and named `Clang` but not `AppleClang`, which CMake identifies
+separately; so that lane compiled the probes at `-O3` under
+`-fstack-protector-strong`, the leaf got a canary and a frame record, and
+its local sat below the eight bytes in which the control keeps its word.
+Reproduced before anything was changed: clang 18.1 for AArch64 with that
+lane's flags, under QEMU, gives that lane's verdict. Measured in the builds
+of this tree the local sat 1, 4, 9, 17 or 28 bytes under the caller's stack
+pointer (25 for the macOS target), so on every platform a part of each entry
+point's own frame went unread, and the frameless mark this entry gave
+Windows above was the same defect, corrected for one platform.
+
+Both causes are removed. The mark is the stack pointer of the frame that
+makes the call, read by one instruction in that frame
+(`RESIDUE_STACK_POINTER`, `tests/c/residue_frame.h`): it has no frame to be
+laid out, and the Windows special case is gone with the leaf, which only the
+needle probes still use and do not depend on. The macro names AppleClang.
+And with an exact origin the two allowances the tests made for an inexact
+one are gone: `test_stack_wipe_coverage` holds COVERED and EXACT to the depth
+itself, where it held them to the depth less 64, and `test_stack_scrub`
+requires a wipe to reach the depth its row names, where it allowed 96 short.
+
+Measured after, on the thirty configurations listed above: both tests pass
+in all of them, 3,778 rows judged; an entry point's own frame reaches at
+most 256 bytes below its caller (`ama_kem_encapsulate`, clang 18.1 with no
+`-O`; the bound is 512); a wipe ends at least 32 bytes below the depth it
+names; and with the probe flags withheld from clang, as AppleClang had them,
+the AArch64 build passes as well. Mutation, on five builds (x86-64 and
+AArch64, optimised and not, and Windows x64):
+
+| Mutation | `test_stack_scrub` | `test_stack_wipe_coverage` | |
+|---|---|---|---|
+| the mark 32 bytes under the stack pointer | fails in all five, at the control the macOS lane failed | fails on AArch64 (11 rows), passes on x86-64 and Windows | PIN |
+| every frame function 64 bytes short | fails in four (146, 238, 4 and 4 verdicts); passes on unoptimised x86-64 | fails in all five (11 or 12 rows) | PIN |
+| the same, and the two tests with the slack they had | passes in all five | passes in all five | what the slack hid |
+
+*The guarded-write probe.* `secret-operand-check-arm64` ran the instrument's
+own tests for the first time, as this entry arranged, and the guarded-write
+test skipped, which that lane counts as a failure: "this VEX did not chase
+the branch; there is no guarded write to judge" (job 130182627270; the
+store-conditional probe and its mutant passed in the same run). The probe was
+a single branch around an `mrs`, called by name, and that is not what VEX
+guards. `VEX/priv/guest_generic_bb_to_IR.c` reads at most three instructions
+down each arm of a block's final conditional branch and joins the two only
+when one arm ends in a second conditional branch to the first one's
+destination, the `&&` idiom; and it extends a block once, so one that has
+already followed a call is not extended again. The probe is now two branches
+to one label with the write between them, entered through a pointer.
+
+That file is not specific to a guest. The test's skip condition, this
+changelog (2026-11-08) and `docs/constant-time-testing.md` all said that
+only the arm64 front end produces a guarded write and that the rule "cannot
+act on amd64". That was never measured, and it is wrong: Valgrind 3.22 on
+x86-64 lifts the probe's `mov $16, %ecx` as `t25 = ITE(t11,t15,t24)`, the
+tool leaves it uncharged, and the tool with the rule removed charges it.
+Each half of the old shape was measured to defeat it on its own (called by
+name with two branches, and through the pointer with one: no `ITE`). The
+test therefore runs on both architectures, names neither, and builds the
+mutant itself, so the x86-64 lane pins the rule too and neither lane can
+pass a probe that cannot tell the tool from its mutant. The AArch64 run is
+CI's: Valgrind for that architecture is not available here.
+
+*What that run did not reach.* The AArch64 job stops at its first failing
+step, so the SVE2 static listing and the operand loop this entry describes
+did not run on `6cc2d14`; the x86-64 operand job did, and passed, with gcc
+and with clang. And `Instruction Count Regression (A/B)` needs the C Library
+jobs, so it was skipped, and the acknowledgement file's six predicted values
+stayed predictions for one more commit, without the promise that its next
+push would carry the runner's table. One of this entry's own
+descriptions is corrected while here: the 4 KiB wipe that `5536e51` ran was
+an 8,192-byte frame whose upper half one `rep stosl` cleared in 1,024
+counted steps, not "a 196,608-byte frame probed page by page", which was a
+state of the working tree during the pass. The 1,041 instructions were
+measured and stand.
+
+*What CI on `df9974c` then measured (2026-11-11).* All eleven workflows of
+that commit passed, with no job failed, and three of the jobs were first runs
+of something this entry could only describe.
+
+- **macOS arm64, AppleClang 21** (job 130226129940): `ctest` 162 of 162.
+  `test_stack_scrub` saw all three controls and judged every row, "130 entry
+  point(s): cleared, and input-independent", the first verdict on the library
+  as that compiler builds it; `test_stack_wipe_coverage` read each wipe from
+  the stack pointer down and found no unwritten byte (1,064 written for a
+  depth of 1,024, the forty-byte header clang 18.1 lays out for that target);
+  and the five needle probes passed under the flags they now get there.
+- **AArch64 under Valgrind 3.22** (job 130226190727): the instrument's own
+  tests, 3 passed and 7 skipped for x86-64, the guarded-write probe and its
+  mutant among the three; the SVE2 static listing, 3,376 instructions under
+  gcc 13.3 and 1,455 under clang 18.1, which are the figures measured here on
+  cross-built archives; and all 23 operand targets.
+- **Instruction counts on the runner's compiler** (A/B job 130227909326, gcc
+  15.2, merge-base `c0f2254`): 18 operations within the band, seven by
+  acknowledgement. The six predicted head values are replaced by the
+  runner's, and `benchmarks/instruction-baseline.json` is that table, all
+  eighteen rows. Recording what the tree measures showed one more stale
+  record: the landed entry for `hmac_sha3_256` gives a head value of 48,768,
+  and the tree measures 49,782, 2.08% above it and 1.65% above the merge-base.
+  `test_the_recorded_baseline_agrees_with_every_acknowledged_head_value` had
+  not said so because the recorded file still carried the merge-base's figure
+  for that row; with the measured one it failed. The entry is retired with
+  its record, not edited.
+
+| Operation | Predicted | Runner | Error |
+|---|---:|---:|---:|
+| `aes_256_gcm_encrypt` | 4,567 | 4,565 (+1.44% of the merge-base) | +2 |
+| `chacha20poly1305_encrypt` | 11,290 | 11,288 (+1.88%) | +2 |
+| `hkdf_derive` | 38,347 | 38,345 | +2 |
+| `sha3_256`, `sha512`, `hmac_sha3_256`, `x25519_scalarmult`, `dilithium_sign` | | as predicted | 0 |
+| `dilithium_verify` | 911,858 | 911,859 | -1 |
+| `kyber_keygen` | 513,322 | 513,354 | -32 |
+| `kyber_decapsulate` | 751,100 | 751,156 | -56 |
+| `kyber_encapsulate` | 582,266 | 582,362 | -96 |
+| `dilithium_keygen` | 871,444 | 870,689 | +755 |
+
+A change measured under gcc 14.2 carried to gcc 15.2 to within two
+instructions wherever it was the stack wipe alone, which is assembly and the
+same under any compiler, and to within 0.09% where part of it was the
+benchmark's own link. The two AEAD operations stay inside the band, so their
+entries stay retired.
+
+**Not measured here.** The three things above were CI's to measure and are
+measured. What remains is a library
+built by MSVC, which is what the Windows wheels are: the two stack tests need
+GNU C inline assembly, which that compiler does not have on x64, and no lane
+runs C tests on Windows with it. What its convention shares with MinGW's (the
+home area, a stack probe that saves registers) is handled the same way in the
+code; what that build then does is measured by nothing, and what would
+measure it is a port of the two tests off inline assembly and a Windows
+lane that builds and runs the C tests with MSVC.
+
+### Runner images pinned where the ruleset does not bind the job's name; the label table refreshed — 2026-11-08
+
+Every job of pull request #434's runs carried one of two GitHub notices as a
+check-run annotation. On 92 of the 129 check runs of head `a30e848`: "The
+ubuntu-latest label will migrate to Ubuntu 26 beginning October 19, 2026". On
+the seven `macos-latest` jobs: a capacity notice about arm64 queue times.
+Measured by the `Runner Image` group of the job logs (runs 42503992041,
+42503992064 and 42503992236): all eight sampled `ubuntu-latest` jobs — the
+lint, strict-warnings, secret-operand, C Library gcc, two Python test legs,
+the AArch64 QEMU and the x86-64 benchmark lanes — ran on `ubuntu-26.04`
+(image 20261101.186.1: gcc 15.2.0, clang 21.1.8, qemu 10.2.1, valgrind
+3.26.0), while GitHub's runner-images table that day still named Ubuntu 24.04
+(gcc 13.3, clang 18) as the label's target; both sampled `macos-latest` jobs
+ran on `macos-26-arm64`; all three sampled `windows-latest` jobs on
+`windows-2025-vs2026`, the Visual Studio 2026 image. Three floating labels
+had each moved under this tree within weeks, with no commit here, and the
+2026-11-06 entry below records what the first move did to `main`. The order
+of precedence (AGENTS.md §2) puts reproducibility above convenience: a
+toolchain that changes without a commit is a defect, and the notice was its
+symptom.
+
+**Cure.** Every job pins the image it was measured on: 77 `runs-on:
+ubuntu-latest` lines and the `dudect.yml` SIMD-sweep, `release.yml` wheel and
+`ci.yml` benchmark-regression matrices are `ubuntu-26.04`; the release wheel
+matrix's Windows row is `windows-2025-vs2026`, its `wheels-ubuntu-latest`
+artefact reference follows the row, and `tests/test_release_matrix_coverage.py`
+knows the new labels' architectures. No lane's toolchain changes on the day of
+the pin; the next image move is a reviewed commit. The `ubuntu-24.04-arm`,
+`macos-15` and `macos-15-intel` rows were already pinned and are unchanged.
+The macOS capacity notice is a statement about GitHub's arm64 fleet; nothing
+in the tree causes it and nothing in the tree can cure it. Comments that named
+the label were corrected where the files were touched: the ci.yml AVX-512 lane
+now cites both qemu versions (8.2's measured `-cpu max` and 10.2.1's
+`TCG_7_0_EBX_FEATURES`, which lists AVX2 and no AVX-512 bit), and
+`ENHANCED_FEATURES.md` and `tools/check_crypto_construction_docs.py` name
+ClusterFuzzLite's pinned label.
+
+**What stays floating, and why.** The `main` ruleset's 55 required status
+checks are job names, and three matrices — `ci.yml::test`,
+`ci-build-test.yml::c-library` and `ci-build-test.yml::python-package` —
+render `${{ matrix.os }}` into theirs: 24 required contexts carry
+`ubuntu-latest`, `macos-latest` or `windows-latest`. Pinning those renames a
+required context, and a renamed context makes every pull request wait for a
+check that never reports until an administrator edits ruleset 10508467. That
+authority is not in the tree, so those seven (job, label) pairs keep their
+labels here; their C Library lane still installs gcc-13 and clang-18 by name
+(13.4.0 from the 26.04 image's own package lists, measured), so the README's
+compiler claims for it hold. The remedy is one coordinated change: the
+administrator replaces the 24 contexts with the pinned spellings,
+`python tools/check_required_contexts.py --live --write` refreshes the
+snapshot, and the three matrices are pinned in the same pull request — at
+which point the check below fails them until they are.
+
+**Gate (INVARIANT-25, sixth class).** `check_floating_labels` in
+`tools/check_workflow_commands.py` fails any `*-latest` label unless a
+rendered name of its job that contains the label is a required context in
+`.github/required-status-checks.json`, the snapshot
+`check_required_contexts.py --live` keeps equal to the ruleset. The tolerance
+is read from that file and nothing else: there is no exemption list, and a
+name the checker cannot render holds nothing. The tolerated labels are listed
+in the summary ("7 floating, held by the main ruleset"). The curated label
+table was re-verified against the runner-images README the same day:
+`macos-14` — every macOS 14 image retired on 2026-11-02 — moved from
+supported to retired, so a job naming it fails here instead of queueing to
+its timeout with the checker green (the first historical class), and
+`ubuntu-26.04`, `ubuntu-26.04-arm`, `ubuntu-slim`, `windows-2025-vs2026`, the
+`-large`/`-xlarge` macOS labels and the Windows arm64 labels were added;
+preview labels (`xcode-27*`) were left out so that an unknown label still
+fails closed. No retired label's replacement is a floating label.
+
+**Mutation (§6.2):**
+
+| Mutation | Result | Class |
+|---|---|---|
+| Un-pin one job (`security.yml::security-audit`) in a copy of the tree | one finding, that job | PIN |
+| Remove `ci.yml::test`'s name template, so no required name carries its labels | two findings on that job, `ubuntu-latest` and `windows-latest` | PIN |
+| `_is_floating` always false | 10 tests fail | PIN |
+| Hold whenever the label is in the name (ruleset ignored) | 4 tests fail, the tree sweep with an empty ruleset among them | PIN |
+| Hold whenever any required context exists (name ignored) | 1 test fails | PIN |
+
+`tools/check_workflow_commands.py` passes on the tree (97 labels, 7 held),
+`check_required_contexts.py` still finds every required context produced,
+and the 546 tests of the workflow-reading modules pass.
+
+### The tail-call scan reads cold partitions and GOT jumps; three CI alerts cured — 2026-11-08
+
+Copilot's review of `b41913c` kept one note open after every thread was
+resolved: `tests/test_public_exits_clear_registers.py` read an export's hot
+part only, so a tail call GCC places in the export's `.cold` partition was
+missed. Measured: a cold-attributed callee on an unlikely path is reached by
+`jmp` from inside `ama_control_export.cold` (gcc 13.3 and 14.2), and the scan
+returned nothing for it. Fixed, and the sweep that followed, over every built
+image (x86-64 gcc/clang, LTO and `-O0`, AVX-512; AArch64 gcc/clang LTO and
+`-O0`), found two more defects in the scan and one refinement:
+
+* **Attribution is by symbol size, not by label.** objdump labels every byte
+  after a function with its name until the next symbol, and the AArch64
+  linker places erratum-843419 stubs there, under a `$x` mapping symbol
+  only. Read by label, `ama_chacha20poly1305_decrypt` appeared to jump to
+  `nistp_jac_double.constprop.0` and `ama_sha384` to `ama_sha512_rotr64`;
+  both branches were stubs 0x290 and 0x128 bytes into functions of exactly
+  those sizes. The scan now bounds each export, and its `.cold` partition,
+  by its ELF symbol size. Mach-O has no sizes and no such stubs, so the next
+  label bounds a function there.
+* **A jump to another export's entry is not a violation**, because that
+  export carries `AMA_API` and clears at its own return. gcc's
+  identical-code folding makes `ama_shake256_inc_absorb` a two-instruction
+  forwarder to `ama_sha3_update` in the AVX-512 build, which the first scan
+  would have reported. A jump into another export's middle is still one.
+  An erratum veneer (`e843419@...`) branches back into its function; a
+  long-branch veneer (`__name_veneer`) stands for `name`; a PLT entry
+  stands for what it resolves to.
+* **GOT-indirect tail calls are read:** x86-64 `jmp *disp(%rip)` and
+  AArch64 `ldr xN, [xN, #imm]` then `br xN`, both measured from `-fno-plt`
+  builds. Jump tables (`notrack jmp *%rax`; AArch64 branches through a
+  register other than the one it loaded the table entry into) are not
+  reported. A register-indirect tail call of another shape is the one form
+  the scan does not read; the flag removes it with the rest.
+
+Each rule has a control that fails without it, measured by mutation: the
+cold-partition control (owner rule reverted: the scan returns `{}`), the
+`-fno-plt` forwarder (GOT rule removed), the export-to-export forwarder
+(exemption removed: it is reported), and an assembled export followed by an
+orphan jump (size attribution removed: `ama_orphan_export -> orphan_internal`).
+Correction per section 6.6: the figures the first scan recorded (32 / 47 / 41
+exports) counted forwards to other exports as violations. Re-measured on a
+sibling-call build of this tree (x86-64 gcc 13.3, Release with LTO): 30
+exports left by a direct jump, 20 of them to a function without the clearing.
+
+Three alerts the CI check runs carried on every PR, each cured at source:
+
+* **CodeQL (variants):** the job held `contents: read` only, so the Action
+  logged "does not have permission to access the CodeQL Action API
+  endpoints" and fell back to its bundled CLI, while the main CodeQL job,
+  which has `security-events: write`, took the API's default CLI version:
+  two CodeQL jobs, two CLI versions. The variants job now holds
+  `security-events: read`, the least the API needs; nothing it does uploads.
+* **CodeQL (both jobs):** the Action warned on every PR that it will stop
+  computing file coverage on pull requests unless a repository chooses.
+  Nothing here reads file coverage (the gate reads results), so both jobs
+  set `CODEQL_ACTION_SKIP_FILE_COVERAGE_ON_PRS`, the same analysis on a pull
+  request and on `main`, less the coverage pass.
+* **CodeQL (both jobs), after the grant above:** able to reach its API, the
+  Action tried an overlay (incremental) database on every pull request of
+  the variants job and warned that `build-mode` was not `none` before
+  falling back to a full database (job 128793351955). C is a traced language built
+  here by cmake, so an overlay database can never apply. Both jobs state
+  `CODEQL_OVERLAY_DATABASE_MODE: none`, which the Action logs at info level.
+  The main job did not warn only because its Python language has no overlay
+  flag yet, which is server state, not a choice.
+* **ACVP validation:** the evidence artifact asked for 365 days' retention;
+  the repository's maximum is 90, and GitHub clamped every upload with a
+  warning. It asks for 90, and the comment that promised a year is
+  corrected.
+
+### Register clearing on AArch64, and through tail calls — 2026-11-08
+
+Review on PR #434 pointed out that `tests/c/test_register_residue.c` skipped
+outside x86-64, so the AArch64 builds had no check of the register clearing
+`AMA_API` was said to provide there. The harness now runs on AArch64 too: it
+dumps `x0-x18`, `q0-q31` and, under SVE, `z0-z31`, after each public call.
+Measured with gcc 13.3 and clang 18 under qemu-aarch64 8.2 as Cortex-A72,
+Neoverse N1/N2/V1, A64FX and `max`, the clearing did not hold there, and
+one gap it found holds on x86-64 as well:
+
+* **No SIMD register was cleared on AArch64.** The portable sources compile
+  with `-mgeneral-regs-only`, so `zero_call_used_regs("all")` there clears
+  `x0-x18` and nothing else. The header comment that said it cleared
+  "v0-v31's caller-saved state" was false and is corrected.
+  * glibc's `memcpy` copies through `q0-q3` (`z0-z3` in its SVE form). It
+    left the HKDF, HKDF-SHA256 and PBKDF2 outputs there on every model
+    without FEAT_MOPS. Under `max`, glibc selects its MOPS `memcpy`, and
+    every row passed. `src/c/internal/ama_string_ops.h` now has an AArch64
+    branch that copies through `x` registers (LDP/STP, then 8, then 1
+    byte). GCC's loop distribution is off (`-fno-tree-loop-distribute-patterns`);
+    it had turned ten copy loops in six functions back into `memcpy` calls.
+    The library now imports no `memcpy` or `memmove` on AArch64, and
+    `tests/test_no_libc_string_calls.py` checks AArch64 and Mach-O images too.
+  * The NEON AEAD kernels returned with key words in `q21`/`q28-q30` and
+    plaintext in `q4`/`q25`. Every NEON and SVE2 kernel entry point is now
+    declared `AMA_SIMD_CLEAR_REGS` (`src/c/internal/ama_simd_clear_regs.h`,
+    `zero_call_used_regs("all")`). It is a function attribute because a
+    per-file `-fzero-call-used-regs` was tried first and measured to do
+    nothing in the default LTO build, where GCC applies it at link time.
+    `"used"` would save almost nothing: 41 against 43 zeroing instructions
+    for SHA-256, and the same count for Keccak, the ML-KEM NTT and ChaCha20.
+    A compiler without the attribute is refused at configure time
+    (`AMA_HAVE_ZERO_CALL_USED_REGS_ATTR`), not by an `#error` in the header.
+    CodeQL's own front end does not know the attribute, so the `#error` left
+    every kernel declaration unparseable to it, and its AArch64 lane reported
+    `ama_sha256_compress_neon` as implicitly declared (job 128723683357).
+* **A tail call skips the clearing, on every target.** The attribute acts at
+  the function's own return, and a public function that ends in a tail call
+  never executes one. Before this change, 32 of the 199 exports left that
+  way under gcc 13.3 x86-64, 47 under aarch64 gcc with LTO and 41 under
+  clang 18 with LTO. Among them were `ama_ml_kem_decapsulate` and
+  `ama_ml_dsa_keypair`. Under clang, `ama_kyber_encapsulate` returned a word
+  of the shared secret in `x10`. The library builds with
+  `-fno-optimize-sibling-calls`, and
+  `tests/test_public_exits_clear_registers.py` reads every export of the
+  built image for a direct jump to another function; a control object pins
+  that the scan sees one. The stale package-local image built before this
+  change fails it.
+* **New rows:** ML-KEM-1024 keypair (`dk_PKE` and `z`), encapsulation and
+  decapsulation shared secrets, on both architectures.
+* **The harness's own control** left its planted bytes in `v8`, whose low
+  half is callee-saved. Under clang, which inlined the control into `main`,
+  later AEAD plaintext rows read them back. The control now clears the
+  register.
+
+Mutation (each cure removed alone; LTO build, the default):
+
+| Removed | Rows that fail | Class |
+|---|---|---|
+| `AMA_SIMD_CLEAR_REGS` | 4 AEAD rows, on every model | PIN |
+| AArch64 string ops | 5 KDF rows on N2 and A72; none under `max` (MOPS) | PIN |
+| `-fno-tree-loop-distribute-patterns` | none; the import test fails | PIN (import table) |
+| `AMA_CLEAR_REGS` | 7 rows (general registers) | PIN |
+| `-fno-optimize-sibling-calls` | the ML-KEM encapsulation row under clang; the tail-call test on every build | PIN |
+
+The ML-KEM rows are otherwise SMOKE: no other mutation fails them.
+
+Cost:
+* x86-64, `benchmarks/measure_instruction_counts.py` with gcc 13.3 against
+  `2cf3cf6`: every gated operation is within +0.08%.
+* AArch64 was not measured dynamically; QEMU gives no instruction counts. A
+  kernel call now ends with 35-52 zeroing instructions. That is +24% retired
+  instructions for one SHA-256 block on the SHA2-instruction kernel, which
+  is 177 instructions straight-line. It is a small fraction of an NTT or a
+  Keccak permutation.
+
+**gcc 15.2's 36 VSHUFPS in the VAES kernel, corrected per section 6.6.** The
+entry below attributed them to the GCM counter's byte assembly. CI on
+`2cf3cf6` listed the same 36 with the new counter in place, so that
+attribution was wrong. Immediate `0x88` is the auto-vectoriser's 64-to-32-bit
+narrowing, and gcc 14 already SLP-vectorised the GCM length block in this
+file. The VAES and AVX-512 SHA-3 kernels are the objects the secret-operand
+gate checks statically, because Valgrind cannot execute them. They now
+compile without the auto-vectoriser, like the NEON kernels, so their only
+vector code is their own intrinsics. gcc 13/14 and clang listings pass, and
+37/37 AES-GCM and SHA-3 tests pass on a VAES host; gcc 15 is checked by CI.
+The counter change is kept: it is bit-identical, and it is an intrinsic form.
+CI on `fabc7de` confirmed the cure: gcc 15.2's 36 VSHUFPS are gone. Without
+the vectoriser, gcc 15.2 then spilled enough in the AVX-512 SHA-3 kernel to
+realign its frame, and it left through `LEAVE`, which is not on the DOIT list
+(job 128727474601). Both statically checked kernels now build under GCC with
+`-mtune-ctrl=^use_leave`, so the same epilogue is `MOV RSP,RBP` / `POP RBP`,
+both listed. Measured on gcc 13.3 and 14.2 with a realigning probe: `LEAVE` by
+default, `MOV`/`POP` with the flag, and the same through an LTO link. Clang
+already emits `MOV`/`POP`.
+
+The tail-call test's control failed on CI's macOS arm64 Python lanes,
+because Mach-O spells its symbols with a leading underscore. The scan now
+reports C names. The test on the built macOS library itself passed, as did
+the libc-import test.
+
+**Argon2id: no divide left in the per-block loop (Copilot review).** The
+fastmod constant for `lanes` and the per-slice reference-area start are now
+formed once, outside the loop, instead of on every call to
+`argon2_index_alpha`. Before this, the source formed both on every call:
+two divides per block, on public values, unless the compiler hoisted them.
+Where it did was not measured. Copilot's premise that the fastmod form cost
+more than the `%` it replaced was wrong: the source before it divided three
+times per block. The hoist is worth doing anyway, because it makes the loop
+division-free by construction rather than by optimiser choice. `tools/check_secret_division.py` now attributes
+3 divides (gcc 13.3) or 4 (gcc 14.2, which duplicates the per-slice start),
+none in the loop, and its ceiling falls from 5 to 4. The RFC 9106 KATs and
+the `argon2id` / `argon2id-verify` operand gate (gcc 13/14, clang) pass.
+
+CI on `15673d4` then failed the `argon2id` target on the shipped LTO library
+(gcc 15.2, job 128734018389). `ama_argon2_g_avx2`'s row loop exited on a
+`JNE` whose operands derived from the reference block's pointer. The
+reference block's address is password-derived by RFC 9106 section 3.4, so
+taint reached the branch, although its outcome is the same for every
+password. The testing archive declassifies the index, which is why the archive
+targets passed; the shipped library does not. gcc 13.3 also tests a pointer
+there, just not a derived one. The loop offsets in the AVX2 kernel and in the
+NEON kernel's X ^ Y loop now go through `ama_ct_value_barrier_u32`, so each
+loop exits on its counter (`cmp $8` / `cmp #128`, under gcc 13/14 and clang).
+
+Verified:
+- The `argon2id` target on the LTO `.so`, and `argon2id` and
+  `argon2id-verify` on the gcc 13/14 and clang archives: 7/7.
+- The KATs and G-kernel equivalence tests: 50/50 on x86-64, and 50/50
+  under QEMU as Neoverse N2.
+
+gcc 15 is validated in CI only.
+
+### Secrets left in registers at return: cleared at the ABI boundary, pinned — 2026-11-08
+
+CI's `test_secret_residue.py` failed on the Python 3.12 lane with one live
+copy each of the HKDF-SHA3-256 output and the hybrid-KEM shared secret (job
+128658717231). Measured cause: this branch's whole-word `store64_le` in
+`ama_sha3.c` let gcc 13 merge the digest stores into two MOVDQU copies
+through `%xmm8`/`%xmm9`, call-clobbered registers nothing on the return path
+overwrites; the first lazily bound PLT call after the return ran
+`_dl_runtime_resolve_xsavec`, which saved them, adjacent, onto the stack.
+Reproduced under CPython 3.12, gone under `LD_BIND_NOW=1` (no trampoline
+after the call), and never seen under 3.13, whose interpreter overwrites the
+registers first.
+
+The instrument could not pin that, so `tests/c/test_register_residue.c` does:
+it stores `%xmm0-15` / `%ymm0-15` / `%zmm16-31` in the instructions right
+after each public call returns, and fails on any word of the secret. It
+covers HKDF-SHA3-256, HMAC-SHA3-256, SHA3-256 (one-shot and incremental),
+X25519 key exchange and keypair, HKDF-SHA256, PBKDF2-SHA512, Argon2id, and
+the plaintext and key of AES-256-GCM, ChaCha20-Poly1305 and Ascon-AEAD128
+decryption, plus a dead-stack probe (`residue_probe.h`) of the X25519 shared
+secret and the HKDF output. It found more than the CI row. These leaked on
+`main` too: PBKDF2, Argon2id, every AEAD plaintext, and two AES-256 key words
+after GCM decrypt. This branch had added the SHA-3 digest and the X25519
+shared secret, the latter also spilled to `fe64_tobytes`'s own frame.
+
+Fixes:
+* `AMA_API` carries `zero_call_used_regs("all")` while the library is
+  compiled (GCC 11+, clang 15+; consumers and MSVC see the declaration
+  unchanged). Every exported function clears every call-clobbered register
+  on return, whatever its callees, kernels or libc left there.
+* `fe64_store64_le` / `fe51_store64_le` store each word from a general
+  register behind a value barrier, so no frame copy is made. That copy is in
+  memory, which the attribute cannot reach.
+* `store64_le` in `ama_sha3.c` gets the same barrier.
+
+Mutation (gcc 13.3, x86-64 with AVX-512F):
+
+| Mutation | Result |
+|---|---|
+| Attribute removed | PBKDF2, Argon2id and the three AEAD plaintext rows fail (**PIN**) |
+| fe64/fe51 barrier removed | X25519 dead-stack row fails (**PIN**) |
+| SHA-3 barrier removed | Passes: redundant under the attribute (**SMOKE**) |
+| SHA-3 barrier and attribute removed | The five SHA-3-family rows fail |
+
+So the SHA-3 property is held redundantly, and the test pins the property,
+not either guard. Full Python 3.12 inventory after the fix: 17 of 17 rows at
+0 copies.
+
+**`%zmm16-31` under clang.** The attribute cannot reach `%zmm16-31` from a
+baseline x86-64 translation unit, and glibc's EVEX `memcpy`, which it selects
+on every AVX-512 CPU, copies through exactly those registers. Under clang
+18.1, which calls glibc for variable-length copies, HKDF, HKDF-SHA256, PBKDF2
+and Argon2id returned with their output in `%zmm16`/`%zmm17`. Without the
+cures below, the gcc 13.3 library also imported `__memcpy_chk` (39 call sites)
+and `__memset_chk` (8), the fortified form of the same calls.
+
+Cures:
+* `src/c/internal/ama_string_ops.h`, included first by every library source
+  on x86-64 GCC/Clang, expands each `memcpy`/`memmove`/`memset` inline. Under
+  GCC that is the compiler's own pinned expansion; under Clang a short
+  constant copy stays inline and everything else becomes REP MOVSB / REP
+  STOSB. Both are DOIT-listed, use no vector register, and are timed only by
+  the public count. `_FORTIFY_SOURCE`'s object-size check is kept, as a trap.
+* Clang's loop-idiom pass is off for these routines (`-fno-builtin-memcpy`
+  and the like).
+* The 18 struct copies and aggregate initialisers clang still lowered to calls
+  (ML-DSA, the P-curves, PBKDF2's HMAC contexts, the dispatcher) are explicit
+  copies.
+
+`tests/test_no_libc_string_calls.py` requires the built x86-64 library to
+import no libc copy routine, and its control proves the check sees one.
+
+Measured:
+
+| Build | Result |
+|---|---|
+| Clang, header disabled | Fails 5 register rows (**PIN**); imports `memcpy` and `__memcpy_chk` |
+| GCC, header disabled | Passes the register test (**SMOKE**); imports `__memcpy_chk` |
+| Both compilers, cured | ctest 161/161 and the register test pass |
+
+The static analyzer cannot model REP MOVSB, so the header steps aside under
+`__clang_analyzer__`, and a test confines that exception to this one header.
+
+With the loop idiom off, clang copied the ML-DSA AVX2 NTT's 1 KiB staging
+array through VMOVAPS, which is FP-domain and not on the DOIT list: 254 sites
+in the `ml-dsa-sign` operand gate. Its four staging loops are now explicit
+`memcpy` calls, so they become REP MOVSB. The loop form fails the gate under
+clang (**PIN**), and gcc 13/14 and clang pass.
+
+CI on `fbefa4c` found three lanes the local run did not cover, each cured:
+* **MemorySanitizer** cannot see the stores REP MOVSB makes in inline
+  assembly, and aborted `test_kat`. Under any sanitizer the string-ops header
+  now leaves the calls to libc, which every sanitizer intercepts, so the
+  instrumented build checks each copy. No shipped build is sanitized.
+* **AArch64 strict warnings:** `test_register_residue.c` included
+  `residue_probe.h` on targets where it uses none of it
+  (`-Werror=unused-function`); it now includes it only on x86-64.
+* **`AMA_USE_NATIVE_PQC=OFF`:** that configuration does not build X25519,
+  Argon2id or ChaCha20-Poly1305. Those rows now compile only when CMake sets
+  `AMA_REGISTER_RESIDUE_PQC_GROUP`, and the other rows still run (80/80
+  ctest in that configuration).
+* **CI's gcc 15.2** loaded ChaCha20 x8 key-word pairs with VMOVHPS (FP domain,
+  not on the DOIT list; `aead-bulk`). It had SLP-vectorised the byte-assembly
+  loop. Each key word is now a `memcpy` into a general register behind a value
+  barrier. gcc 13/14 and clang pass locally, pinned and unpinned; gcc 15 is
+  validated in CI only.
+* **The AArch64 `mrs dczid_el0` site** is explained by the IR the gate now
+  prints. VEX had chased a conditional branch in glibc's memset and lifted the
+  `mrs` as `ITE(guard, 0x10, GET(x5))`, and the tool charged x5's unchanged
+  value, a secret left there by the caller. An ITE whose guard comes from an
+  earlier instruction is now charged only its own value. CMOV and CSEL, which
+  compute their condition under their own IMark, keep the rule that every arm
+  is an operand. The rule cannot act on amd64, where VEX does not chase
+  conditional branches; CI's AArch64 lane is its pin. (Corrected 2026-11-10,
+  section 6.6: that sentence was not measured and is wrong. The guarded write
+  comes from VEX's guest-independent block builder, Valgrind 3.22 on x86-64
+  produces it for a probe of the right shape, and the test now runs and pins
+  the rule on both architectures. See the 2026-11-10 entry.)
+* **Copilot:**
+  * `test_register_residue` linked X25519, Argon2id and ChaCha20 in the
+    no-PQC configuration; fixed by the gating above.
+  * The ADX capability probe ran ADCX with an uninitialised carry flag, so a
+    stale CF could read `1 + 2` as 4 and skip the known-answer test on a
+    real ADX CPU. It now clears CF in the same asm block (CLC).
+* **Instruction counts:** the nine operations that move against the new
+  merge-base `c0f2254` are acknowledged with the runner's own measurement of
+  `fbefa4c` (A/B job 128690957185). Each new entry keeps the earlier one
+  under `supersedes`, and `instruction-baseline.json` records the same head
+  values. Attribution, measured locally with callgrind on gcc 13.3:
+  * ML-DSA and ML-KEM fall 23-41%: this branch's Keccak x4 AVX2 restructure
+    (10.73M to 3.05M instructions per 10 ML-DSA keygens).
+  * AES-GCM (+12.0%) and ChaCha20-Poly1305 (+7.6%) pay for the operand-gate
+    cures and the boundary register clearing.
+  * hkdf_derive (+2.1%) pays for the register clearing alone.
+  Replaying the runner's numbers through the gate with the new file passes
+  all 18 operations.
+
+CI on `4831936` confirmed the AArch64 rule: every `mrs dczid_el0` site is
+gone. It found four more defects, each cured:
+* **Unoptimised builds left the SHA-3 state in the permutation's frame.** The
+  strict-warnings lane builds with `CMAKE_BUILD_TYPE=None`, and there
+  `test_register_residue` found one whole copy of the HKDF output in its dead
+  stack. Bisected locally: `ama_sha3_256`, `ama_sha3_final` and HMAC-SHA3-256
+  each leave one copy on their own. The cause is the Keccak permutation's 75
+  lane variables, every one a stack slot without optimisation, with
+  `a00..a03` holding the digest. The generic and BMI permutations now
+  volatile-store zero into those slots before returning when `__OPTIMIZE__`
+  is undefined (`AMA_KECCAK_WIPE_LOCALS`). An optimised build keeps the lanes
+  in registers and the row is clean on every Release lane, so there the wipe
+  compiles to nothing. In the unoptimised build all four probes read 0 copies
+  with the wipe and 1 without it (**PIN**).
+* **The AArch64 `aead-bulk` kernel requirement named the wrong symbol.**
+  `ama_chacha20_block_x8_neon` is two calls to the x4 kernel and consumes
+  nothing itself, so the check reported the kernel unreached. It now requires
+  `ama_chacha20_block_x4_neon`, which only the x8 path reaches.
+* **The x86-64 memcheck lane escalated the arm64-only probe's architecture
+  skip.** A `requires_memcheck` test that also declares a `requires_host_isa`
+  this host lacks is now exempt on that lane. The host is re-asked, so on a
+  host with the ISA the skip still fails. Two conftest tests pin both halves.
+* **Windows:** the analyzer-confinement test compared host-separator paths;
+  it now compares POSIX paths.
+* **The static AVX-512/VAES listing under CI's gcc 15.2** found 36 VSHUFPS
+  in `ama_aes_gcm_vaes_avx2.c.o`, attributed here to the GCM counter's scalar
+  byte assembly vectorised by the compiler. *(Corrected per AGENTS.md section
+  6.6: CI on `2cf3cf6` listed the same 36 with the counter below in place, so
+  the attribution was wrong; see "Register clearing on AArch64" above for the
+  cause and the cure.)* The listing checks every instruction in that
+  object, because Valgrind cannot run VAES, so it holds the public counter to
+  the list too. `gcm_inc_counter_xmm` is now PSHUFB, PADDD and PSHUFB. It is
+  bit-identical to the old form over the 2^32 wrap, the other edge values and
+  one million random blocks. gcc 13/14 and clang listings pass and the VAES
+  KAT/equivalence tests pass on a VAES host; gcc 15 is validated in CI only.
+
+### Secret operands: every consuming instruction vendor-listed, every primitive measured — 2026-11-08
+
+The class (c) gate added on 2026-11-07 blocked only on division,
+floating-point and square-root operations and reported every other unlisted
+consuming instruction as an open inventory. Every inventory row is now cured
+at source, the gate blocks on all of them, and it measures every
+secret-handling primitive, both compilers, AArch64, and -- statically -- the
+AVX-512 and VAES kernels Valgrind cannot run.
+
+- **Blocking verdict.** `tools/check_ct_operand.py` fails on any consuming
+  instruction outside the vendor list. A branch-only site (class (a)) is
+  settled in the same run by Memcheck on the same driver; `--inventory` is a
+  measurement mode CI may not use. The decision is `outcome()`, unit-tested;
+  three mutants of it are killed.
+- **Cured at source** (table in `docs/constant-time-testing.md`):
+  `REP MOVSQ`/`REP STOSQ` (GCC string-op strategy pinned in
+  `CMakeLists.txt`); `SHUFPS`/`CWDE` in ML-KEM (Compress_d scalar, normalised
+  coefficients zero-extended, `montgomery_reduce` from the unsigned residue,
+  bit-identical, `tests/c/test_kyber_montgomery.c`); `SHUFPS` in SHAKE output;
+  `LEAVE` in the Ed25519 15-limb select; `MOVHLPS`/`MOVMSKPS` in Ascon and
+  secp256k1; and every clang FP-domain encoding (AVX2 Keccak x4 restructured
+  plane by plane, Argon2 G with fused XORs, value barriers on the scalar
+  secret loops of ML-KEM, ML-DSA, base64 and Ed25519). gcc 13.3.0, gcc
+  14.2.0 and clang 18.1.3 pass all 24 targets on the archive. Under clang
+  the VAES GCM kernel re-reads its round keys per call and assembles partial
+  blocks without `memcpy`, so no plaintext staging buffer remains.
+- **A real secret division, removed.** Argon2id computed the reference lane
+  and index with `%` on password-derived words. Now Lemire-Kaser-Kurz
+  `fastmod_u32` (checked for all 1,095,216,660,480 (n, lane count) pairs) and
+  a masked subtraction; the lane selection by mask. RFC 9106 vectors
+  unchanged. `tools/check_secret_division.py` had allowed these divides
+  as irremovable "without deviating from RFC 9106"; that is withdrawn,
+  and its `ama_argon2id_core` ceiling drops from 10 to the measured 5
+  (gcc 14; gcc 13 emits 3), every one on public geometry.
+- **The MULX+ADX kernels, measured for the first time.** Valgrind 3.22
+  executes ADCX/ADOX but reports CPUID ADX clear, so no Valgrind lane had
+  ever selected the X25519 MULX ladder or the P-curve MULX Montgomery
+  multiply, which production runs on every ADX-capable x86-64 CPU. The
+  AMA_TESTING_MODE archive now honours `AMA_TESTING_ASSUME_ADX=1` when CPUID
+  reports BMI2 (`tests/c/test_cpuid_assume_adx.c`), and `--assume-adx` runs
+  both kernels through the operand, taint and count gates. The first run
+  found gcc's SLP-vectorised `fe64_cswap` moving the ladder's secret limbs
+  with `MOVHLPS` (4 sites, 510 times per scalar multiplication); both
+  cswaps (`fe64.h`, `fe51.h`) now keep each swap word in a general
+  register. The P-curve kernel passed.
+- **AArch64: no secret through a SIMD register by compiler choice.** The
+  first AArch64 run of the gate (after a 1-byte shadow put the arm64 VEX
+  backend could not lower was fixed in the tool) failed on FMOV between
+  general and SIMD registers, which Arm's DIT list does not name. A static
+  census of the cross-built archive found 514 of them in the portable C.
+  Every portable source on AArch64 GCC/Clang now compiles with
+  `-mgeneral-regs-only` (configure fails if refused) and contains no SIMD
+  instruction; the NEON kernels compile without the auto-vectoriser, and
+  the lane moves their intrinsics lowered to FMOV are pinned to UMOV, DUP
+  and INS (`src/c/neon/ama_neon_dit.h`). The 5 FMOVs left move public
+  values. clang's NEON GHASH multiply no longer routes H through general
+  registers. AArch64 ctest under QEMU: 159/159.
+- **CI's complete gcc 15.2 and AArch64 findings, cured.** With every target
+  reported, the blocking lanes named the rest. On x86-64 gcc 15.2, CDQE (not
+  on Intel's list) sign-extended ML-DSA coefficients in the AVX2 NTT's scalar
+  layers; `dil_sext32` now does it arithmetically behind a value barrier
+  (exact for all 2^32 inputs). The same compiler iterated Argon2's G over a
+  pointer derived from the reference block's address, so the loop's exit
+  inherited the address's taint: the reference index is now declassified
+  where it becomes an address, in AMA_TESTING_MODE only. That address is
+  RFC 9106's data-dependent addressing, which no implementation removes; it is
+  the first declassified value that is not published, and the policy says so.
+  On AArch64 every remaining site was one `mrs x5, dczid_el0` in glibc's
+  memset, which VEX lifts to a constant: the gate now prints, for each failing
+  site, the IR under its IMark (`--ct-dump-ir-at`), so the next run shows what
+  was charged.
+- **Copilot: two workloads did not reach what they named.** `aead-bulk` ran
+  256-byte messages, below the 512 at which ChaCha20 enters its x8 kernel, so
+  the AVX2 and NEON kernels it names never ran; it now runs 768 bytes, and the
+  operand gate is inconclusive unless that kernel consumed the secret
+  (mutation: 256 bytes is refused). Running it at last found clang spilling
+  ChaCha20 x8 key-word broadcasts and output with VMOVUPS; the kernel now
+  re-broadcasts the initial rows from general registers at the add-back and
+  stores each transposed half at once (no FP-domain move under clang, gcc 13
+  or gcc 14; the x8 equivalence test and KATs pass). `hkdf` called HMAC's long-key path through
+  a 300-byte IKM, which is HMAC's message, not its key; each HMAC is now also
+  called directly with the 300-byte key. Two more on
+  `tests/c/test_cpuid_assume_adx.c`, both real: it called POSIX `setenv`,
+  which Windows lacks (now `_putenv_s` there), and on a CPU with BMI2 but no
+  ADX (Intel Haswell) the override selected a ladder that raises SIGILL. The
+  known-answer half now runs only where ADCX executes: probed by executing
+  one under a SIGILL handler, because Valgrind's CPUID hides ADX while
+  running it. The override's contract is still checked everywhere, and a
+  `ud2` stand-in for the probe takes the no-ADX path.
+- **CI reports every target.** Each operand loop records failures and
+  fails at the end, rather than stopping at the first: the gcc 15.2 run
+  stopped at `x25519` (a `MOVHLPS` in the scalar copy and clamp, now
+  `x25519_copy_clamp`) and said nothing about the 23 targets after it.
+- **New targets** (count and/or taint drivers in
+  `tools/check_ghash_constant_time.py`): `ml-dsa-sign`, `ml-kem-keygen`,
+  `hkdf`, `frost-sign`, `aead-bulk` (AES-NI GCM and AVX2 ChaCha20 x8, also
+  pinned to `aes-gcm-aesni`), and the operand-only `argon2id`.
+- **What they found, fixed:** ML-DSA MakeHint branched on the secret r0 (now
+  branch-free); ML-DSA wrote every attempt's hint positions at a
+  secret-dependent index (now fixed slots, packed after acceptance); the
+  values FIPS 204 publishes or that decide only a discarded candidate are
+  declassified where computed (rho, c~, the accepted z and hint, each
+  rejection decision per FIPS 204 sec. 3.6.1 note 3, each RejBoundedPoly
+  accept bit); ML-KEM rho; FROST's returned verdicts; and the bulk-AEAD tag
+  verdict that bounds decryption, in all five decrypt kernels.
+- **AVX-512 and VAES:** `--static` holds every instruction of the production
+  objects to the list. Under clang it found `VMOVAPS` stack copies of the
+  YMM round-key schedule and a `VMOVLHPS` pack; the VAES kernel now
+  broadcasts each round key at its use and the AVX-512 Keccak packs in the
+  integer domain. Both pass under gcc and clang; the rewritten kernels pass
+  their KATs and equivalence tests on AVX-512 hardware.
+- **AArch64:** `secret-operand-check-arm64`, native on `ubuntu-24.04-arm`,
+  against Arm's DIT list.
+- **Instrument:** an `OR` with all ones or an `AND` with zero no longer
+  carries taint (gcc 14 builds `UINT64_MAX` as `or rax, -1`); objdump's
+  `PCLMULQDQ` selector aliases are normalised; the gate's driver runs bound
+  at load, as the shipped `.so` is.
+- **Review findings (pull request 434):** the tool cache moved from the shared
+  temporary directory to a per-user one and is refused when another user
+  owns it, it is a symlink, or it is group/world-writable; a failed
+  store-conditional no longer overwrites the shadow of the word it did not
+  write; the SSE probe build is `-mno-avx` and asserts its encoding by name;
+  width-less `FtoI`/`QFtoI` conversion names classify as FP.
+
+### Secret operands at variable-latency instructions: a gate for class (c) — 2026-11-07
+
+The constant-time gates saw secret-dependent branches and addresses
+(Memcheck taint), instruction-sequence differences (callgrind counts) and
+divide instructions in the object (KyberSlash inventory), and said in their
+own documentation that they could not see a secret **operand** of a fixed
+instruction sequence.
+
+- **Allowlists, from the vendors.** `tools/ct_operand/allowlists.json`:
+  Intel's Data Operand Independent Timing list (594 mnemonics) and Arm's DIT
+  list (651, SME omitted), each with URL, retrieval date and the way it was
+  read and cross-checked; no entry written from memory. Neither admits a
+  divide, floating-point arithmetic or a square root; both admit integer
+  multiply, in their timing mode.
+- **Instrument.** `tools/ct_operand/ctoperand.c`, a Valgrind tool on VEX IR
+  that runs the existing taint drivers unchanged (Memcheck's client
+  requests, the same `AMA_CT_DECLASSIFY` points) and records every
+  instruction that consumes a tainted operand, with the IR class of the
+  consuming operation. `tools/check_ct_operand.py` maps each to its mnemonic
+  and location. `check_ghash_constant_time.build_driver` is the shared
+  driver build.
+- **Verdict.** Blocking with no exemption: a secret reaching a DIV, FP or
+  SQRT operation. Inventory, not blocking: consuming mnemonics the vendor
+  list does not name (`rep movsq`, `leave`, `cwde`, `shufps`, `movhlps`, and
+  two branches that are class (a)), reviewed in
+  `docs/constant-time-testing.md`; blocking on them would need a standing
+  exemption list (AGENTS.md section 10).
+- **Measured.** All 18 taint targets on the archive and the 10 shipped-object
+  targets on the LTO `.so` pass the blocking criterion (gcc 13.3.0, x86-64),
+  and all 18 on a clang 18.1.3 archive.
+  A divide, a double multiply and a square root planted in
+  `kyber_compress_d_impl` each fail at the planted instructions; a planted
+  multiply passes and, once multiplies are denied, is reported at its 24
+  inlined copies (44 two-register `imul` sites against 20 unplanted).
+- **Runtime mode.** `ama_ct_hw_mode_status` / `_enable` / `_control`
+  (`include/ama_dispatch.h`): the library did not enable or report Intel
+  DOITM or Arm PSTATE.DIT, and now reports both and sets DIT for the calling
+  thread where FEAT_DIT allows. DOITM needs privilege (user-mode `RDMSR`
+  faults, measured) and is reported UNKNOWN. `tests/c/test_ct_hw_mode.c`,
+  run on x86-64 and under QEMU on AArch64 with and without FEAT_DIT, fails
+  on each of three planted defects.
+- **Not analysed:** AArch64 (no validated Valgrind run in this change),
+  AVX-512, VAES, AES-NI GCM; clang is measured locally, not in CI.
+- **Corrected after the first CI run (section 6.6).** Three defects in this
+  change, each fixed at source and each pinned by a test that fails without
+  the fix: (1) the condition-code spelling probes were paired with
+  disassembled lines by position, so MinGW's COFF section padding (39 lines
+  for 33 probes) failed all ten Windows pytest lanes; each probe is now read
+  back by its own label (ELF, COFF and Mach-O checked). (2) BRANCH was given
+  to the instruction that owned an exit statement, and gcc 15.2.0 on CI
+  produced a `je` whose guard ran under a neighbouring `jbe`, listed
+  unlabelled; BRANCH now follows data flow into exits, and a new OTHER bit
+  keeps an instruction whose result also feeds a register or memory from
+  being labelled a branch. (3) The tests that build and run the tool skipped
+  on every pytest lane; `security-checks` now runs them under
+  `AMA_CI_REQUIRE_MEMCHECK`. Out of scope: power, EM,
+  acoustic, fault, speculative and frequency-scaling channels.
 
 ### Argon2id legacy verify: the verdict was a branch — 2026-11-07
 

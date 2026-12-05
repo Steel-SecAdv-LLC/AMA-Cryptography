@@ -223,11 +223,65 @@ APT_NET_OPTS=(
 # included, whose lists the moving call's refresh already wrote for exactly
 # these sources.  A recorded location that no longer holds a complete copy
 # is ignored, with a message, and the call starts on the image's sources.
+# WHICH MIRROR STALLED IS READ FROM THE LIST, NOT ASSUMED
+# -------------------------------------------------------
+# This script used to name the stalled mirror itself:
+# `azure.archive.ubuntu.com`, the host every stall on record had been on.
+# That was a fact about the runner images of the day, written down as a
+# constant.  Measured on run 46807617714 (2026-12-02, `MemorySanitizer
+# (fast KAT lane, per-PR)`, scheduled, on main): the image's list was
+#
+#     http://us-west-2.ec2.archive.ubuntu.com/ubuntu/   priority:1
+#     https://archive.ubuntu.com/ubuntu/                priority:2
+#     https://security.ubuntu.com/ubuntu/               priority:3
+#
+# the first attempt stalled on the priority-1 host, the copy dropped a host
+# that was not on the list, and the log then said "the retries use the other
+# mirrors on it" above two retries that fetched from the very host that had
+# stalled, at 697 kB/s, until the job's 360 s budget was spent.  Run
+# 44234913640 (2026-11-18, the same lane) had failed the same way on
+# `us-east-2.ec2.archive.ubuntu.com`.  The lane failed on a commit it had
+# passed the day before and passed the day after, and the message was false
+# (corrected per AGENTS.md section 6.6).
+#
+# apt's mirror method fetches from the entry with the lowest `priority:`
+# number and moves down only on an error (apt-transport-mirror(1); an entry
+# with no priority ranks last).  So the mirror a stalled attempt was using
+# is the list's best-ranked entry, whatever its name, and that is what the
+# copy leaves out.  Where no entry outranks another, apt orders them by a
+# shuffle the list does not record; the script then says it cannot tell
+# which one stalled and retries through the same list, as it does when the
+# list names a single mirror.
 APT_ETC="${APT_ETC_DIR:-/etc/apt}"
 APT_ALT_DIR="${APT_ALT_SOURCES_DIR:-}"
 APT_ALT_OPTS=()
-STALLED_HOST_PATTERN='azure\.archive\.ubuntu\.com'
 MIRROR_STATE="${APT_MIRROR_STATE-${RUNNER_TEMP:+${RUNNER_TEMP}/ama-apt-install.mirror}}"
+
+# Print the mirror list's entries, split by rank.  `preferred` prints the
+# best-ranked entries (the ones apt fetches from first); `others` prints the
+# rest, in the list's order with their metadata intact.  Comment and blank
+# lines are not entries.  An entry without `priority:` carries apt's default,
+# the lowest rank there is.
+mirror_entries() {
+    local which="$1" list="$2"
+    awk -v which="$which" '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            prio = 4294967295
+            if (match($0, /priority:[0-9]+/)) {
+                prio = substr($0, RSTART + 9, RLENGTH - 9) + 0
+            }
+            line[++n] = $0
+            rank[n] = prio
+            if (n == 1 || prio < best) { best = prio }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if ((rank[i] == best) == (which == "preferred")) { print line[i] }
+            }
+        }
+    ' "$list"
+}
 
 use_alt_sources() {
     APT_ALT_DIR="$1"
@@ -256,11 +310,24 @@ adopt_job_mirror_choice() {
 
 prefer_other_mirrors() {
     local list="$APT_ETC/apt-mirrors.txt"
-    local f
+    local f stalled entries
     if [ "${#APT_ALT_OPTS[@]}" -ne 0 ]; then return 0; fi
     if [ ! -s "$list" ]; then
         echo "apt-install.sh: no mirror list at $list to move down; the" \
              "retry fetches from the same mirror"
+        return 0
+    fi
+    entries="$(mirror_entries preferred "$list" | wc -l)"
+    stalled="$(mirror_entries preferred "$list" | awk '{print $1}' | tr '\n' ' ')"
+    if [ -z "$(mirror_entries others "$list")" ]; then
+        if [ "$entries" -gt 1 ]; then
+            echo "apt-install.sh: $list ranks none of its mirrors above the" \
+                 "others, so it cannot say which one stalled; the retry" \
+                 "fetches through the same list: $stalled"
+        else
+            echo "apt-install.sh: $list names only the mirror that stalled; the" \
+                 "retry fetches from it again"
+        fi
         return 0
     fi
     if [ -z "$APT_ALT_DIR" ]; then
@@ -268,13 +335,8 @@ prefer_other_mirrors() {
     fi
     mkdir -p "$APT_ALT_DIR/sources.list.d"
     chmod 0755 "$APT_ALT_DIR" "$APT_ALT_DIR/sources.list.d"
-    grep -v "$STALLED_HOST_PATTERN" "$list" >"$APT_ALT_DIR/apt-mirrors.txt" || true
+    mirror_entries others "$list" >"$APT_ALT_DIR/apt-mirrors.txt"
     chmod 0644 "$APT_ALT_DIR/apt-mirrors.txt"
-    if [ ! -s "$APT_ALT_DIR/apt-mirrors.txt" ]; then
-        echo "apt-install.sh: $list names only the mirror that stalled; the" \
-             "retry fetches from it again"
-        return 0
-    fi
     for f in "$APT_ETC"/sources.list.d/*.sources "$APT_ETC"/sources.list.d/*.list; do
         [ -f "$f" ] || continue
         sed "s#mirror+file:$list#mirror+file:$APT_ALT_DIR/apt-mirrors.txt#g" "$f" \
@@ -291,8 +353,8 @@ prefer_other_mirrors() {
     if [ -n "$MIRROR_STATE" ]; then
         echo "$APT_ALT_DIR" >"$MIRROR_STATE"
     fi
-    echo "apt-install.sh: the stalled attempt fetched through $list; the" \
-         "retries use the other mirrors on it" \
+    echo "apt-install.sh: the stalled attempt fetched through $list, whose" \
+         "preferred mirror is ${stalled% }; the retries use the other mirrors on it" \
          "(sources copied to $APT_ALT_DIR):" \
          "$(awk '{print $1}' "$APT_ALT_DIR/apt-mirrors.txt" | tr '\n' ' ')"
 }

@@ -72,6 +72,14 @@ endif()
 # the fallback when the bundle fails or when this flag is OFF.
 option(AMA_ENABLE_AVX512 "Enable AVX-512 SHA3 4-way kernel (x86-64 only)" OFF)
 
+# The secret-operand gate's adversarial build (dudect.yml, secret-operand-check;
+# docs/constant-time-testing.md).  A test configuration, never a shipped one:
+# the library computes the same bytes, slower.  The flags and the reason are
+# where the option is applied, below the release flags.
+option(AMA_CT_ADVERSARIAL_CODEGEN
+    "Test-only (clang; x86-64 or AArch64): every select the compiler forms is emitted as a branch"
+    OFF)
+
 # INVARIANT-8: Minimum compiler versions for correct constant-time code
 # generation and SIMD intrinsics.  Reference build: ubuntu:22.04 + GCC 12.
 # Default: FATAL_ERROR on non-compliant toolchains.
@@ -135,6 +143,52 @@ else()
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wformat=2 -Wformat-security")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wstrict-prototypes -Wmissing-prototypes")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector-strong")
+    # No sibling calls: AMA_API's zero_call_used_regs("all")
+    # (include/ama_cryptography.h) clears registers at the function's own
+    # return.  A public function that ends in a tail call never executes that
+    # return, because the internal callee, which has no such attribute,
+    # returns straight to the caller with whatever it left in registers.
+    # Measured 2026-11-08: 32 of the 199 exports left by a tail call under
+    # gcc 13.3 x86-64, 47 under aarch64 gcc 13.3 with LTO and 41 under
+    # clang 18 with LTO, among them ama_ml_kem_decapsulate ->
+    # kyber_decapsulate_internal and ama_ml_dsa_keypair ->
+    # dil_keygen_internal.  Under clang, ama_kyber_encapsulate returned one
+    # word of the shared secret in x10 (tests/c/test_register_residue.c).
+    # tests/test_public_exits_clear_registers.py reads every export of the
+    # built image for a tail call.
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-optimize-sibling-calls")
+
+    # No procedure linkage table (ELF): a call the library makes into libc
+    # loads its target from a GOT slot the loader fills when the image is
+    # mapped, and never goes through a lazily bound one (INVARIANT-6).
+    #
+    # The first call through a lazily bound slot runs the dynamic linker's
+    # trampoline (_dl_runtime_resolve_xsavec on x86-64), which stores the
+    # register file on the stack below the function that made the call:
+    # 2.3 to 2.9 KiB below it on an AVX-512 host, under depths of 1,024 and
+    # 2,048 bytes that the exit of an entry point clears.  The shared library
+    # is linked -z now and has no such slot.  The static archive is linked
+    # by its consumer, and a consumer that binds lazily -- the linker's own
+    # default -- gave the library one for every libc function it calls.
+    # Measured 2026-12-05 (gcc 13.3, Release, glibc 2.39, a program whose
+    # first call into the archive is ama_hmac_sha256, run on two keys):
+    # 77 bytes of the dead stack differed between them, 2,721 to 2,896 bytes
+    # below the caller, after the call had returned; with this flag, none,
+    # and the consumer's only lazily bound slots are its own
+    # (tests/c/test_first_call_residue.c holds it).  The linker cannot be
+    # told from here, so the objects are.  Required, not probed for: every
+    # GCC and Clang this file otherwise accepts has it.
+    if(NOT WIN32 AND NOT APPLE)
+        include(CheckCCompilerFlag)
+        check_c_compiler_flag(-fno-plt AMA_HAVE_NO_PLT)
+        if(NOT AMA_HAVE_NO_PLT)
+            message(FATAL_ERROR
+                "The compiler rejected -fno-plt: without it a lazily bound consumer "
+                "of the static library saves secret-bearing registers to dead stack "
+                "on the first call through each libc import (INVARIANT-6)")
+        endif()
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-plt")
+    endif()
 
     # x86-64 ISA baseline, pinned -- not inherited from the compiler.
     #
@@ -177,6 +231,47 @@ else()
             message(STATUS "x86-64 baseline: compiler default is ABOVE baseline; pinned -march=x86-64 -mtune=generic (overrides it)")
         endif()
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=x86-64 -mtune=generic")
+
+        # String-operation expansion: no REP MOVSQ / REP STOSQ.
+        #
+        # GCC expands bounded memcpy/memset inline, and on x86-64 its default
+        # strategy is REP MOVSQ / REP STOSQ.  Those copy secrets here (the
+        # SHA-2/SHA-3 buffer and state copies, measured by
+        # tools/check_ct_operand.py) and neither is on Intel's
+        # Data Operand Independent Timing list, which names the REP forms only
+        # at byte, word and doubleword width.  This pins the expansion to
+        # unrolled MOV loops up to 256 bytes and REP MOVSB / REP STOSB above
+        # that -- both listed, with latency that varies only with the count,
+        # which is public at every call site.  Measured on src/c/ama_sha3.c
+        # (gcc 13.3 and 14.2, Release): 13 REP MOVSQ and 24 REP STOSQ before,
+        # none after, every memcpy/memset call inlined, object 19.7 KB ->
+        # 26.6 KB.  Clang does not accept these flags and does not emit
+        # REP MOVSQ for these copies (measured, clang 18.1.3).
+        # Clang has no strategy flag, and its loop-idiom pass turns copy and
+        # clear loops into calls to glibc's memcpy/memset, whose EVEX forms
+        # leave the bytes in %ymm16-31 on every AVX-512 CPU, out of reach of
+        # AMA_API's register clearing (measured 2026-11-08, clang 18.1:
+        # tests/c/test_register_residue.c).  -fno-builtin-* stops the pass;
+        # the library's own copies go through src/c/internal/ama_string_ops.h,
+        # whose __builtin_ forms are unaffected, and
+        # tests/test_no_libc_string_calls.py requires the built library to
+        # import none of these routines.
+        if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-builtin-memcpy -fno-builtin-memset -fno-builtin-memmove")
+        endif()
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            include(CheckCCompilerFlag)
+            set(_ama_stringop
+                "-mmemcpy-strategy=unrolled_loop:256:noalign,rep_byte:-1:noalign -mmemset-strategy=unrolled_loop:256:noalign,rep_byte:-1:noalign")
+            check_c_compiler_flag("${_ama_stringop}" AMA_HAVE_STRINGOP_STRATEGY)
+            if(AMA_HAVE_STRINGOP_STRATEGY)
+                set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${_ama_stringop}")
+            else()
+                message(FATAL_ERROR
+                    "GCC rejected ${_ama_stringop}: without it, secret buffers are "
+                    "copied with REP MOVSQ/REP STOSQ, which are not on Intel's DOIT list")
+            endif()
+        endif()
     endif()
 
     # ELF link-time hardening.
@@ -262,6 +357,16 @@ else()
         if(AMA_HAVE_BRANCH_PROTECTION)
             set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mbranch-protection=standard")
             message(STATUS "CFI: AArch64 BTI + PAC-RET (-mbranch-protection=standard)")
+            # What a compiler run outside try_compile needs to aim at the
+            # same target (cmake/ama_pac_ret.cmake reads its assembly).
+            set(AMA_PAC_RET_TARGET_FLAGS "")
+            if(CMAKE_C_COMPILER_TARGET)
+                set(AMA_PAC_RET_TARGET_FLAGS "--target=${CMAKE_C_COMPILER_TARGET}")
+            endif()
+            list(LENGTH CMAKE_OSX_ARCHITECTURES _ama_osx_architectures)
+            if(_ama_osx_architectures EQUAL 1)
+                set(AMA_PAC_RET_TARGET_FLAGS "${AMA_PAC_RET_TARGET_FLAGS} -arch ${CMAKE_OSX_ARCHITECTURES}")
+            endif()
         else()
             message(STATUS "CFI: -mbranch-protection=standard unsupported — AArch64 CFI off")
         endif()
@@ -329,23 +434,262 @@ else()
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fomit-frame-pointer")
 
-    # -march=native enables the full ISA of the build host (AVX2, SHA-NI,
-    # AES-NI, BMI2, AVX-512 etc.).  It is appended to the GLOBAL
+    # AMA_CT_ADVERSARIAL_CODEGEN: the compiler least kind to branch-free C.
+    #
+    # A mask built by arithmetic is still a comparison to the optimiser, and
+    # `mask & a` a select; what a select becomes -- a conditional move, a
+    # vector blend or a branch -- is the compiler's choice, made by a cost
+    # model that moves with its version and the CPU it tunes for.  Three
+    # such choices were measured as branches on secret data on 2026-12-05,
+    # in source the default x86-64 build compiled without one, so the gate
+    # had passed: the AES S-box scan under clang with the loop not
+    # vectorised, and ML-DSA's Decompose and the base64 encoder under clang
+    # for AArch64 at its default tuning.  This build takes the choice away,
+    # per architecture, so that what is left has a branch wherever the
+    # compiler could see a select and a secret that reaches one is a
+    # Memcheck report (tools/check_ct_operand.py).  The cure for a report is
+    # ama_ct_value_barrier_*() on the mask, where the mask is used
+    # (internal/ama_ct_barrier.h).
+    #
+    # x86-64.  Two things hid the selects: the vectoriser, which turns a
+    # scalar select into a vector compare that cannot branch, and CMOV,
+    # which LLVM's x86 backend converts to a branch only where it predicts
+    # that is faster.  -x86-cmov-converter-force-all makes that every time.
+    #
+    # AArch64.  The portable sources are -mgeneral-regs-only already, so
+    # there is no vectoriser to turn off.  The pass that makes the branches
+    # is LLVM's select optimisation, which AArch64 runs at -O3 for generic,
+    # Neoverse and Cortex-A72 tuning (not Apple's) on the selects of
+    # innermost loops, converting one when its cost model predicts a gain:
+    # with a misprediction rate of zero and no minimum gain, it always does.
+    #
+    # As compile options, not in CMAKE_C_FLAGS: clang lets a later -O3 turn
+    # the vectoriser back on, and options follow the release flags on the
+    # command line (measured: with the two -fno- flags ahead of -O3 the
+    # S-box scan is vector code again).
+    if(AMA_CT_ADVERSARIAL_CODEGEN)
+        if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            # Upstream clang, and nothing else.  AppleClang is LLVM as well
+            # and is refused with the rest: the options below are LLVM's own
+            # (-mllvm), a vendor's fork need not have them or mean the same
+            # by them, and nothing has measured Apple's.  A build that passed
+            # them on unmeasured would be adversarial in name.  (The first
+            # configure of this option on macOS was a test's, 2026-12-05,
+            # which took `clang` on the path to be upstream clang;
+            # tests/test_ct_operand_gate.py now reads what CMake identified
+            # and holds each answer.)
+            message(FATAL_ERROR
+                "AMA_CT_ADVERSARIAL_CODEGEN needs clang: the options that take the "
+                "select decision away are LLVM's, and this compiler identifies as "
+                "${CMAKE_C_COMPILER_ID}")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            add_compile_options(-fno-vectorize -fno-slp-vectorize
+                                "SHELL:-mllvm -x86-cmov-converter-force-all")
+            message(STATUS
+                "Secret-operand gate: adversarial codegen (no vectoriser, CMOV as branch)")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+            add_compile_options(
+                "SHELL:-mllvm -aarch64-select-opt=true"
+                "SHELL:-mllvm -mispredict-default-rate=0"
+                "SHELL:-mllvm -select-opti-loop-cycle-gain-threshold=0"
+                "SHELL:-mllvm -select-opti-loop-gradient-gain-threshold=0"
+                "SHELL:-mllvm -select-opti-loop-relative-gain-threshold=1000000")
+            message(STATUS
+                "Secret-operand gate: adversarial codegen (select optimisation always converts)")
+        else()
+            message(FATAL_ERROR
+                "AMA_CT_ADVERSARIAL_CODEGEN is defined for x86-64 and AArch64 only: "
+                "no select-to-branch option of another backend has been measured")
+        endif()
+    endif()
+
+    # -march=native enables the ISA of the build host (AVX2, SHA-NI, AES-NI,
+    # BMI2 and the rest; not its AVX-512, below).  It is appended to the GLOBAL
     # CMAKE_C_FLAGS_RELEASE, so it deliberately applies to every TU — a strict
     # superset of the per-file SIMD scoping the default build relies on.  That
     # is intentional and confined to one use: host-tuned benchmark/local builds,
     # where the numbers must reflect the microarchitecture users run on.
     #
     # AMA_ENABLE_NATIVE_ARCH is OFF by default (see option() above) and is set
-    # ON by exactly one CI lane — the benchmark build in .github/workflows/ci.yml
-    # (AMA_BUILD_TESTS=OFF) — and by NO wheel, sdist, release or static-analysis
-    # path.  So the CHANGELOG's "zero AVX opcodes outside src/c/avx2 /
+    # ON by exactly one CI step — the harness build of the benchmark job in
+    # .github/workflows/ci.yml, which runs what it builds — and by NO wheel,
+    # sdist, release or static-analysis path.  (Corrected per AGENTS.md section
+    # 6.6 on 2026-12-05: this said "the benchmark build", and that job's
+    # comments said its figures came from this flag.  They do not.  The
+    # benchmark measures the library setup.py builds, with this option OFF --
+    # its own provenance record says so, digest-matched -- and the library the
+    # job built with it ON was loaded by nothing; CHANGELOG, same date.)  So the CHANGELOG's "zero AVX opcodes outside src/c/avx2 /
     # src/c/avx512" and the objdump scoping gate describe the DEFAULT build,
     # which is what ships; this knob is the one documented exception — opt-in,
     # global by design, and never on a release artefact.
+    #
+    # WITHOUT THE HOST'S AVX-512 (INVARIANT-6).  A public entry point clears
+    # its registers on return through zero_call_used_regs("all") (AMA_API),
+    # and on a translation unit that has AVX-512 neither compiler's expansion
+    # of that reaches %zmm16-31: gcc 13.3 emits VZEROALL and KXORW, clang 18.1
+    # VXORPS on %ymm0-15, and the upper sixteen keep what the function left.
+    # Measured 2026-12-05 on an AVX-512 host with -march=native alone (gcc
+    # 13.3, Release): forty-one of the 130 entry points of
+    # tests/c/test_stack_scrub.c returned with input-dependent bytes in
+    # %zmm16-31 -- SHA-256, the AES ones, Argon2id, P-521, ML-KEM, ML-DSA and
+    # the hybrid ones -- and none once the general code could not name those
+    # registers.  So the host's AVX-512 stays where the default build keeps
+    # it: in src/c/avx512, whose kernel clears all thirty-two registers itself
+    # and takes -mavx512f -mavx512vl per file (AMA_ENABLE_AVX512), after these
+    # flags on its command line.  Everything else the host has is enabled.
+    #
+    # Since the same date a scrubbed entry point clears %zmm16-31 itself as
+    # it leaves (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE
+    # REACHES), and with the host's AVX-512 given back to the general code
+    # the harness passes all 130 rows (39 fail with that exit removed too).
+    # The rule above stays: the exit is at the scrubbed entry points, and
+    # this keeps those registers out of every other function's reach as
+    # well.  What it costs is in CHANGELOG.md (AES-256-GCM, 8 to 9%).
+    #
+    # Which flags take it away is the compiler's to say, so it is asked.
+    # Measured on that host (AVX10.1, which gcc 14 and clang 18 know and gcc
+    # 13 does not): gcc 13.3 needs -mno-avx512f; gcc 14.2 answers that flag
+    # with a warning and leaves __AVX512F__ defined ("cannot disable AVX10
+    # instructions when AVX10.1-512 is available"), clang 18.1 leaves it
+    # defined without one, and both need -mno-avx10.1 as well, which gcc 13.3
+    # rejects.  Each candidate is compiled with -Werror against the two macros
+    # that mean thirty-two vector registers; the first that leaves neither is
+    # used, and a compiler none of them works for does not configure: it
+    # would build the library the measurement above describes.  (With gcc 14
+    # the AVX-512 kernel's own -mavx512f then draws a warning that
+    # -mno-avx10.1 "cannot disable AVX512 instructions", which is the
+    # intention there.)
     if(AMA_ENABLE_NATIVE_ARCH)
-        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -march=native")
-        message(STATUS "Native arch: -march=native enabled (host-optimized, GLOBAL; benchmark/local only)")
+        set(AMA_NATIVE_ARCH_FLAGS "-march=native")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            include(CheckCSourceCompiles)
+            set(_ama_native_found FALSE)
+            set(_ama_native_index 0)
+            foreach(_ama_native_minus
+                    ""
+                    "-mno-avx512f"
+                    "-mno-avx512f -mno-avx10.1"
+                    "-mno-avx512f -mno-avx10.1-256")
+                set(_ama_native_saved "${CMAKE_REQUIRED_FLAGS}")
+                set(CMAKE_REQUIRED_FLAGS "-march=native ${_ama_native_minus} -Werror")
+                check_c_source_compiles("
+                    #if defined(__AVX512F__) || defined(__AVX10_1__)
+                    #error this translation unit can name the registers AVX-512 adds
+                    #endif
+                    int main(void) { return 0; }" AMA_NATIVE_ARCH_WITHOUT_AVX512_${_ama_native_index})
+                set(CMAKE_REQUIRED_FLAGS "${_ama_native_saved}")
+                if(AMA_NATIVE_ARCH_WITHOUT_AVX512_${_ama_native_index})
+                    string(STRIP "-march=native ${_ama_native_minus}" AMA_NATIVE_ARCH_FLAGS)
+                    set(_ama_native_found TRUE)
+                    break()
+                endif()
+                math(EXPR _ama_native_index "${_ama_native_index} + 1")
+            endforeach()
+            if(NOT _ama_native_found)
+                message(FATAL_ERROR
+                    "AMA_ENABLE_NATIVE_ARCH: ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} "
+                    "leaves AVX-512 or AVX10 enabled for this host under every flag set this "
+                    "file knows.  A library built that way returns from its public entry "
+                    "points with input-dependent bytes in %zmm16-31 (INVARIANT-6).  Build "
+                    "without AMA_ENABLE_NATIVE_ARCH; AMA_ENABLE_AVX512=ON still gives the "
+                    "AVX-512 kernel.")
+            endif()
+        endif()
+        # AND WITHOUT A RETURN ADDRESS AUTHENTICATED TWICE.  On AArch64 the
+        # driver turns -march=native into the name of the host's CPU when the
+        # compiler has one for it, and otherwise into the default architecture
+        # plus every extension the kernel reports -- pauth among them.  With
+        # the pauth extension on a base below Armv8.3 and return addresses
+        # signed (-mbranch-protection=standard, above), gcc 12.4, 13.3 and
+        # 14.2 emit AUTIASP and then RETAA: the second authenticates an
+        # address the first has already stripped, and no non-leaf function of
+        # the library returns (cmake/ama_pac_ret.cmake has the mechanism and
+        # the measurements).  On 2b8b1f7 the AArch64 benchmark lane drew a CPU
+        # gcc 13.3 does not name and the first binary it ran died of SIGILL.
+        #
+        # What the compiler does is read from its assembly, not inferred from
+        # its version.  Where it authenticates twice, -march=native is
+        # replaced by what the driver resolved it to, less the one extension:
+        # PACIASP and AUTIASP are hints and need none, so return addresses
+        # stay signed and every other extension the host has stays on.  A
+        # compiler this cannot be done for does not configure.
+        if(AMA_HAVE_BRANCH_PROTECTION)
+            include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ama_pac_ret.cmake")
+            ama_native_arch_query(_ama_native_resolved "${CMAKE_C_COMPILER}" "${AMA_PAC_RET_TARGET_FLAGS}")
+            if(_ama_native_resolved)
+                message(STATUS "Native arch: the driver resolves -march=native to ${_ama_native_resolved}")
+            else()
+                message(STATUS "Native arch: the driver names no -march= or -mcpu= for -march=native")
+            endif()
+            ama_pac_ret_classify_flags(_ama_native_pac "${CMAKE_C_COMPILER}"
+                "${AMA_PAC_RET_TARGET_FLAGS} ${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} -march=native")
+            if(_ama_native_pac STREQUAL "TWICE")
+                ama_native_arch_without_pauth(_ama_native_fixed "${_ama_native_resolved}")
+                if(NOT _ama_native_fixed OR _ama_native_fixed STREQUAL _ama_native_resolved)
+                    message(FATAL_ERROR
+                        "AMA_ENABLE_NATIVE_ARCH: with -march=native this compiler authenticates "
+                        "each return address twice (AUTIASP, then RETAA), and what its driver "
+                        "resolves the flag to ('${_ama_native_resolved}') has no pauth extension "
+                        "to take out.  A library built that way cannot return from a non-leaf "
+                        "function.  Build without AMA_ENABLE_NATIVE_ARCH.  The driver said: "
+                        "${_ama_native_resolved_LOG}")
+                endif()
+                ama_pac_ret_classify_flags(_ama_native_pac_fixed "${CMAKE_C_COMPILER}"
+                    "${AMA_PAC_RET_TARGET_FLAGS} ${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE} ${_ama_native_fixed}")
+                if(NOT _ama_native_pac_fixed STREQUAL "ONCE")
+                    message(FATAL_ERROR
+                        "AMA_ENABLE_NATIVE_ARCH: with -march=native this compiler authenticates "
+                        "each return address twice, and without the pauth extension "
+                        "('${_ama_native_fixed}') the probe reads ${_ama_native_pac_fixed}, not "
+                        "ONCE.  ${_ama_native_pac_fixed_LOG}  Build without AMA_ENABLE_NATIVE_ARCH.")
+                endif()
+                message(STATUS
+                    "Native arch: under that this compiler authenticates each return address "
+                    "twice (AUTIASP, then RETAA); building without the pauth extension")
+                set(AMA_NATIVE_ARCH_FLAGS "${_ama_native_fixed}")
+            endif()
+        endif()
+        set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${AMA_NATIVE_ARCH_FLAGS}")
+        message(STATUS "Native arch: ${AMA_NATIVE_ARCH_FLAGS} enabled (host-optimized, GLOBAL; benchmark/local only)")
+    endif()
+
+    # The same reading for every AArch64 build that signs return addresses,
+    # whatever put its flags there: the driver's answer above, a
+    # CMAKE_C_FLAGS from the command line, a toolchain file.  A build whose
+    # every non-leaf return faults is refused here, where the message can say
+    # why, and not found by the first test that runs.
+    if(AMA_HAVE_BRANCH_PROTECTION)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ama_pac_ret.cmake")
+        set(_ama_pac_ret_flag_sets "${CMAKE_C_FLAGS}")
+        foreach(_ama_pac_ret_config IN LISTS CMAKE_CONFIGURATION_TYPES CMAKE_BUILD_TYPE)
+            string(TOUPPER "${_ama_pac_ret_config}" _ama_pac_ret_upper)
+            list(APPEND _ama_pac_ret_flag_sets "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${_ama_pac_ret_upper}}")
+        endforeach()
+        list(REMOVE_DUPLICATES _ama_pac_ret_flag_sets)
+        set(_ama_pac_ret_confirmed TRUE)
+        foreach(_ama_pac_ret_flags IN LISTS _ama_pac_ret_flag_sets)
+            ama_pac_ret_classify_flags(_ama_pac_ret "${CMAKE_C_COMPILER}"
+                "${AMA_PAC_RET_TARGET_FLAGS} ${_ama_pac_ret_flags}")
+            if(_ama_pac_ret STREQUAL "TWICE")
+                message(FATAL_ERROR
+                    "With the flags '${_ama_pac_ret_flags}' this compiler authenticates each "
+                    "return address twice (AUTIASP, then RETAA): the second authentication is "
+                    "of an address the first has stripped, and no non-leaf function built this "
+                    "way returns on a CPU with pointer authentication.  GCC does this when the "
+                    "pauth extension is enabled on an architecture level below Armv8.3-A; take "
+                    "+pauth out of -march=, or name a level or a CPU that has it "
+                    "(cmake/ama_pac_ret.cmake).")
+            elseif(NOT _ama_pac_ret STREQUAL "ONCE")
+                set(_ama_pac_ret_confirmed FALSE)
+                message(STATUS
+                    "CFI: PAC-RET not confirmed -- the probe reads ${_ama_pac_ret} with the "
+                    "flags '${_ama_pac_ret_flags}' ${_ama_pac_ret_LOG}")
+            endif()
+        endforeach()
+        if(_ama_pac_ret_confirmed)
+            message(STATUS "CFI: PAC-RET signs each return address and authenticates it once")
+        endif()
     endif()
 
     # -funroll-loops helps the Keccak-f[1600] 24-round permutation loop
@@ -473,6 +817,55 @@ set(AMA_NEON_SOURCES "")
 set(AMA_SVE2_SOURCES "")
 set(AMA_DISPATCH_SOURCES src/c/dispatch/ama_dispatch.c)
 
+# Flags for the two kernels the secret-operand gate checks statically
+# (the VAES AES-GCM and AVX-512 SHA-3 objects, which Valgrind cannot run;
+# tools/check_ct_operand.py --static).  No auto-vectoriser: their only
+# vector code is their own intrinsics (see the VAES block below).
+#
+# Under GCC they also never leave through LEAVE, which is not on
+# the DOIT list.  A kernel that spills __m256i realigns its frame
+# to 32 bytes, and GCC's generic tuning then ends the function
+# with LEAVE: gcc 15.2 did so in the AVX-512 SHA-3 kernel (CI job
+# 128727474601).  With use_leave off, the same epilogue is
+# MOV RSP,RBP / POP RBP, both listed.  Measured on gcc 13.3 and
+# 14.2 with a realigning probe: LEAVE by default, MOV/POP with the
+# flag; clang emits MOV/POP already.
+set(AMA_STATIC_CT_KERNEL_FLAGS "-fno-tree-vectorize -fno-tree-slp-vectorize")
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    string(APPEND AMA_STATIC_CT_KERNEL_FLAGS " -mtune-ctrl=^use_leave")
+endif()
+
+# VZEROUPPER at the end of every AVX kernel, stated -- not left to tuning
+# (INVARIANT-6).  A public entry point clears %xmm0-15 on return (AMA_API,
+# zero_call_used_regs("all") in a baseline translation unit: legacy-SSE
+# PXOR, which leaves bits 128-255 alone), so the upper halves of %ymm0-15
+# are cleared by one thing only, the VZEROUPPER a compiler puts before the
+# return of a function that used them.  That is a tuning default.  Measured
+# 2026-12-05: gcc 13.3 and clang 18.1 both omit it under -mtune=knl, clang
+# under -mtune=btver2 as well, and both emit it again with -mvzeroupper,
+# after -mno-vzeroupper too.  With it off for the whole build
+# (-DCMAKE_C_FLAGS=-mno-vzeroupper, gcc 13.3 -O3, LTO) thirty-two entry
+# points -- Ed25519, Argon2id, FROST, ML-KEM, ML-DSA and the hybrid ones --
+# returned with input-dependent bytes in those halves
+# (tests/c/test_stack_scrub.c, THE REGISTERS; nothing measured them before
+# that date).  This build pins -mtune=generic above, so the default library
+# was not affected; the flag makes the clearing a property of these sources
+# and not of that pin.  Every COMPILE_FLAGS that enables AVX carries it
+# (tests/test_stack_scrub_surface.py).
+#
+# "One thing only" was true until 2026-12-05 and is corrected here (AGENTS.md
+# section 6.6).  The flag does nothing in a build that does not optimise:
+# gcc 13.3 and 15.2 with no -O end an AVX function with `leave; ret`, and on
+# CI's strict-warning build three Argon2id entry points returned with
+# input-dependent bytes in the upper half of %ymm1.  Every scrubbed entry
+# point now begins its exit with a VZEROUPPER of its own
+# (src/c/internal/ama_stack_wipe.h, THE REGISTERS NO EPILOGUE REACHES), so
+# the halves are cleared twice in an optimised build and once in the other.
+# With that exit in place the harness passes with this flag turned to
+# -mno-vzeroupper; what fails then is tests/c/test_regs_wipe.c, which calls
+# an AVX2 kernel directly and reads the register file at its return.
+set(AMA_AVX_KERNEL_FLAGS "-mvzeroupper")
+
 # AVX2 hand-written intrinsics (x86-64 only)
 if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
@@ -489,7 +882,7 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
         )
         if(NOT MSVC)
             set_source_files_properties(${AMA_AVX2_SOURCES} PROPERTIES
-                COMPILE_FLAGS "-mavx2 -maes -mpclmul")
+                COMPILE_FLAGS "-mavx2 -maes -mpclmul ${AMA_AVX_KERNEL_FLAGS}")
             # PR A — VAES + VPCLMULQDQ AES-GCM YMM kernel.  Adds -mvaes
             # and -mvpclmulqdq on top of the AVX2 baseline.  Targets
             # YMM only; no AVX-512 flag is added (the kernel never
@@ -497,9 +890,19 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX2)
             # gating in ama_cpuid_has_vaes_aesgcm() prevents these
             # opcodes from ever executing on a host without the
             # corresponding feature bits.
+            #
+            # No auto-vectoriser here, nor in the AVX-512 SHA3 kernel below:
+            # these two objects are the ones Valgrind cannot execute, so the
+            # secret-operand gate checks every instruction in them statically
+            # (tools/check_ct_operand.py --static), and their only vector
+            # code is their own intrinsics.  gcc 15.2 SLP-vectorised scalar
+            # byte assembly in this file into 36 VSHUFPS (FP domain, not on
+            # Intel's DOIT list; CI job 128704139405, gcc 14 already
+            # vectorised the GCM length block).  The same rule the NEON
+            # kernels follow.
             set_source_files_properties(src/c/avx2/ama_aes_gcm_vaes_avx2.c
                 PROPERTIES COMPILE_FLAGS
-                "-mavx2 -mvaes -mvpclmulqdq -maes -mpclmul")
+                "-mavx2 -mvaes -mvpclmulqdq -maes -mpclmul ${AMA_AVX_KERNEL_FLAGS} ${AMA_STATIC_CT_KERNEL_FLAGS}")
         endif()
         message(STATUS "SIMD: AVX2 hand-written intrinsics enabled (9 algorithms incl. VAES AES-GCM and the Ed25519 comb select)")
         # Tell dispatch code that AVX2 implementations are linked in
@@ -533,7 +936,7 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_AVX512)
                 src/c/avx512/ama_sha3_x4_avx512.c
             )
             set_source_files_properties(${AMA_AVX512_SOURCES} PROPERTIES
-                COMPILE_FLAGS "-mavx512f -mavx512vl")
+                COMPILE_FLAGS "-mavx512f -mavx512vl ${AMA_AVX_KERNEL_FLAGS} ${AMA_STATIC_CT_KERNEL_FLAGS}")
             add_compile_definitions(AMA_HAVE_AVX512_IMPL)
             message(STATUS "SIMD: AVX-512 SHA3 4-way kernel enabled (in-house, AVX-512F + AVX-512VL)")
         else()
@@ -740,8 +1143,18 @@ if(AMA_ENABLE_SIMD AND AMA_ENABLE_SVE2)
             src/c/sve2/ama_argon2_sve2.c
         )
         if(NOT MSVC)
+            # No auto-vectoriser in the SVE2 kernels, for the reason the
+            # AVX-512 and VAES kernels have none (AMA_STATIC_CT_KERNEL_FLAGS
+            # above): Valgrind cannot execute SVE, so these objects are held
+            # to Arm's DIT list by reading them (tools/check_ct_operand.py
+            # --static, the secret-operand-check-arm64 job), and a listing
+            # admits only what the source wrote.  Measured 2026-11-10 with
+            # the vectoriser on: gcc 13.3 turned the scalar Keccak and the
+            # scalar reductions into WHILELO, UQDECD and FMOV, and clang 18.1
+            # computed a trip count with UDIV; none is on the list.  The
+            # x86-only -mtune-ctrl of that variable is not wanted here.
             set_source_files_properties(${AMA_SVE2_SOURCES} PROPERTIES
-                COMPILE_FLAGS "-march=armv9-a+sve2")
+                COMPILE_FLAGS "-march=armv9-a+sve2 -fno-tree-vectorize -fno-tree-slp-vectorize")
             # AMA_HAVE_SVE2_IMPL says "the SVE2 kernels exist in this build", so
             # src/c/dispatch/ama_dispatch.c may take the addresses of the nine
             # SVE2 kernel symbols src/c/sve2/ama_sve2_internal.h declares.  It
@@ -982,11 +1395,188 @@ else()
         "             target host (`ama_aes_gcm_active_backend()`).")
 endif()
 
+# The stack wipe of a cl.exe x64 build is assembly (INVARIANT-6).
+#
+# A wipe has to write every byte of its depth and leave nothing of its own
+# under it.  cl.exe lays out a C function's frame itself and has no inline
+# assembly on x64 to write it with; the C form was measured on 2026-12-05
+# (the first stack test ever run on a library cl.exe built) leaving a return
+# address 72 bytes under every depth and sixteen unwritten bytes at the top.
+# src/c/ama_stack_wipe_win64.asm has the routines and the measurement;
+# src/c/internal/ama_stack_wipe.h selects them by the same three conditions
+# as here, so a build that satisfies one side and not the other stops at the
+# link with the frame functions undefined, or defined twice.  clang-cl has
+# GNU C inline assembly and takes the C form; ARM64EC reports its own
+# architecture ID and is not x64 here.
+#
+# An object library of its own, whose object every library target then
+# takes: a target's compile definitions go to every language in it, and the
+# library targets carry one whose value is a quoted string
+# (AMA_INTEGRITY_TRUST_ANCHOR_PUBKEY_HEX), written for cl.exe's command line.
+# The assembler is handed none of them.
+set(AMA_STACK_WIPE_WIN64_MASM OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    enable_language(ASM_MASM)
+    add_library(ama_stack_wipe_win64 OBJECT src/c/ama_stack_wipe_win64.asm)
+    list(APPEND AMA_SOURCES $<TARGET_OBJECTS:ama_stack_wipe_win64>)
+    set(AMA_STACK_WIPE_WIN64_MASM ON)
+    message(STATUS "Stack wipe: assembled (ml64), src/c/ama_stack_wipe_win64.asm")
+endif()
+
+# src/c/ama_x25519.c and src/c/ama_sha3.c are compiled with the
+# auto-vectoriser off.
+#
+# Both work on 64-bit words in general registers, and every instruction the
+# secret-operand gate (tools/check_ct_operand.py) sees a secret reach there
+# is one the vendor lists name.  Whether it stays so was the compiler's
+# choice, and the compiler that builds the Linux wheels chose otherwise.
+# They are compiled in manylinux_2_28, whose compiler is GCC 14 (14.2.1
+# 20250110, Red Hat 14.2.1-11), and until 2026-12-05 no lane measured a
+# library it made.  Measured that day in an LTO shared library built in that
+# image, the form the wheels ship:
+#
+#   ama_x25519.c  The SLP vectoriser pairs two adjacent limb stores of the
+#                 squaring chain in fe64_invert_with_ops into one 128-bit
+#                 store and assembles the vector with MOVHPS from a limb it
+#                 had spilled (`movhps xmm8, [rsp]` in x25519_scalarmult, 38
+#                 secret-consuming executions in one X25519 and 76 in one
+#                 batch of four).  Built by that compiler, `main` (c0f2254)
+#                 and the 5.0.0 release commit (702e253) have no MOVHPS on
+#                 that path and the gate's two X25519 targets pass on them;
+#                 f827341, on the branch that added the register clearing at
+#                 the public exits, has it and fails.  This one was never in
+#                 a released wheel, and nothing but the compiler's choice
+#                 kept it out.
+#
+#   ama_sha3.c    The loop that XORs a rate block into the Keccak state is
+#                 vectorised two lanes to a step in ama_sha3_512, and each
+#                 pair of state lanes is loaded with MOVQ and MOVHPS (eight
+#                 sites).  The state is secret from the second block of a
+#                 secret message on: the 400-octet secret of the `hkdf`
+#                 taint driver reaches the eight sites sixteen times.  This
+#                 one predates the branch: `main`
+#                 and 5.0.0, built by that compiler, have the same eight
+#                 sites, so the released 5.0.0 Linux wheels are to be
+#                 assumed to have them.  No driver hashed a secret longer
+#                 than one block through that entry point, so no lane on
+#                 any compiler asked; the `hkdf` taint driver does now, for
+#                 every public hash and XOF.  The library's own callers of
+#                 SHA3-512 hash 33 and 64 octets (ML-KEM's G), one block:
+#                 before this cure the gate's ML-KEM targets passed on the
+#                 wheel compiler's libraries of this tree, with the eight
+#                 sites in them.
+#
+# MOVHPS is not on Intel's DOIT list, so nothing bounds its timing by its
+# operands' values.  GCC 13.3 and 15.2 and clang 18.1 and 21.1 formed
+# neither, and those were the compilers the gate ran.
+#
+# With the two flags neither path has the instruction and the gate passes
+# on the wheel compiler's shared object (its thirteen targets) and on its
+# AMA_TESTING_MODE archive (all twenty-five).  GCC records the flags per
+# function, so they survive LTO; a function of these files that LTO inlines
+# into another file's is compiled as that file is, which is why the
+# statement that holds is the measurement and not the flag:
+# dudect.yml's secret-operand-check builds both libraries in the pinned
+# manylinux image on every run and holds them to the gate.
+# docs/constant-time-testing.md has the measurements.
+#
+# What it costs, measured (callgrind, benchmarks/ic_driver.c): X25519 is
+# 0.09% more instructions under the wheel compiler, 0.04% under GCC 13.3
+# and 1.15% under GCC 15.2, where the vectoriser's own instructions were
+# 175 of 709,003 and the difference is scalar moves the register allocator
+# adds without it; SHA3-256 and SHA3-512 are 0.10% and 0.11% more under GCC
+# 15.2, and ML-KEM and ML-DSA, which hash through this file, at most 0.17%.
+# The intrinsics kernels (src/c/avx2/ and the others) are other translation
+# units and are not affected.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE src/c/ama_x25519.c src/c/ama_sha3.c
+                 APPEND PROPERTY COMPILE_OPTIONS
+                 -fno-tree-vectorize -fno-tree-slp-vectorize)
+endif()
+
 # Threading: ama_cpuid.c uses pthread_once (POSIX) or InitOnceExecuteOnce
 # (Windows) for thread-safe one-time initialization (INVARIANT-15).
 # CMake's Threads package resolves to -lpthread on Linux, nothing extra on
 # macOS (pthreads are in libSystem), and is a no-op on Windows (MSVC path
 # uses InitOnceExecuteOnce from synchapi.h, linked automatically).
+# AArch64: the portable C sources never use a SIMD/FP register.
+#
+# gcc 13 on AArch64 auto-vectorised and register-allocated the portable
+# (non-NEON) C into the SIMD file, moving secret words across with FMOV
+# (general <-> SIMD), which Arm's DIT list does not name: 514 such FMOVs over
+# the library, among them the X25519 ladder's output, P-256 signing, ML-DSA
+# signing, SHA-256 and bitsliced AES (static census, 2026-11-08), and the
+# secret-operand gate's first AArch64 run failed on them.  -mgeneral-regs-only
+# makes that impossible in these files: every portable source compiles under
+# it and then contains no SIMD instruction at all.  The NEON and SVE2 kernels
+# keep their own flags and are held to the DIT list by the same gate.  MSVC
+# has no equivalent switch and is not analysed (docs/constant-time-testing.md).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag(-mgeneral-regs-only AMA_HAVE_GENERAL_REGS_ONLY)
+    if(NOT AMA_HAVE_GENERAL_REGS_ONLY)
+        message(FATAL_ERROR
+            "${CMAKE_C_COMPILER_ID} rejected -mgeneral-regs-only: without it the "
+            "portable C moves secrets through SIMD registers with FMOV, which is "
+            "not on Arm's DIT list")
+    endif()
+    set(_ama_general_regs_sources ${AMA_SOURCES})
+    if(AMA_NEON_SOURCES)
+        list(REMOVE_ITEM _ama_general_regs_sources ${AMA_NEON_SOURCES})
+    endif()
+    if(AMA_SVE2_SOURCES)
+        list(REMOVE_ITEM _ama_general_regs_sources ${AMA_SVE2_SOURCES})
+    endif()
+    set_property(SOURCE ${_ama_general_regs_sources}
+                 APPEND PROPERTY COMPILE_OPTIONS -mgeneral-regs-only)
+    # The NEON kernels need the SIMD file, so they cannot take the flag above;
+    # what they must not have is the auto-vectoriser rewriting their scalar
+    # parts (it added FMOVs to the Kyber and ML-DSA NTT bodies on top of what
+    # the intrinsics ask for).  Their explicit intrinsics are unaffected, and
+    # the lane moves the intrinsics themselves lowered to FMOV are pinned to
+    # UMOV/DUP/INS in src/c/neon/ama_neon_dit.h.
+    if(AMA_NEON_SOURCES)
+        set_property(SOURCE ${AMA_NEON_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+                     -fno-tree-vectorize -fno-tree-slp-vectorize)
+    endif()
+    # Register residue.  Under -mgeneral-regs-only, AMA_API's
+    # zero_call_used_regs("all") clears x0-x18 and no SIMD register, so the
+    # kernels clear their own: every NEON and SVE2 entry point is declared
+    # with AMA_SIMD_CLEAR_REGS (src/c/internal/ama_simd_clear_regs.h).  It is
+    # a function attribute because a per-file -fzero-call-used-regs is
+    # applied by GCC at LTO link time, not per function, and was measured to
+    # have no effect in the default LTO build.  A compiler that does not know
+    # the attribute is refused here: the header defines the macro empty for it
+    # (so a static analyser's front end can still parse the declarations), and
+    # this check keeps that from ever reaching a built library.
+    include(CheckCSourceCompiles)
+    check_c_source_compiles("
+        #if !defined(__has_attribute) || !__has_attribute(zero_call_used_regs)
+        #error zero_call_used_regs unknown
+        #endif
+        static __attribute__((zero_call_used_regs(\"all\"))) int ama_probe(void) { return 0; }
+        int main(void) { return ama_probe(); }" AMA_HAVE_ZERO_CALL_USED_REGS_ATTR)
+    if(NOT AMA_HAVE_ZERO_CALL_USED_REGS_ATTR)
+        message(FATAL_ERROR
+            "${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} lacks "
+            "__attribute__((zero_call_used_regs)) (GCC 11+, Clang 15+): without it "
+            "the NEON and SVE2 kernels return with secrets in SIMD registers "
+            "(src/c/internal/ama_simd_clear_regs.h)")
+    endif()
+    # Both compilers would turn copy loops back into libc memcpy calls, which
+    # copy through q0-q3: clang's loop-idiom pass (as on x86-64, above), and
+    # GCC's loop distribution, which made ten such calls in six functions
+    # (DER encoding, secp256k1 signing, the ML-DSA NEON NTT staging, SLH-DSA
+    # WOTS; gcc 13.3, read from the disassembly).  On x86-64 the string-op
+    # strategy pin expands those copies inline; AArch64 GCC has no such pin.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-builtin-memcpy -fno-builtin-memmove")
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-tree-loop-distribute-patterns")
+    endif()
+endif()
+
 find_package(Threads REQUIRED)
 
 # OpenSSL: deliberately NOT probed.  Every cryptographic operation is a
@@ -1015,6 +1605,13 @@ if(AMA_BUILD_SHARED)
         POSITION_INDEPENDENT_CODE ON
     )
     target_compile_definitions(ama_cryptography_shared PRIVATE AMA_BUILDING_SHARED)
+    if(AMA_STACK_WIPE_WIN64_MASM)
+        # ama_secure_stack_wipe() is defined in assembly on this build, and
+        # __declspec(dllexport) exports only what a C translation unit
+        # defines.  It is the one export stated to the linker by name; the
+        # c-library-msvc job reads the DLL's export table back.
+        target_link_options(ama_cryptography_shared PRIVATE "/EXPORT:ama_secure_stack_wipe")
+    endif()
 
     if(AMA_USE_NATIVE_PQC)
         target_compile_definitions(ama_cryptography_shared PRIVATE AMA_USE_NATIVE_PQC)
@@ -1037,7 +1634,8 @@ if(AMA_BUILD_SHARED)
 
     # Export only the ama_* ABI from the shared library (audit B2).
     #
-    # Off-Windows AMA_API expands to nothing, so the linked .so exported all of
+    # Off-Windows AMA_API carries no visibility attribute (while the library
+    # builds it carries only zero_call_used_regs), so the linked .so exported all of
     # its ~246 defined symbols -- at the time including six un-prefixed names
     # from the since-removed vendored Ed25519 tree and one mutable data symbol,
     # any of which a process loading a second copy of that code could have
@@ -1321,6 +1919,15 @@ if(AMA_BUILD_TESTS)
 
     if(WIN32)
         target_link_libraries(ama_cryptography_test PRIVATE bcrypt)
+        # A consumer that defines nothing is taken for a user of the DLL and
+        # given __declspec(dllimport) (include/ama_cryptography.h), which an
+        # archive cannot satisfy.  Every test then referenced __imp_ama_* and
+        # linked only where -flto happened to resolve it: measured 2026-11-10
+        # with MinGW gcc 13.2, CMAKE_BUILD_TYPE=None, Debug, MinSizeRel and
+        # AMA_ENABLE_LTO=OFF all failed with "undefined reference to
+        # `__imp_ama_kem_decapsulate'".  The macro is the header's own name
+        # for "not the DLL"; it changes nothing else in a consumer.
+        target_compile_definitions(ama_cryptography_test INTERFACE AMA_BUILDING_STATIC)
     endif()
 
     add_subdirectory(tests/c)

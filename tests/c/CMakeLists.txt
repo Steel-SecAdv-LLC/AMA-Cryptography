@@ -26,11 +26,33 @@ endmacro()
 # AMA_TESTING_MODE hooks must link the test archive, and it must still be
 # built under exactly these flags -- residue_probe.h records how a second
 # hand-copied set of them drifted from the first.
+# AppleClang is named beside Clang because CMake gives Apple's compiler an
+# identifier of its own, and until 2026-11-10 it was not named: the macOS
+# lane compiled every probe with the directory's flags (-O3 and
+# -fstack-protector-strong), the opposite of both, and the comments that say
+# a probe is always -O2 were untrue there.  The first probe that could tell
+# was test_stack_scrub.c (tests/c/residue_frame.h, THE CALLING FRAME'S STACK
+# POINTER).
+# On Windows a GNU build links the test archive: its DLL exports what a
+# generated .def names, and the probes were written against the archive
+# there.  An MSVC build links the DLL, which exports every AMA_API
+# declaration and is the artefact the Windows wheels carry.
+# NEVER LINK-TIME OPTIMISED ITSELF (-fno-lto, after the build's own -flto on
+# the command line).  A probe that links the archive is otherwise optimised
+# together with it, and the entry point it means to call is inlined into the
+# row that calls it: there is then no entry point, no epilogue and no
+# zero_call_used_regs.  Measured 2026-12-05 on the MinGW build, the first
+# time the register file was read there: row_ama_kem_encapsulate contained
+# no call at all between its reset and its store, ama_kem_encapsulate was
+# not a symbol of the executable, and the row reported 64 input-dependent
+# bytes in %xmm0-5 that no caller of the library would see.  The probe's own
+# object is ordinary code now, so every row makes a call, and the archive is
+# still optimised as the library is.
 macro(add_ama_residue_probe test_name test_source)
     add_executable(${test_name} ${test_source})
     if(${ARGC} GREATER 2)
         target_link_libraries(${test_name} ${ARGV2})
-    elseif(AMA_BUILD_SHARED AND NOT WIN32)
+    elseif(AMA_BUILD_SHARED AND (NOT WIN32 OR CMAKE_C_COMPILER_ID STREQUAL "MSVC"))
         target_link_libraries(${test_name} ama_cryptography_shared)
     else()
         target_link_libraries(${test_name} ama_cryptography_test)
@@ -38,8 +60,18 @@ macro(add_ama_residue_probe test_name test_source)
     add_test(NAME ${test_name} COMMAND ${test_name})
     set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77)
     target_compile_options(${test_name} PRIVATE
-        $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>>:-O2 -fno-stack-protector>)
+        $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_ID:AppleClang>>:-O2 -fno-stack-protector -fno-lto>)
 endmacro()
+
+# MSVC has no inline assembly on x64, so there the two stack tests take what
+# they need of the machine from residue_win64.asm, which ml64 assembles
+# (tests/c/residue_frame.h, WITHOUT INLINE ASSEMBLY).  cl.exe only: clang-cl
+# has GNU C inline assembly and takes the form every other compiler does.
+set(AMA_RESIDUE_WIN64_MASM OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    enable_language(ASM_MASM)
+    set(AMA_RESIDUE_WIN64_MASM ON)
+endif()
 
 # Core tests
 add_ama_test(test_consttime test_consttime.c)
@@ -96,6 +128,15 @@ add_ama_test(test_sha512_kat test_sha512_kat.c)
 # rather than passing silently (Copilot review #322 follow-up).
 add_ama_test(test_aes_gcm_backend_introspect test_aes_gcm_backend_introspect.c)
 set_tests_properties(test_aes_gcm_backend_introspect PROPERTIES SKIP_RETURN_CODE 77)
+# ama_print_dispatch_info(), captured and held to the accessors it prints
+# from.  No C test and no fuzz harness called it until 2026-12-05, and
+# docs/ATTACK_SURFACE.md said one did: the comment in the test above was
+# the match (tools/measure_attack_surface.py reads code only now).
+add_ama_test(test_dispatch_info_report test_dispatch_info_report.c)
+# Hardware data-independent-timing mode (Intel DOITM / Arm PSTATE.DIT): the
+# runtime half of tools/check_ct_operand.py, checked against probes the test
+# makes itself (CPUID on x86-64, HWCAP_DIT and a direct MRS on AArch64).
+add_ama_test(test_ct_hw_mode test_ct_hw_mode.c)
 
 # Audit Issue 3 close-out (2026-05): per-slot AMA_DISPATCH_ONLY contract
 # test.  Single executable, one CTest case per known slot.  Each case
@@ -313,6 +354,14 @@ if(AMA_USE_NATIVE_PQC)
     # FIPS 204 Algorithm 21: every non-canonical hint encoding is refused.
     # Three of its four rejections were executed by no suite until this test.
     add_ama_test(test_ml_dsa_hint_encoding test_ml_dsa_hint_encoding.c)
+    # The conditional add of q, Power2Round and Decompose as key generation,
+    # signing and verification run them (SSE2 on x86-64) against the scalar
+    # helpers that define them, on every input value.
+    add_ama_test(test_ml_dsa_rounding test_ml_dsa_rounding.c)
+    # FIPS 204 Algorithm 25: a private key with a coefficient of s1 or s2
+    # outside [-eta, eta] is refused by the check, the derivation and both
+    # signers.  No suite gave that gate a malformed key until this test.
+    add_ama_test(test_ml_dsa_skdecode test_ml_dsa_skdecode.c)
 endif()
 add_ama_test(test_ed25519 test_ed25519.c)
 # The expanded signing form (INVARIANT-51 verified at key load): RFC 8032
@@ -349,6 +398,148 @@ endif()
 # `ama_ed25519_sign` or `ama_ed25519_point_from_scalar` (the secret-scalar
 # primitive FROST calls with its nonces and shares).  Links in both PQC lanes.
 add_ama_residue_probe(test_ed25519_stack_residue test_ed25519_stack_residue.c)
+# Register residue (INVARIANT-6): no secret a public entry point produces --
+# the KDF, hash, X25519, ML-KEM and AEAD rows of the file -- is left in a
+# call-clobbered register when the call returns, where the next lazy-binding
+# trampoline or signal frame would save it to an unscrubbed stack.  x86-64
+# (%xmm0-15, %ymm0-15, %zmm16-31) and AArch64 (x0-x18, q0-q31, z0-z31 under
+# SVE); every other target skips (77).
+add_ama_residue_probe(test_register_residue test_register_residue.c)
+if(AMA_USE_NATIVE_PQC)
+    target_compile_definitions(test_register_residue PRIVATE AMA_REGISTER_RESIDUE_PQC_GROUP=1)
+endif()
+# Scrubbed entry points (INVARIANT-6): every secret-handling export returns
+# with the stack it used cleared, and with nothing input-dependent in its own
+# frame.  The harness names no secret: it reads what a call leaves below its
+# caller on two different sets of inputs (test_stack_scrub.c), and, with GNU
+# C on x86-64 and AArch64, what it leaves in the vector and mask registers
+# (residue_regfile.h: the whole file, zeroed before the call and stored after
+# it, the same on both inputs or the row fails).  The library's
+# own flags decide which depths apply, and the probe is always -O2, so they
+# reach it as data from an object compiled with the directory's flags
+# (stack_scrub_build.c).  x86-64 and AArch64; every other target skips (77).
+add_library(ama_stack_scrub_build OBJECT stack_scrub_build.c)
+add_ama_residue_probe(test_stack_scrub test_stack_scrub.c)
+target_sources(test_stack_scrub PRIVATE $<TARGET_OBJECTS:ama_stack_scrub_build>)
+if(AMA_RESIDUE_WIN64_MASM)
+    target_sources(test_stack_scrub PRIVATE residue_win64.asm)
+endif()
+# The frame pointer stays a frame pointer in the harness's own functions, so
+# that what an entry point saves of it is a stack address in both passes
+# (test_stack_scrub.c, SCRUB_NORMALISE_REGISTERS).
+target_compile_options(test_stack_scrub PRIVATE
+    $<$<OR:$<C_COMPILER_ID:GNU>,$<C_COMPILER_ID:Clang>,$<C_COMPILER_ID:AppleClang>>:-fno-omit-frame-pointer>)
+if(AMA_USE_NATIVE_PQC)
+    target_compile_definitions(test_stack_scrub PRIVATE AMA_STACK_SCRUB_PQC_GROUP=1)
+endif()
+if(AMA_AES_CONSTTIME)
+    target_compile_definitions(test_stack_scrub PRIVATE AMA_STACK_SCRUB_AES_CONSTTIME=1)
+endif()
+# The wipe those entry points use, measured alone: it writes every byte of
+# the depth it is asked for, no more, and leaves nothing of its own below
+# (test_stack_wipe_coverage.c).  The test archive, because the wipe's parts
+# are not exported from the shared library.
+add_ama_residue_probe(test_stack_wipe_coverage test_stack_wipe_coverage.c ama_cryptography_test)
+if(AMA_RESIDUE_WIN64_MASM)
+    target_sources(test_stack_wipe_coverage PRIVATE residue_win64.asm)
+endif()
+# The same wipe on a stack too small for it: it faults on the guard page and
+# has written nothing beyond it (test_stack_wipe_guard.c).  Linux, x86-64 and
+# AArch64, and Windows x64; every other target skips (77).
+add_ama_residue_probe(test_stack_wipe_guard test_stack_wipe_guard.c ama_cryptography_test)
+find_package(Threads REQUIRED)
+target_link_libraries(test_stack_wipe_guard Threads::Threads)
+# The register clear the same exit begins with, on x86-64 with GNU C: called
+# at every level the host can execute, the whole register file read after
+# each (test_regs_wipe.c).  The test archive, for the same reason, and
+# because the file also calls a four-way Keccak kernel of each kind directly,
+# to read what the kernel itself leaves with no exit behind it; whether the
+# library's flags optimise reaches it as data, as it reaches the harness.
+# Every other target skips (77).
+add_ama_residue_probe(test_regs_wipe test_regs_wipe.c ama_cryptography_test)
+target_sources(test_regs_wipe PRIVATE $<TARGET_OBJECTS:ama_stack_scrub_build>)
+# The first call of a process (INVARIANT-6): a call through a lazily bound
+# slot runs the dynamic linker's trampoline, which stores the register file
+# on the stack deeper than an exit clears.  The library's objects are
+# compiled -fno-plt so that none of its calls can (CMakeLists.txt has the
+# measurement).  This program is the consumer that would be affected: the
+# static archive, linked with lazy binding stated -- the linker's default,
+# which the hardening flags above otherwise replace with -z now -- and it
+# forks a fresh process for each first call (test_first_call_residue.c).
+# Linux on x86-64 and AArch64; every other target skips (77).
+add_ama_residue_probe(test_first_call_residue test_first_call_residue.c ama_cryptography_test)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_first_call_residue PRIVATE "LINKER:-z,lazy")
+endif()
+if(AMA_USE_NATIVE_PQC)
+    target_compile_definitions(test_first_call_residue PRIVATE AMA_FIRST_CALL_PQC_GROUP=1)
+endif()
+# The register instruments once more, compiled WITH SVE (AArch64 Linux, GNU
+# C and clang): objects only, never linked and never run.  Their inline
+# assembly names SVE to the assembler, and whether it does so correctly
+# depends on whether the unit itself is compiled with SVE -- which no lane
+# chose.  It happened by itself under AMA_ENABLE_NATIVE_ARCH on a runner
+# whose CPU has SVE: the instruments ended each such statement with
+# `.arch_extension nosve`, gcc 13.3 had vectorised the file's own loops with
+# SVE, and the assembler refused all of it (116 errors in the benchmark
+# lane's harness build on 2026-12-05).  The run before it had built the same
+# directives and passed: compiled for any SVE target that commit's harness
+# fails the same way (184 errors, gcc 13.3), so what differed was the CPU
+# -march=native found, not the tree.  This target is that build on
+# every AArch64 host, whatever its CPU: -O3 so that the vectoriser has
+# something to emit, and the flag last so that it holds.
+# tests/test_stack_scrub_surface.py holds the list to the sources that name
+# SVE to the assembler.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_library(ama_residue_sve_build OBJECT
+        test_stack_scrub.c
+        test_regs_wipe.c
+        test_first_call_residue.c
+        test_register_residue.c)
+    target_link_libraries(ama_residue_sve_build PRIVATE ama_cryptography_test)
+    target_compile_options(ama_residue_sve_build PRIVATE
+        -O3 -fno-stack-protector -fno-lto -fno-omit-frame-pointer -march=armv8-a+sve)
+    if(AMA_USE_NATIVE_PQC)
+        target_compile_definitions(ama_residue_sve_build PRIVATE
+            AMA_STACK_SCRUB_PQC_GROUP=1
+            AMA_FIRST_CALL_PQC_GROUP=1
+            AMA_REGISTER_RESIDUE_PQC_GROUP=1)
+    endif()
+    if(AMA_AES_CONSTTIME)
+        target_compile_definitions(ama_residue_sve_build PRIVATE
+            AMA_STACK_SCRUB_AES_CONSTTIME=1)
+    endif()
+endif()
+
+# No AArch64 build authenticates a return address twice (GCC does, given the
+# pauth extension on a level below Armv8.3, which is what its driver writes
+# for -march=native on a CPU it has no name for; cmake/ama_pac_ret.cmake).
+# Whether AMA_ENABLE_NATIVE_ARCH built a library that could return used to
+# depend on the CPU a runner drew.  pac_ret_epilogue.cmake holds the reading
+# on text everywhere, and on Linux AArch64 configures this tree through a
+# driver that answers as an unnamed CPU does, with this compiler, on any CPU.
+set(_ama_pac_ret_test_args
+    -DAMA_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DAMA_PAC_RET_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/pac_ret_epilogue)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
+   CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND _ama_pac_ret_test_args
+        -DAMA_PAC_RET_COMPILER=${CMAKE_C_COMPILER}
+        -DAMA_PAC_RET_GENERATOR=${CMAKE_GENERATOR}
+        -DAMA_PAC_RET_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
+        -DAMA_PAC_RET_CROSS=${CMAKE_CROSSCOMPILING})
+    if(CMAKE_C_COMPILER_TARGET)
+        list(APPEND _ama_pac_ret_test_args
+            -DAMA_PAC_RET_COMPILER_TARGET=${CMAKE_C_COMPILER_TARGET}
+            -DAMA_PAC_RET_TARGET_FLAGS=--target=${CMAKE_C_COMPILER_TARGET})
+    endif()
+endif()
+add_test(NAME test_pac_ret_epilogue
+         COMMAND ${CMAKE_COMMAND} ${_ama_pac_ret_test_args}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/pac_ret_epilogue.cmake)
 
 # The two in-house Ed25519 instantiations (fe51 and fe64-mulx) must be
 # byte-identical.  Drives both through the public API under
@@ -702,6 +893,18 @@ if(AMA_USE_NATIVE_PQC)
     # unconditional; the argument for the reciprocal multiply otherwise lives
     # only in a comment.
     add_ama_test(test_kyber_compress test_kyber_compress.c)
+    # montgomery_reduce's unsigned-residue form (no CWDE on the secret
+    # residue) held bit-identical to FIPS 203's signed form at every input of
+    # its documented domain, |a| <= 2^30 + 1: 2^31 + 3 inputs, none sampled.
+    # About 2 s in a Release build and 33 s under QEMU with UBSan (measured
+    # 2026-12-05; CHANGELOG, same date).
+    # Fails on a dropped correction term, and on a result wrong at one input.
+    add_ama_test(test_kyber_montgomery test_kyber_montgomery.c)
+    # AMA_TESTING_ASSUME_ADX=1 (testing-mode only) selects the MULX+ADX
+    # kernels exactly when CPUID reports BMI2, so the constant-time gates can
+    # measure what production runs on ADX-capable CPUs under Valgrind, whose
+    # CPUID hides ADX.  Fails if the override is removed or ignores BMI2.
+    add_ama_test(test_cpuid_assume_adx test_cpuid_assume_adx.c)
     # FIPS 203 Sec 7.3 decapsulation input check 3 (the hash check) is
     # performed by every decapsulation entry point, for all three parameter
     # sets; implicit rejection and a dk_PKE-only mutation stay on the
@@ -1223,6 +1426,50 @@ ama_kat_sweep_cell(sha3-sve2 test_kat 0 "")
 ama_kat_sweep_cell(kyber-sve2 test_kat 0 "")
 ama_kat_sweep_cell(kyber-sve2 test_ml_kem_acvp_encaps 0 "")
 ama_kat_sweep_cell(dilithium-ntt-sve2 test_kat 0 "")
+
+# --- the stack every kernel leaves (INVARIANT-6) ------------------------------
+# test_stack_scrub once more under each pin: a wipe depth is a property of the
+# code that ran, and the plain test_stack_scrub run sees only the kernels the
+# default selection picks.  The opt-in X25519 ladder is the case that showed
+# it (test_stack_scrub.c, UNDER EVERY KERNEL).  Same mandate and same guard
+# as the known-answer cells, so a pin the host must honour and does not is
+# red, and one it cannot honour is a skip and not a second scalar run.
+# tests/test_stack_scrub_surface.py holds these cells to the dispatcher's
+# inventory.
+function(ama_stack_sweep_cell slot required extra_env)
+    set(_name "stack_sweep__${slot}")
+    add_test(NAME ${_name} COMMAND test_stack_scrub)
+    set(_env "AMA_DISPATCH_ONLY=${slot};AMA_DISPATCH_NO_AUTOTUNE=1")
+    if(required AND AMA_KAT_SWEEP_STRICT)
+        list(APPEND _env "AMA_KAT_SWEEP_REQUIRED=1")
+    endif()
+    if(extra_env)
+        list(APPEND _env "${extra_env}")
+    endif()
+    set_tests_properties(${_name} PROPERTIES
+        SKIP_RETURN_CODE 77
+        LABELS "stack-sweep"
+        ENVIRONMENT "${_env}")
+endfunction()
+
+ama_stack_sweep_cell(sha3-avx512x4 0 "")
+ama_stack_sweep_cell(sha3-avx2x4 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(aes-gcm-aesni ${_ama_req_aesni} "")
+ama_stack_sweep_cell(aes-gcm-vaes 0 "")
+ama_stack_sweep_cell(kyber-ntt-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(dilithium-ntt-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(chacha20-avx2x8 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(argon2-g-avx2 ${_ama_req_avx2} "")
+ama_stack_sweep_cell(x25519-avx2 ${_ama_req_avx2} "AMA_DISPATCH_USE_X25519_AVX2=1")
+ama_stack_sweep_cell(aes-gcm-neon ${_ama_req_neon_crypto} "")
+ama_stack_sweep_cell(chacha20-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(sha3-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(kyber-ntt-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(dilithium-ntt-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(argon2-g-neon ${_ama_req_neon} "")
+ama_stack_sweep_cell(kyber-sve2 0 "")
+ama_stack_sweep_cell(sha3-sve2 0 "")
+ama_stack_sweep_cell(dilithium-ntt-sve2 0 "")
 
 # --- negative controls -------------------------------------------------------
 # A slot this build cannot honour, through a guarded executable.  With the

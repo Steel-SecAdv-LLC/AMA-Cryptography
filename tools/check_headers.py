@@ -9,6 +9,9 @@
     .c / .h files:     /* Copyright (C) 2025-2026 Steel Security Advisors LLC */
                        /* SPDX-License-Identifier: Apache-2.0 */
 
+    .asm files (MASM): ; Copyright (C) 2025-2026 Steel Security Advisors LLC
+                       ; SPDX-License-Identifier: Apache-2.0
+
 A shebang stays first and the header follows it; otherwise the header is
 the first thing in the file, above any module docstring. Existing license
 text is removed from wherever it sits, including from inside a C doc block
@@ -41,6 +44,15 @@ SPDX_LINE = "SPDX-License-Identifier: Apache-2.0"
 
 HASH_HEADER = (f"# {COPYRIGHT_LINE}", f"# {SPDX_LINE}")
 C_HEADER = (f"/* {COPYRIGHT_LINE} */", f"/* {SPDX_LINE} */")
+SEMI_HEADER = (f"; {COPYRIGHT_LINE}", f"; {SPDX_LINE}")
+
+#: The canonical header per style, and the marker of a line-comment style.
+#: ``semi`` is ``hash`` with another marker: one comment line per header line,
+#: nothing to close.  It exists for the MASM sources (``.asm``), which were
+#: tracked source no rule selected until 2026-12-05: two files, one of them
+#: under ``src/c``, carried a header only because whoever wrote them did.
+HEADERS: dict[str, tuple[str, str]] = {"hash": HASH_HEADER, "c": C_HEADER, "semi": SEMI_HEADER}
+_LINE_MARKER: dict[str, str] = {"hash": "#", "semi": ";"}
 
 # Files that must carry the ``#``-comment header, by suffix.
 _HASH_SUFFIXES = frozenset(
@@ -74,6 +86,9 @@ _HASH_NAMES = frozenset(
 # Files that must carry the C block-comment header, by suffix.
 _C_SUFFIXES = frozenset({".c", ".h"})
 
+# Files that must carry the ``;``-comment header, by suffix.
+_SEMI_SUFFIXES = frozenset({".asm"})
+
 # Exact repo-relative paths, or directory prefixes when ending in "/".
 EXEMPTIONS: dict[str, str] = {
     "LICENSE": "the license text itself",
@@ -104,7 +119,7 @@ _LICENSE_PHRASES: tuple[str, ...] = (
     "limitations under the License.",
 )
 
-_COMMENT_PREFIXES = ("/**", "/*", "*/", "//", "#", "*")
+_COMMENT_PREFIXES = ("/**", "/*", "*/", "//", "#", "*", ";")
 
 
 def _strip_comment_prefix(line: str) -> str:
@@ -123,15 +138,15 @@ def is_license_line(line: str) -> bool:
 
 
 def _is_bare_comment(line: str, style: str) -> bool:
-    """True for a content-free comment line (``#``, `` *``) used as a spacer."""
+    """True for a content-free comment line (``#``, ``;``, `` *``) used as a spacer."""
     text = line.strip()
-    if style == "hash":
-        return text == "#"
+    if style in _LINE_MARKER:
+        return text == _LINE_MARKER[style]
     return text in {"*", "*/"} or (text.startswith("* ") and not text[2:].strip())
 
 
-def _strip_hash_license(lines: list[str]) -> list[str]:
-    """Remove #-comment license text and the spacers inside it.
+def _strip_line_comment_license(lines: list[str], style: str) -> list[str]:
+    """Remove line-comment (``#`` or ``;``) license text and the spacers inside it.
 
     The window runs first-license-line..last, so blank `#` spacers inside
     the Apache block go with it while one separating the header from
@@ -144,7 +159,7 @@ def _strip_hash_license(lines: list[str]) -> list[str]:
     first, last = idxs[0], idxs[-1]
     kept: list[str] = []
     for i, line in enumerate(lines):
-        if first <= i <= last and (is_license_line(line) or _is_bare_comment(line, "hash")):
+        if first <= i <= last and (is_license_line(line) or _is_bare_comment(line, style)):
             continue
         kept.append(line)
     # ``first`` is now the index of whatever followed the license text.
@@ -244,7 +259,7 @@ def strip_license(lines: list[str], style: str) -> list[str]:
     """Remove every trace of the old license header from ``lines``."""
     if style == "c":
         return _strip_c_license(lines)
-    return _strip_hash_license(lines)
+    return _strip_line_comment_license(lines, style)
 
 
 def _insertion_index(lines: list[str], style: str) -> int:
@@ -262,7 +277,7 @@ def render(text: str, style: str) -> str:
         lines = lines[:-1]
 
     lines = strip_license(lines, style)
-    header = list(HASH_HEADER if style == "hash" else C_HEADER)
+    header = list(HEADERS[style])
     at = _insertion_index(lines, style)
 
     # Collapse blank lines directly under the insertion point so the
@@ -277,10 +292,12 @@ def render(text: str, style: str) -> str:
 
 
 def style_for(rel: str) -> str | None:
-    """Return ``"hash"``, ``"c"``, or None when ``rel`` is not a headed file."""
+    """Return ``"hash"``, ``"c"``, ``"semi"``, or None when ``rel`` is not a headed file."""
     path = Path(rel)
     if path.suffix in _C_SUFFIXES:
         return "c"
+    if path.suffix in _SEMI_SUFFIXES:
+        return "semi"
     if path.name in _HASH_NAMES:
         return "hash"
     if path.suffix in _HASH_SUFFIXES:
@@ -368,23 +385,23 @@ def quoted_lines(text: str) -> frozenset[int]:
 def diagnose(text: str, style: str) -> str | None:
     """Return a one-line reason ``text`` is non-compliant, or None if it is."""
     lines = text.split("\n")
-    header = list(HASH_HEADER if style == "hash" else C_HEADER)
+    header = list(HEADERS[style])
     at = _insertion_index(lines, style)
     if lines[at : at + len(header)] != header:
         if any(is_license_line(line) for line in lines):
             return "non-canonical license header"
         return "missing license header"
     # Header is in place; nothing else may look like license text. An
-    # indented `#` line is documentation showing what a header looks like
-    # (this module's own docstring does that), not a header — those start
-    # at column 0. C block comments are exempt: ` * ` bodies are indented.
+    # indented `#` or `;` line is documentation showing what a header looks
+    # like (this module's own docstring does that), not a header — those
+    # start at column 0. C block comments are exempt: ` * ` bodies are indented.
     skip = set(range(at, at + len(header))) | quoted_lines(text)
     residue = [
         f"{i + 1}: {line.strip()}"
         for i, line in enumerate(lines)
         if i not in skip
         and is_license_line(line)
-        and not (style == "hash" and line != line.lstrip())
+        and not (style in _LINE_MARKER and line != line.lstrip())
     ]
     if residue:
         return f"residual license text at line {residue[0]}"

@@ -280,6 +280,9 @@ SUFFIXES = {
     ".pyi",
     ".c",
     ".h",
+    # Assembly source: tests/c/residue_win64.asm is mostly comment, and the
+    # comment cites the files that say why it exists.
+    ".asm",
     ".md",
     ".rst",
     ".txt",
