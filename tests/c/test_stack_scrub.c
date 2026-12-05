@@ -78,7 +78,11 @@
  * a frame that keeps a value and returns without clearing it (CLEARED), a
  * frame that returns with eight bytes of its input in a local, and a frame
  * that returns with the address of a block it allocated and freed (both
- * INPUT-INDEPENDENT).
+ * INPUT-INDEPENDENT).  On Windows x64 two more: a callee that returns with
+ * a word of its input in its home area, and a check that the address every
+ * row reads down from is the calling frame's stack pointer and not a word
+ * off it.  Where the rows are called through residue_call_normalised(), it
+ * is first shown to zero, and to restore, every register it exists for.
  *
  * WHERE IT RUNS.  x86-64 and AArch64 with GNU C inline assembly.  CI builds
  * and runs it on Linux (x86-64, and AArch64 under QEMU), on macOS arm64 with
@@ -89,11 +93,17 @@
  * (2026-11-10; src/c/ama_consttime.c, ama_stack_wipe_cap, says what each
  * was).  The first run on macOS failed too, and there it was this file that
  * was wrong: it read down from an address that was not the calling frame's
- * stack pointer (residue_frame.h, THE CALLING FRAME'S STACK POINTER).  MSVC
- * has no inline assembly on x64 and cannot compile this file, so nothing
- * here says anything about a library MSVC built.  Elsewhere, and under a
- * sanitizer that moves locals off the real frame, it skips (77), as the
- * other residue probes do.
+ * stack pointer (residue_frame.h, THE CALLING FRAME'S STACK POINTER).
+ *
+ * MSVC, which builds the Windows wheels, has no inline assembly on x64, and
+ * until 2026-12-04 could not compile this file: nothing here said anything
+ * about a library it built.  The three things the file needs of the machine
+ * are functions there (residue_frame.h, WITHOUT INLINE ASSEMBLY), each held
+ * to what it is for by a control below, and CI builds the library with
+ * cl.exe and runs this file against the DLL (ci-build-test.yml,
+ * c-library-msvc).  Elsewhere, under a sanitizer that moves locals off the
+ * real frame, and under MSVC's run-time checks, it skips (77), as the other
+ * residue probes do.
  *
  * UNDER EVERY KERNEL, NOT ONLY THE DEFAULT ONES.  A depth is a property of
  * the code that ran, and which code runs is the dispatcher's choice.  Until
@@ -117,16 +127,19 @@
 #include "residue_frame.h"
 #include "stack_scrub_build.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #define SCRUB_X86_64 1
 #elif defined(__aarch64__)
 #define SCRUB_AARCH64 1
 #endif
 
-#if !(defined(__GNUC__) || defined(__clang__)) || AMA_PROBE_IS_INSTRUMENTED || \
-    !(defined(SCRUB_X86_64) || defined(SCRUB_AARCH64)) || (defined(_WIN32) && !defined(SCRUB_X86_64))
+/* residue_frame.h defines RESIDUE_STACK_POINTER where a harness can read the
+ * calling frame's stack pointer and the build is not instrumented: x86-64
+ * and AArch64 with GNU C inline assembly, and x64 with MSVC. */
+#if !defined(RESIDUE_STACK_POINTER) || (defined(_WIN32) && !defined(SCRUB_X86_64))
 int main(void) {
-    printf("SKIP: x86-64 or AArch64 with GNU C inline assembly, uninstrumented, only\n");
+    printf("SKIP: x86-64 or AArch64 with GNU C inline assembly, or x64 with MSVC, "
+           "uninstrumented, only\n");
     return 77;
 }
 #else
@@ -140,8 +153,20 @@ int main(void) {
  * two bytes of every SHA-3 row's frame).  Each row therefore zeroes them
  * just before the call.  The frame pointer is left alone: this file is
  * compiled with -fno-omit-frame-pointer, so it holds a stack address, the
- * same one in both passes. */
-#if defined(SCRUB_X86_64) && defined(_WIN32)
+ * same one in both passes.
+ *
+ * Without inline assembly the row cannot zero them itself, so the row is
+ * called through a function that does, and restores them after
+ * (SCRUB_ROW_CALL; residue_frame.h, WITHOUT INLINE ASSEMBLY).  Between that
+ * function's zeroing and the measured call the row runs a prologue and
+ * loads the call's arguments, from the same frame at the same stack depth
+ * on both passes; what that leaves in a callee-saved register is an address
+ * or a constant, the same twice.  The frame pointer is zeroed with the
+ * rest: MSVC keeps none. */
+#if defined(RESIDUE_FRAME_VIA_CALLS)
+#define SCRUB_NORMALISE_REGISTERS() ((void)0)
+#define SCRUB_ROW_CALL(row) residue_call_normalised(row)
+#elif defined(SCRUB_X86_64) && defined(_WIN32)
 /* The Windows x64 convention keeps %rdi, %rsi and %xmm6 to %xmm15 across a
  * call as well.  Measured 2026-11-10 (MinGW gcc 13.2 -O3, under Wine 9.0)
  * before the vector registers were zeroed here: ama_aes_sbox_consttime(),
@@ -172,6 +197,9 @@ int main(void) {
                      "mov x27, #0\n\tmov x28, #0"                                       \
                      : : : "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28")
 #endif
+#if !defined(SCRUB_ROW_CALL)
+#define SCRUB_ROW_CALL(row) row()
+#endif
 
 /* Deeper than the deepest row (ML-DSA signing) by a wide margin. */
 #define SCRUB_SPAN_BYTES (640u * 1024u)
@@ -187,6 +215,18 @@ int main(void) {
  * contiguous (ama_consttime_lookup under gcc 13.3 -fsanitize=undefined kept
  * one 103 down and nothing between it and the 30 nearest). */
 #define SCRUB_TOP_BYTES 512u
+/* THE HOME AREA (Windows x64).  The 32 bytes directly above the mark are the
+ * entry point's as well: its caller reserves them, and the callee may keep
+ * anything there (MSVC saves the registers it preserves in them as a matter
+ * of course).  They lie in the caller's frame, so nothing the entry point
+ * lays below itself clears them, and INPUT-INDEPENDENT is all that can be
+ * asked of them.  It is asked: they are compared with the bytes below. */
+#if defined(_WIN32)
+#define SCRUB_HOME_BYTES 32u
+#else
+#define SCRUB_HOME_BYTES 0u
+#endif
+#define SCRUB_WINDOW_BYTES (SCRUB_TOP_BYTES + SCRUB_HOME_BYTES)
 #define SCRUB_MAX_ROWS 192u
 
 static uintptr_t g_lo, g_mark;
@@ -195,8 +235,8 @@ static unsigned g_row;
 static unsigned g_unjudged;         /* leaf helpers, in an unoptimised library */
 static int g_failures;
 static ama_error_t g_rc;
-static uint8_t g_top[SCRUB_MAX_ROWS][SCRUB_TOP_BYTES];
-static uint8_t g_top_now[SCRUB_TOP_BYTES];
+static uint8_t g_top[SCRUB_MAX_ROWS][SCRUB_WINDOW_BYTES];
+static uint8_t g_top_now[SCRUB_WINDOW_BYTES];
 
 /* THE HEAP MOVES BETWEEN THE PASSES.  An allocator hands a freed block back
  * to the next request of its size, so a call that allocates and frees gets
@@ -247,8 +287,9 @@ typedef struct {
     long stray;  /* how many such bytes lie below SCRUB_TOP_BYTES */
 } scrub_scan_t;
 
-/* Reads [g_lo, g_mark) and copies its top SCRUB_TOP_BYTES; calls nothing
- * that could write there before it has. */
+/* Reads [g_lo, g_mark) and copies its top SCRUB_TOP_BYTES, and after them
+ * the home area above the mark where there is one; calls nothing that could
+ * write there before it has. */
 RESIDUE_NOINLINE static scrub_scan_t scrub_scan(void) {
     scrub_scan_t r = { 0, 0, 0 };
     const uint8_t *top = (const uint8_t *)g_mark;
@@ -257,6 +298,9 @@ RESIDUE_NOINLINE static scrub_scan_t scrub_scan(void) {
 
     for (i = 1; i <= (long)SCRUB_TOP_BYTES; i++) {
         g_top_now[i - 1] = top[-i];
+    }
+    for (i = 0; i < (long)SCRUB_HOME_BYTES; i++) {
+        g_top_now[SCRUB_TOP_BYTES + (size_t)i] = top[i];
     }
     for (i = 1; i <= n; i++) {
         uint8_t b = top[-i];
@@ -269,6 +313,31 @@ RESIDUE_NOINLINE static scrub_scan_t scrub_scan(void) {
         }
     }
     return r;
+}
+
+/* Where the two passes differ, as distances below the mark (and `home+n`
+ * for the home area above it): a failing row on a build nobody can run by
+ * hand has to say this much in the log. */
+static void scrub_print_differences(const uint8_t *first) {
+    unsigned shown = 0;
+
+    printf("     differs at:");
+    for (size_t i = 0; i < sizeof g_top_now; i++) {
+        if (first[i] == g_top_now[i]) {
+            continue;
+        }
+        if (shown++ == 24u) {
+            printf(" ...");
+            break;
+        }
+        if (i < SCRUB_TOP_BYTES) {
+            printf(" %lu", (unsigned long)(i + 1u));
+        } else {
+            printf(" home+%lu", (unsigned long)(i - SCRUB_TOP_BYTES));
+        }
+        printf("(%02x/%02x)", first[i], g_top_now[i]);
+    }
+    printf("\n");
 }
 
 /* depth == 0: an entry point that makes no call and keeps no frame to
@@ -325,6 +394,9 @@ static void scrub_verdict(const char *name, size_t depth) {
                "(lowest %ld down), input-dependent %ld\n",
                name, (int)g_rc, s.used, (unsigned long)depth, s.stray,
                (unsigned long)SCRUB_TOP_BYTES, s.kept, differ);
+        if (differ) {
+            scrub_print_differences(g_top[row]);
+        }
         g_failures++;
     } else if (g_phase == 1) {
         printf("ok   %-36s used %7ld of %7lu  own frame %3ld byte(s), input-independent\n", name,
@@ -369,11 +441,11 @@ static void pattern(uint8_t *p, size_t n, unsigned seed) {
     static void run_##name(void) {                               \
         if (g_phase == 0) {                                      \
             prep;                                                \
-            row_##name();                                        \
+            SCRUB_ROW_CALL(row_##name);                          \
         }                                                        \
         prep;                                                    \
         scrub_poison();                                          \
-        row_##name();                                            \
+        SCRUB_ROW_CALL(row_##name);                              \
         scrub_verdict(#name, (depth));                           \
     }
 #define ROW(name, depth, prep, call)                             \
@@ -737,6 +809,45 @@ RESIDUE_NOINLINE static void control_keeps_address(void) {
 }
 SCRUB_ROW_BODY(control_address, control_keeps_address())
 
+#if defined(_WIN32)
+/* CONTROL (INPUT-INDEPENDENT, the home area): a callee that returns with a
+ * word of its input in its home area, which is above the mark, in the
+ * frame that called it.  Assembly on both compilers: only a callee knows
+ * where its home area is (residue_win64.asm has MSVC's). */
+#if !defined(RESIDUE_FRAME_VIA_CALLS)
+void residue_home_keep(uint64_t word);
+__asm__("\t.text\n"
+        "\t.globl\tresidue_home_keep\n"
+        "\t.def\tresidue_home_keep;\t.scl\t2;\t.type\t32;\t.endef\n"
+        "residue_home_keep:\n"
+        "\tmovq\t%rcx, 8(%rsp)\n"
+        "\tret\n");
+#endif
+static uint64_t g_home_word;
+SCRUB_ROW_BODY(control_home, residue_home_keep(g_home_word))
+
+/* CONTROL (the mark): the address every row reads down from is the calling
+ * frame's stack pointer, exactly.  A callee's home area begins at its
+ * caller's stack pointer, so the word a callee leaves at the start of its
+ * own is the word at the mark, and at no other address. */
+#define SCRUB_MARK_WORD 0x6b72616d6b72616dull
+RESIDUE_NOINLINE static int control_mark_is_exact(void) {
+    uintptr_t mark;
+
+    RESIDUE_STACK_POINTER(mark);
+    residue_home_keep(SCRUB_MARK_WORD);
+    return *(const volatile uint64_t *)mark == SCRUB_MARK_WORD;
+}
+
+static void control_home_run(void) {
+    memcpy(&g_home_word, g_key, sizeof g_home_word);
+    g_home_word |= 0x0101010101010101ull;
+    scrub_poison();
+    SCRUB_ROW_CALL(row_control_home);
+    (void)scrub_scan();
+}
+#endif
+
 #define MUST(expr)                                              \
     do {                                                        \
         if ((expr) != AMA_SUCCESS) {                            \
@@ -891,13 +1002,38 @@ int main(void) {
 
     printf("library flags: %s\n", scrub_library_is_optimised ? "optimised" : "not optimised");
 
+#if defined(RESIDUE_FRAME_VIA_CALLS)
+    /* CONTROL (the registers): what SCRUB_ROW_CALL is, held to what it is
+     * for (residue_win64.asm, residue_normalised_selftest). */
+    {
+        uint64_t unrestored = 1;
+        uint64_t seen = residue_normalised_selftest(residue_kept_registers, &unrestored);
+
+        if (seen != 0 || unrestored != 0) {
+            printf("FAIL control: a row is called with a kept register not zeroed (%016llx), "
+                   "or one is not restored after it (%016llx)\n",
+                   (unsigned long long)seen, (unsigned long long)unrestored);
+            return 1;
+        }
+        printf("ok   control: a row is entered with every kept register zero, and each is "
+               "restored after it\n");
+    }
+#endif
+#if defined(_WIN32)
+    if (!control_mark_is_exact()) {
+        printf("FAIL control: the mark is not the calling frame's stack pointer\n");
+        return 1;
+    }
+    printf("ok   control: the mark is the calling frame's stack pointer\n");
+#endif
+
     /* CONTROL (CLEARED). */
     g_phase = 0;
     if (set_up()) {
         return 1;
     }
     scrub_poison();
-    row_control_cleared();
+    SCRUB_ROW_CALL(row_control_cleared);
     s = scrub_scan();
     if (s.stray == 0) {
         printf("FAIL control: an uncleared frame is not seen\n");
@@ -908,15 +1044,19 @@ int main(void) {
 
     /* CONTROL (INPUT-INDEPENDENT): the same frame on the two input sets. */
     scrub_poison();
-    row_control_input();
+    SCRUB_ROW_CALL(row_control_input);
     (void)scrub_scan();
     memcpy(g_top[0], g_top_now, sizeof g_top_now);
+#if defined(_WIN32)
+    control_home_run();
+    memcpy(g_top[1], g_top_now, sizeof g_top_now);
+#endif
     g_phase = 1;
     if (set_up()) {
         return 1;
     }
     scrub_poison();
-    row_control_input();
+    SCRUB_ROW_CALL(row_control_input);
     (void)scrub_scan();
     for (size_t i = 0; i < sizeof g_top_now; i++) {
         differ += g_top[0][i] != g_top_now[i];
@@ -927,11 +1067,36 @@ int main(void) {
     }
     printf("ok   control: a word of the input left in a frame is seen (%ld byte(s) differ)\n",
            differ);
+#if defined(_WIN32)
+    /* CONTROL (INPUT-INDEPENDENT, the home area).  Only the bytes above the
+     * mark may differ, or the control shows something other than what it is
+     * here for. */
+    {
+        long above = 0, below = 0;
+
+        control_home_run();
+        for (size_t i = 0; i < sizeof g_top_now; i++) {
+            if (g_top[1][i] != g_top_now[i]) {
+                above += i >= SCRUB_TOP_BYTES;
+                below += i < SCRUB_TOP_BYTES;
+            }
+        }
+        if (above == 0 || below != 0) {
+            printf("FAIL control: a word of the input left in the home area is not seen "
+                   "(%ld byte(s) differ above the mark, %ld below)\n",
+                   above, below);
+            return 1;
+        }
+        printf("ok   control: a word of the input left in the home area is seen "
+               "(%ld byte(s) differ)\n",
+               above);
+    }
+#endif
 
     /* CONTROL (INPUT-INDEPENDENT, an allocation): the same frame before and
      * after the heap is moved, as it is between the two passes below. */
     scrub_poison();
-    row_control_address();
+    SCRUB_ROW_CALL(row_control_address);
     (void)scrub_scan();
     memcpy(g_top[0], g_top_now, sizeof g_top_now);
     if (scrub_move_heap()) {
@@ -939,7 +1104,7 @@ int main(void) {
         return 1;
     }
     scrub_poison();
-    row_control_address();
+    SCRUB_ROW_CALL(row_control_address);
     (void)scrub_scan();
     differ = 0;
     for (size_t i = 0; i < sizeof g_top_now; i++) {

@@ -65,10 +65,17 @@
  * It links the static test archive: the parts of the wipe are not exported
  * from the shared library (cmake/ama_exports.map).  The call sites are
  * AMA_STACK_WIPE_BELOW() itself, a macro, so what is measured is what every
- * scrubbed entry point expands to.  x86-64 and AArch64 with GNU C,
- * uninstrumented: CI runs it on Linux, on macOS arm64, and on the Windows
- * x64 build MinGW makes.  Elsewhere it skips (77); MSVC cannot be asked (no
- * inline assembly on x64).
+ * scrubbed entry point expands to.  x86-64 and AArch64 with GNU C, and x64
+ * with MSVC, uninstrumented: CI runs it on Linux, on macOS arm64, on the
+ * Windows x64 build MinGW makes, and on the one cl.exe makes.  MSVC has no
+ * inline assembly on x64; what this file needs of the machine is a function
+ * there (residue_frame.h, WITHOUT INLINE ASSEMBLY).  Elsewhere it skips
+ * (77).
+ *
+ * A FAILING ROW SHOWS ITS BYTES.  The top of the region after each of the
+ * two wipes, one character a byte, and the neighbourhood of the lowest byte
+ * the wipe left that is its own: on a build nobody can run by hand, the
+ * layout a compiler chose has to be in the log.
  */
 #include "ama_cryptography.h"
 
@@ -80,10 +87,12 @@
 #include "residue_frame.h"
 #include "../../src/c/internal/ama_stack_wipe.h"
 
-#if !(defined(__GNUC__) || defined(__clang__)) || AMA_PROBE_IS_INSTRUMENTED || \
-    !(defined(__x86_64__) || defined(__aarch64__)) || (defined(_WIN32) && !defined(__x86_64__))
+/* residue_frame.h defines RESIDUE_STACK_POINTER where a harness can read the
+ * calling frame's stack pointer and the build is not instrumented. */
+#if !defined(RESIDUE_STACK_POINTER) || \
+    (defined(_WIN32) && !(defined(__x86_64__) || defined(_M_X64)))
 int main(void) {
-    printf("SKIP: x86-64 or AArch64 with GNU C, uninstrumented, only\n");
+    printf("SKIP: x86-64 or AArch64 with GNU C, or x64 with MSVC, uninstrumented, only\n");
     return 77;
 }
 #else
@@ -102,8 +111,11 @@ int main(void) {
     X(1024) X(2048) X(4096) X(8192) X(16384) X(24576) X(45056) X(49152) X(77824) X(176128) \
     X(196608)
 
+/* How much of the top of the region a failing row prints. */
+#define WIPE_SHOWN_BYTES 192u
+
 static uintptr_t g_lo, g_mark;
-static uint8_t *g_first;
+static uint8_t *g_first, *g_second;
 
 RESIDUE_NOINLINE static void wipe_fill(uint8_t value) {
     volatile uint8_t pad[WIPE_SPAN_BYTES];
@@ -141,22 +153,24 @@ WIPE_SITE(exported, g_exported_wipe())
  * rows above cannot see them either, because they lie above the mark.  So
  * one function writes a pattern into its own home area as a callee would,
  * and another reads it back, around the statement under test.  Assembly,
- * because only a callee knows where its home area is. */
-void wipe_home_poison(void);
-void wipe_home_read(uint64_t out[4]);
+ * because only a callee knows where its home area is; MSVC's is in
+ * residue_win64.asm (residue_frame.h, WITHOUT INLINE ASSEMBLY). */
+#if !defined(RESIDUE_FRAME_VIA_CALLS)
+void residue_home_poison(void);
+void residue_home_read(uint64_t out[4]);
 __asm__("\t.text\n"
-        "\t.globl\twipe_home_poison\n"
-        "\t.def\twipe_home_poison;\t.scl\t2;\t.type\t32;\t.endef\n"
-        "wipe_home_poison:\n"
+        "\t.globl\tresidue_home_poison\n"
+        "\t.def\tresidue_home_poison;\t.scl\t2;\t.type\t32;\t.endef\n"
+        "residue_home_poison:\n"
         "\tmovabsq\t$0xa5a5a5a5a5a5a5a5, %rax\n"
         "\tmovq\t%rax, 8(%rsp)\n"
         "\tmovq\t%rax, 16(%rsp)\n"
         "\tmovq\t%rax, 24(%rsp)\n"
         "\tmovq\t%rax, 32(%rsp)\n"
         "\tret\n"
-        "\t.globl\twipe_home_read\n"
-        "\t.def\twipe_home_read;\t.scl\t2;\t.type\t32;\t.endef\n"
-        "wipe_home_read:\n"
+        "\t.globl\tresidue_home_read\n"
+        "\t.def\tresidue_home_read;\t.scl\t2;\t.type\t32;\t.endef\n"
+        "residue_home_read:\n"
         "\tmovq\t8(%rsp), %rax\n"
         "\tmovq\t%rax, (%rcx)\n"
         "\tmovq\t16(%rsp), %rax\n"
@@ -166,15 +180,16 @@ __asm__("\t.text\n"
         "\tmovq\t32(%rsp), %rax\n"
         "\tmovq\t%rax, 24(%rcx)\n"
         "\tret\n");
+#endif
 
 /* The four words of this function's home area, after a callee has written
  * the pattern there and, if asked, the statement under test has run. */
 RESIDUE_NOINLINE static void home_words(int wipe, uint64_t seen[4]) {
-    wipe_home_poison();
+    residue_home_poison();
     if (wipe) {
         AMA_STACK_WIPE_BELOW(1024);
     }
-    wipe_home_read(seen);
+    residue_home_read(seen);
 }
 
 /* Zero after a wipe, all four: a word that is no longer the pattern and not
@@ -225,9 +240,46 @@ RESIDUE_NOINLINE static wipe_scan_t wipe_scan(uint8_t fill, uint8_t *copy) {
     return r;
 }
 
+/* What a failing row left, from copies: by the time anything is printed the
+ * stack it describes has been written over.  One character a byte, nearest
+ * the mark first: `.` zero, `-` still the fill, `#` anything else.  Then, for
+ * a row that left something of its own below its header, the region round
+ * the lowest such byte.  On a build nobody can run by hand this is the
+ * layout the compiler chose, in the log. */
+static void wipe_show_run(const char *label, const uint8_t *seen, uint8_t fill, long from,
+                          long count) {
+    printf("     %s %ld..%ld down: ", label, from, from + count - 1);
+    for (long i = from; i < from + count; i++) {
+        putchar(seen[i] == 0x00 ? '.' : seen[i] == fill ? '-' : '#');
+        if ((i - from) % 8 == 7) {
+            putchar(' ');
+        }
+    }
+    printf("\n");
+}
+
+static void wipe_show(const wipe_scan_t *a, const wipe_scan_t *b, size_t header) {
+    long limit = (long)(g_mark - g_lo);
+    long low = a->kept > b->kept ? a->kept : b->kept;
+
+    wipe_show_run("first ", g_first, (uint8_t)WIPE_FILL_A, 1, (long)WIPE_SHOWN_BYTES);
+    wipe_show_run("second", g_second, (uint8_t)WIPE_FILL_B, 1, (long)WIPE_SHOWN_BYTES);
+    if (low > (long)header && low > (long)WIPE_SHOWN_BYTES) {
+        long from = low - 95 > 1 ? low - 95 : 1;
+        long count = from + 127 <= limit ? 128 : limit - from + 1;
+
+        wipe_show_run("first ", g_first, (uint8_t)WIPE_FILL_A, from, count);
+        wipe_show_run("second", g_second, (uint8_t)WIPE_FILL_B, from, count);
+        printf("     the lowest byte that is neither zero nor the fill: %ld down, ", low);
+        for (long i = low + 7 <= limit ? low + 7 : limit; i > low - 9 && i >= 1; i--) {
+            printf("%02x", g_second[i]);
+        }
+        printf(" (the sixteen bytes it ends, highest address last)\n");
+    }
+}
+
 static int wipe_check(const char *name, size_t depth, size_t header, void (*site)(void)) {
     wipe_scan_t a, b;
-    const uint8_t *top;
     long unwritten = 0, first_at = 0, last_at = 0, kept;
     long held = (long)depth;
     int ok;
@@ -237,10 +289,9 @@ static int wipe_check(const char *name, size_t depth, size_t header, void (*site
     a = wipe_scan((uint8_t)WIPE_FILL_A, g_first);
     wipe_fill((uint8_t)WIPE_FILL_B);
     site();
-    b = wipe_scan((uint8_t)WIPE_FILL_B, NULL);
-    top = (const uint8_t *)g_mark;
+    b = wipe_scan((uint8_t)WIPE_FILL_B, g_second);
     for (long i = 1; i <= held; i++) {
-        if (g_first[i] == (uint8_t)WIPE_FILL_A && top[-i] == (uint8_t)WIPE_FILL_B) {
+        if (g_first[i] == (uint8_t)WIPE_FILL_A && g_second[i] == (uint8_t)WIPE_FILL_B) {
             unwritten++;
             if (!first_at) {
                 first_at = i;
@@ -257,6 +308,9 @@ static int wipe_check(const char *name, size_t depth, size_t header, void (*site
         printf(" (%ld..%ld down)", first_at, last_at);
     }
     printf(", its own to %ld down (%lu allowed)\n", kept, (unsigned long)header);
+    if (!ok) {
+        wipe_show(&a, &b, header);
+    }
     return ok ? 0 : 1;
 }
 
@@ -264,8 +318,9 @@ int main(void) {
     int failures = 0;
 
     g_first = malloc(WIPE_SPAN_BYTES + 1u);
-    if (!g_first) {
-        printf("FAIL: no memory for the first run's copy\n");
+    g_second = malloc(WIPE_SPAN_BYTES + 1u);
+    if (!g_first || !g_second) {
+        printf("FAIL: no memory for the two runs' copies\n");
         return 1;
     }
 #define WIPE_DEPTH_CHECK(bytes) \
@@ -279,6 +334,7 @@ int main(void) {
     failures += home_check();
 #endif
     free(g_first);
+    free(g_second);
     if (failures) {
         printf("%d wipe(s) failed\n", failures);
         return 1;
