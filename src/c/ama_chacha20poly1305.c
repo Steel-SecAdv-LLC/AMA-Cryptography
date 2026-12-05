@@ -599,8 +599,13 @@ static void poly1305_final(poly1305_ctx *ctx, uint8_t tag[16]) {
         uint64_t g2 = h2 + c - (UINT64_C(1) << 42);
 
         /* g2's bit 63 is set exactly when the subtraction underflowed,
-         * i.e. when h < p and h must be kept. */
-        uint64_t mask = (uint64_t)0 - (g2 >> 63);   /* all ones => keep h */
+         * i.e. when h < p and h must be kept.
+         *
+         * Through the value barrier: without it the three lines below
+         * are one select on whether h >= p, which clang 18.1 emits as CMOV
+         * and may emit as a branch (Memcheck reported it with every CMOV
+         * forced to one). */
+        uint64_t mask = ama_ct_value_barrier_u64((uint64_t)0 - (g2 >> 63));   /* all ones => keep h */
         h0 = (h0 & mask) | (g0 & ~mask);
         h1 = (h1 & mask) | (g1 & ~mask);
         h2 = (h2 & mask) | (g2 & ~mask);

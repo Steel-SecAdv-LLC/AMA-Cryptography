@@ -21,9 +21,10 @@
  * libsodium, BoringSSL) for small-table lookups.
  *
  * Performance: the state-wide SubBytes scans the 256-entry table once per
- * round rather than once per byte, and its inner loop auto-vectorises.  It
- * is slower than a table lookup but has the same access pattern for every
- * key and state.  Hosts with AES-NI or the ARMv8 crypto extension dispatch
+ * round rather than once per byte, and where the target has SSE2 its inner
+ * step is one vector compare, AND and OR, written with intrinsics.  It is
+ * slower than a table lookup but has the same access pattern for every key
+ * and state.  Hosts with AES-NI or the ARMv8 crypto extension dispatch
  * to the hardware kernels instead.
  *
  * The file name is historical: nothing here is bitsliced.
@@ -33,11 +34,65 @@
  */
 
 #include "internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
+#include "internal/ama_ct_barrier.h"
 #include "internal/ama_scrubbed_inner.h"
 #include "internal/ama_stack_wipe.h"
 #include "../include/ama_cryptography.h"
 #include <string.h>
 #include <stdint.h>
+
+/* SubBytes over the whole state is written with SSE2 where the compiler is
+ * GNU C and the target has it (every x86-64, and x86 built -msse2): see
+ * aes_subbytes_consttime().  SSE2 is the x86-64 baseline, so this is not a
+ * dispatched kernel and needs no CPUID gate. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#define AMA_AES_SUBBYTES_SSE2 1
+/* ama_aes_sbox_consttime() takes the vector scan only where the compiler
+ * optimises.  It is the one user of the scan that no stack wipe covers
+ * (tests/c/test_stack_scrub.c, THE LEAF HELPERS), and an unoptimised
+ * compiler gives every operand of every intrinsic a slot: measured
+ * 2026-12-05 with no -O, the vector form wrote 580 bytes below its caller
+ * under gcc 13.3 and 612 under clang 18.1, broadcasts of the input among
+ * them, where the harness allows an unwrapped leaf 512 and the scalar scan
+ * writes 100 and 84.  SubBytes keeps the vector form at every level: its
+ * callers are wrapped, and their wipe depths were measured with it. */
+#if defined(__OPTIMIZE__)
+#define AMA_AES_SBOX_LEAF_SSE2 1
+#endif
+#endif
+
+/* THE MASK OF THE SCAN IS OPAQUE TO THE COMPILER.
+ *
+ * The scan selects one table entry with a mask that is 0xFF where the index
+ * equals the secret byte.  Written as arithmetic, it is still an equality
+ * to the compiler: clang rebuilds `x == i ? table[i] : 0` from it in every
+ * configuration measured (a CMOV on x86-64, a CSEL on AArch64), and what it
+ * does with that select is its own decision.  Measured 2026-12-05, clang
+ * 18.1, x86-64, -O2 and -O3 with the loop not vectorised (-fno-vectorize):
+ *
+ *     cmp  rcx, rdi         ; the key byte against the index
+ *     jne  .Lskip           ; a branch on it
+ *     mov  r8d, [rdi+rsi]   ; and the table read only when they are equal
+ *
+ * in ama_aes_sbox_consttime() and in each copy of it the key expansion
+ * inlines: one iteration in four, the rest CMOV.  That is the leak the scan
+ * exists to prevent, emitted from source that has no branch.  The default
+ * build did not have it, because there the loop is vectorised and a vector
+ * compare has no branch to become -- which made the property depend on a
+ * cost model.  With the mask passed through ama_ct_value_barrier_u32() the
+ * compiler cannot see a select at all: it has a value it knows nothing
+ * about, and AND and OR are all it can emit.
+ *
+ * GNU C only.  Elsewhere the barrier is a volatile store and load, which
+ * would put 4,096 of them in every block, and no instrument here reads what
+ * cl.exe emits for these loops (docs/constant-time-testing.md); that
+ * compiler keeps the code it had. */
+#if defined(__GNUC__) || defined(__clang__)
+#define AMA_AES_CT_MASK(m) ((uint8_t)ama_ct_value_barrier_u32((uint32_t)(m)))
+#else
+#define AMA_AES_CT_MASK(m) ((uint8_t)(m))
+#endif
 
 /* ============================================================================
  * Standard AES S-box table (used as source data for constant-time scan)
@@ -83,8 +138,10 @@ static const uint8_t ct_sbox[256] = {
 
 /**
  * Constant-time equality: returns 0xFF if a == b, 0x00 otherwise.
- * No branches, no data-dependent timing.
+ * No branches, no data-dependent timing.  Used by the scalar scan only; the
+ * SSE2 scan below compares sixteen lanes with one PCMPEQB.
  */
+#if !defined(AMA_AES_SBOX_LEAF_SSE2)
 static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
     uint32_t diff = (uint32_t)a ^ (uint32_t)b;
     /* d = a ^ b is in [0, 255].  For d != 0, d | -d has bit 31 set (the
@@ -96,8 +153,44 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
     diff |= (uint32_t)0 - diff;
     diff >>= 31;         /* 1 if not equal, 0 if equal */
     diff ^= 1;           /* 0 if not equal, 1 if equal */
-    return (uint8_t)(0 - diff);  /* 0x00 or 0xFF */
+    return AMA_AES_CT_MASK(0 - diff);  /* 0x00 or 0xFF, and nothing the compiler can reason about */
 }
+#endif
+
+#if defined(AMA_AES_SUBBYTES_SSE2)
+/**
+ * The scan for one byte, sixteen table entries at a step (SSE2).
+ *
+ * `b` holds the input byte in all sixteen lanes.  Each step compares it with
+ * sixteen consecutive indices at once, keeps the table entries where the
+ * compare hit and ORs them into the accumulator: PCMPEQB, PAND, POR, sixteen
+ * times, over the whole table whatever the byte is.  Exactly one lane of one
+ * step hits, so the accumulator ends with S[b] in one lane and zero in the
+ * other fifteen, and the sum of its lanes (PSADBW against zero, then the two
+ * halves added) is S[b].  Every instruction is integer-domain and on Intel's
+ * DOIT list; there is no scalar compare for a compiler to turn into a
+ * branch, and no scalar select.
+ *
+ * @return S[b] in the low 32 bits, as an int.
+ */
+static inline int aes_sbox_scan_sse2(__m128i b) {
+    const __m128i step = _mm_set1_epi8(16);
+    __m128i idx = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    __m128i acc = _mm_setzero_si128();
+    __m128i sum;
+    int c;
+
+    for (c = 0; c < 16; c++) {
+        const __m128i entries =
+            _mm_loadu_si128((const __m128i *)(const void *)(ct_sbox + 16 * c));
+        acc = _mm_or_si128(acc, _mm_and_si128(_mm_cmpeq_epi8(b, idx), entries));
+        idx = _mm_add_epi8(idx, step);
+    }
+    sum = _mm_sad_epu8(acc, _mm_setzero_si128());
+    sum = _mm_add_epi64(sum, _mm_srli_si128(sum, 8));
+    return _mm_cvtsi128_si32(sum);
+}
+#endif
 
 /**
  * Constant-time AES S-box substitution for a single byte.
@@ -117,8 +210,12 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
  * needs in registers and stores nothing of the input (read from its output
  * for 19.29, 19.44, 19.51 and the current release; the lane that measured
  * the defect holds it).  That directive is cl.exe's own and changes no other
- * compiler's output: for the x86-64 baseline and for AArch64, gcc and clang
- * vectorise the scan without spilling it, and those rows were already clean.
+ * compiler's output.
+ *
+ * On GNU C the scan is not vectorised at all since 2026-12-05: its mask goes
+ * through a value barrier (AMA_AES_CT_MASK above), which no vectoriser
+ * crosses, so the function is 256 scalar steps in registers and has no
+ * frame.  The two paragraphs here record what was measured before that.
  *
  * Not so for gcc where the translation unit has AVX (AMA_ENABLE_NATIVE_ARCH,
  * the one build that gives it to this file).  Measured 2026-12-05, gcc 13.3
@@ -128,7 +225,14 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
  * Told not to vectorise this function, both compile the loop the source
  * says and the row is clean.  __AVX__ is the condition, so the default
  * build's object is what it was.  clang 18.1 was measured in the same build
- * and needs nothing: it vectorises the scan there too, and stores none of it.
+ * and needed nothing: it vectorised the scan there too, and stored none of it.
+ *
+ * The attribute is kept and is now the second of two guards (AGENTS.md
+ * section 6.3).  Measured 2026-12-05 with the barrier in place, gcc 13.3 and
+ * 14.2, -O3 -march=native, with the attribute and with it deleted: no vector
+ * instruction and no frame in this function either way.  The barrier is what
+ * the object depends on today; the attribute is what it would depend on if a
+ * compiler learned to see through the barrier's empty asm.
  *
  * @param x Input byte
  * @return S-box output byte
@@ -137,6 +241,9 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
 __attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
 #endif
 uint8_t ama_aes_sbox_consttime(uint8_t x) {
+#if defined(AMA_AES_SBOX_LEAF_SSE2)
+    return (uint8_t)aes_sbox_scan_sse2(_mm_set1_epi8((char)x));
+#else
     uint8_t result = 0;
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
@@ -146,6 +253,7 @@ uint8_t ama_aes_sbox_consttime(uint8_t x) {
         result |= mask & ct_sbox[i];
     }
     return result;
+#endif
 }
 
 /**
@@ -158,24 +266,39 @@ uint8_t ama_aes_sbox_consttime(uint8_t x) {
  * table once and apply each entry to all sixteen state bytes, instead of
  * re-walking the whole table per byte.
  *
- * That reordering is worth ~14x here, for two reasons. The table is read 256
- * times per SubBytes rather than 4096. And the inner loop becomes sixteen
- * independent byte operations over contiguous arrays with no carries or
- * lane-crossing between them, which is the shape auto-vectorisers recognise:
- * on x86-64 (SSE2 baseline) and AArch64 (NEON baseline) it compiles to one
- * vector compare / and / or per table entry instead of sixteen scalar
- * sequences.
+ * That reordering reads the table 256 times per SubBytes rather than 4096,
+ * and makes the inner step sixteen independent byte operations with no
+ * carries between them: one vector compare, AND and OR per table entry.
+ * Where the target has SSE2 that is what the source says, in intrinsics.
+ * Elsewhere it is the scalar loop below with its mask behind the value
+ * barrier.  (This comment used to say the loop was left to the
+ * auto-vectoriser "on x86-64 (SSE2 baseline) and AArch64 (NEON baseline)";
+ * corrected 2026-12-05, AGENTS.md section 6.6: the tree compiles this file
+ * -mgeneral-regs-only on AArch64, so there was never vector code there, and
+ * on x86-64 the unvectorised form was a branch per state byte.)
  *
- * The equality mask is built arithmetically rather than with `==`, for the
- * same reason the GHASH mask goes through a value barrier: `==` invites the
- * compiler to materialise a branch, and a branch here would be on a byte of
- * the AES state.  For d = a ^ b, the expression (d | -d) has bit 7 set for
- * every d != 0 and clear for d == 0, so (that bit) - 1 is 0xFF exactly when
- * the bytes match.  No comparison, no branch, no lookup.
+ * In the scalar form the equality mask is built arithmetically and then
+ * passed through the barrier.  The arithmetic alone is not enough: for
+ * d = a ^ b, (d | -d) has bit 7 set for every d != 0 and clear for d == 0,
+ * so (that bit) - 1 is 0xFF exactly when the bytes match -- and a compiler
+ * reads that back as `a == b` (see AMA_AES_CT_MASK above).
  *
  * @param state 16-byte AES state, substituted in place.
  */
 static void aes_subbytes_consttime(uint8_t state[16]) {
+#if defined(AMA_AES_SUBBYTES_SSE2)
+    /* The vector form, written and not hoped for: sixteen scans of
+     * aes_sbox_scan_sse2(), one per state byte, each over the whole table.
+     * Until 2026-12-05 this was the scalar loop below, left for the
+     * auto-vectoriser; with the vectoriser off, clang 18.1 compiled that
+     * loop to compare-and-branch on each state byte (27 sites in
+     * ama_aes256_encrypt_block_consttime_inner, Memcheck-confirmed). */
+    int k;
+
+    for (k = 0; k < 16; k++) {
+        state[k] = (uint8_t)aes_sbox_scan_sse2(_mm_set1_epi8((char)state[k]));
+    }
+#else
     uint8_t out[16];
     int i, k;
 
@@ -187,11 +310,12 @@ static void aes_subbytes_consttime(uint8_t state[16]) {
         for (k = 0; k < 16; k++) {
             const uint8_t d   = (uint8_t)(state[k] ^ idx);
             const uint8_t neq = (uint8_t)((d | (uint8_t)(0u - d)) >> 7);
-            out[k] |= (uint8_t)(neq - 1u) & val;
+            out[k] |= AMA_AES_CT_MASK(neq - 1u) & val;
         }
     }
 
     for (k = 0; k < 16; k++) state[k] = out[k];
+#endif
 }
 
 
@@ -288,7 +412,7 @@ void ama_aes256_encrypt_block_consttime_inner(const uint8_t round_keys[240],
         /* SubBytes — constant-time, no cache-timing leak.  One full-table
          * scan for the whole state rather than one per byte; see
          * aes_subbytes_consttime() for why that is the same work with the
-         * same access pattern and ~14x the throughput. */
+         * same access pattern in one pass over the table. */
         for (int j = 0; j < 16; j++) t[j] = state[j];
         aes_subbytes_consttime(t);
 

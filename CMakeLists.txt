@@ -72,6 +72,14 @@ endif()
 # the fallback when the bundle fails or when this flag is OFF.
 option(AMA_ENABLE_AVX512 "Enable AVX-512 SHA3 4-way kernel (x86-64 only)" OFF)
 
+# The secret-operand gate's adversarial build (dudect.yml, secret-operand-check;
+# docs/constant-time-testing.md).  A test configuration, never a shipped one:
+# the library computes the same bytes, slower.  The flags and the reason are
+# where the option is applied, below the release flags.
+option(AMA_CT_ADVERSARIAL_CODEGEN
+    "Test-only (clang; x86-64 or AArch64): every select the compiler forms is emitted as a branch"
+    OFF)
+
 # INVARIANT-8: Minimum compiler versions for correct constant-time code
 # generation and SIMD intrinsics.  Reference build: ubuntu:22.04 + GCC 12.
 # Default: FATAL_ERROR on non-compliant toolchains.
@@ -415,6 +423,66 @@ else()
     # Release optimizations
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fomit-frame-pointer")
+
+    # AMA_CT_ADVERSARIAL_CODEGEN: the compiler least kind to branch-free C.
+    #
+    # A mask built by arithmetic is still a comparison to the optimiser, and
+    # `mask & a` a select; what a select becomes -- a conditional move, a
+    # vector blend or a branch -- is the compiler's choice, made by a cost
+    # model that moves with its version and the CPU it tunes for.  Three
+    # such choices were measured as branches on secret data on 2026-12-05,
+    # in source the default x86-64 build compiled without one, so the gate
+    # had passed: the AES S-box scan under clang with the loop not
+    # vectorised, and ML-DSA's Decompose and the base64 encoder under clang
+    # for AArch64 at its default tuning.  This build takes the choice away,
+    # per architecture, so that what is left has a branch wherever the
+    # compiler could see a select and a secret that reaches one is a
+    # Memcheck report (tools/check_ct_operand.py).  The cure for a report is
+    # ama_ct_value_barrier_*() on the mask, where the mask is used
+    # (internal/ama_ct_barrier.h).
+    #
+    # x86-64.  Two things hid the selects: the vectoriser, which turns a
+    # scalar select into a vector compare that cannot branch, and CMOV,
+    # which LLVM's x86 backend converts to a branch only where it predicts
+    # that is faster.  -x86-cmov-converter-force-all makes that every time.
+    #
+    # AArch64.  The portable sources are -mgeneral-regs-only already, so
+    # there is no vectoriser to turn off.  The pass that makes the branches
+    # is LLVM's select optimisation, which AArch64 runs at -O3 for generic,
+    # Neoverse and Cortex-A72 tuning (not Apple's) on the selects of
+    # innermost loops, converting one when its cost model predicts a gain:
+    # with a misprediction rate of zero and no minimum gain, it always does.
+    #
+    # As compile options, not in CMAKE_C_FLAGS: clang lets a later -O3 turn
+    # the vectoriser back on, and options follow the release flags on the
+    # command line (measured: with the two -fno- flags ahead of -O3 the
+    # S-box scan is vector code again).
+    if(AMA_CT_ADVERSARIAL_CODEGEN)
+        if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            message(FATAL_ERROR
+                "AMA_CT_ADVERSARIAL_CODEGEN needs clang: the options that take the "
+                "select decision away are LLVM's")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+            add_compile_options(-fno-vectorize -fno-slp-vectorize
+                                "SHELL:-mllvm -x86-cmov-converter-force-all")
+            message(STATUS
+                "Secret-operand gate: adversarial codegen (no vectoriser, CMOV as branch)")
+        elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+            add_compile_options(
+                "SHELL:-mllvm -aarch64-select-opt=true"
+                "SHELL:-mllvm -mispredict-default-rate=0"
+                "SHELL:-mllvm -select-opti-loop-cycle-gain-threshold=0"
+                "SHELL:-mllvm -select-opti-loop-gradient-gain-threshold=0"
+                "SHELL:-mllvm -select-opti-loop-relative-gain-threshold=1000000")
+            message(STATUS
+                "Secret-operand gate: adversarial codegen (select optimisation always converts)")
+        else()
+            message(FATAL_ERROR
+                "AMA_CT_ADVERSARIAL_CODEGEN is defined for x86-64 and AArch64 only: "
+                "no select-to-branch option of another backend has been measured")
+        endif()
+    endif()
 
     # -march=native enables the ISA of the build host (AVX2, SHA-NI, AES-NI,
     # BMI2 and the rest; not its AVX-512, below).  It is appended to the GLOBAL
@@ -1236,6 +1304,77 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC" AND CMAKE_C_COMPILER_ARCHITECTURE_ID STRE
     list(APPEND AMA_SOURCES $<TARGET_OBJECTS:ama_stack_wipe_win64>)
     set(AMA_STACK_WIPE_WIN64_MASM ON)
     message(STATUS "Stack wipe: assembled (ml64), src/c/ama_stack_wipe_win64.asm")
+endif()
+
+# src/c/ama_x25519.c and src/c/ama_sha3.c are compiled with the
+# auto-vectoriser off.
+#
+# Both work on 64-bit words in general registers, and every instruction the
+# secret-operand gate (tools/check_ct_operand.py) sees a secret reach there
+# is one the vendor lists name.  Whether it stays so was the compiler's
+# choice, and the compiler that builds the Linux wheels chose otherwise.
+# They are compiled in manylinux_2_28, whose compiler is GCC 14 (14.2.1
+# 20250110, Red Hat 14.2.1-11), and until 2026-12-05 no lane measured a
+# library it made.  Measured that day in an LTO shared library built in that
+# image, the form the wheels ship:
+#
+#   ama_x25519.c  The SLP vectoriser pairs two adjacent limb stores of the
+#                 squaring chain in fe64_invert_with_ops into one 128-bit
+#                 store and assembles the vector with MOVHPS from a limb it
+#                 had spilled (`movhps xmm8, [rsp]` in x25519_scalarmult, 38
+#                 secret-consuming executions in one X25519 and 76 in one
+#                 batch of four).  Built by that compiler, `main` (c0f2254)
+#                 and the 5.0.0 release commit (702e253) have no MOVHPS on
+#                 that path and the gate's two X25519 targets pass on them;
+#                 f827341, on the branch that added the register clearing at
+#                 the public exits, has it and fails.  This one was never in
+#                 a released wheel, and nothing but the compiler's choice
+#                 kept it out.
+#
+#   ama_sha3.c    The loop that XORs a rate block into the Keccak state is
+#                 vectorised two lanes to a step in ama_sha3_512, and each
+#                 pair of state lanes is loaded with MOVQ and MOVHPS (eight
+#                 sites).  The state is secret from the second block of a
+#                 secret message on: the 400-octet secret of the `hkdf`
+#                 taint driver reaches the eight sites sixteen times.  This
+#                 one predates the branch: `main`
+#                 and 5.0.0, built by that compiler, have the same eight
+#                 sites, so the released 5.0.0 Linux wheels are to be
+#                 assumed to have them.  No driver hashed a secret longer
+#                 than one block through that entry point, so no lane on
+#                 any compiler asked; the `hkdf` taint driver does now, for
+#                 every public hash and XOF.  The library's own callers of
+#                 SHA3-512 hash 33 and 64 octets (ML-KEM's G), one block:
+#                 before this cure the gate's ML-KEM targets passed on the
+#                 wheel compiler's libraries of this tree, with the eight
+#                 sites in them.
+#
+# MOVHPS is not on Intel's DOIT list, so nothing bounds its timing by its
+# operands' values.  GCC 13.3 and 15.2 and clang 18.1 and 21.1 formed
+# neither, and those were the compilers the gate ran.
+#
+# With the two flags neither path has the instruction and the gate passes
+# on the wheel compiler's shared object (its thirteen targets) and on its
+# AMA_TESTING_MODE archive (all twenty-five).  GCC records the flags per
+# function, so they survive LTO; a function of these files that LTO inlines
+# into another file's is compiled as that file is, which is why the
+# statement that holds is the measurement and not the flag:
+# dudect.yml's secret-operand-check builds both libraries in the pinned
+# manylinux image on every run and holds them to the gate.
+# docs/constant-time-testing.md has the measurements.
+#
+# What it costs, measured (callgrind, benchmarks/ic_driver.c): X25519 is
+# 0.09% more instructions under the wheel compiler, 0.04% under GCC 13.3
+# and 1.15% under GCC 15.2, where the vectoriser's own instructions were
+# 175 of 709,003 and the difference is scalar moves the register allocator
+# adds without it; SHA3-256 and SHA3-512 are 0.10% and 0.11% more under GCC
+# 15.2, and ML-KEM and ML-DSA, which hash through this file, at most 0.17%.
+# The intrinsics kernels (src/c/avx2/ and the others) are other translation
+# units and are not affected.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE src/c/ama_x25519.c src/c/ama_sha3.c
+                 APPEND PROPERTY COMPILE_OPTIONS
+                 -fno-tree-vectorize -fno-tree-slp-vectorize)
 endif()
 
 # Threading: ama_cpuid.c uses pthread_once (POSIX) or InitOnceExecuteOnce

@@ -1029,34 +1029,55 @@ def test_a_probe_is_never_link_time_optimised() -> None:
     assert options[0].split() == ["-O2", "-fno-stack-protector", "-fno-lto"], options
 
 
+def _workflow_job(job: str, workflow: Path = CI_WORKFLOW) -> str:
+    """The text of one job of a workflow, from its id to the next job's."""
+    text = workflow.read_text(encoding="utf-8")
+    start = text.index(f"\n  {job}:\n")
+    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
+    return text[start : start + 1 + following.start()] if following else text[start:]
+
+
+#: The step that runs the exit on the CPUs with AVX, and the one without.
+_EXIT_STEP_AVX = ("test-avx512", "Run the public exit's register clear with and without AVX-512")
+_EXIT_STEP_PRE_AVX = ("test-regs-wipe-pre-avx", "Run the public exit's register clear without AVX")
+
+
 def test_the_exit_clear_runs_on_three_cpus_and_as_the_windows_form() -> None:
     """A host takes one path of the routine; the lanes take the others.
 
-    Under Intel SDE the AVX-512 lane runs it as a CPU with AVX-512 (all
-    eight levels), with AVX2 only (two) and with neither (one), where an
-    instruction the detected level did not license is an illegal
-    instruction.  The MinGW lane runs the Windows form, whose argument
-    arrives in another register, under Wine.
+    Under Intel SDE it runs as a CPU with AVX-512 (all eight levels), with
+    AVX2 only (two) and with neither (one), where an instruction the
+    detected level did not license is an illegal instruction.  The first two
+    are rows of the AVX-512 lane; the third is a job of its own on another
+    image, and :func:`test_the_cpu_without_avx_runs_where_a_process_can_be_one`
+    says why.  The MinGW lane runs the Windows form, whose argument arrives
+    in another register, under Wine.
     """
-    step = _workflow_step("test-avx512", "Run the public exit's register clear on three CPUs")
-    assert "shell: bash" in step, "without pipefail the exit status is tee's"
-    cpus = re.findall(r"^        on_cpu (\S+) (\d) '([^']*)'$", step, re.M)
+    steps = [_workflow_step(*_EXIT_STEP_AVX), _workflow_step(*_EXIT_STEP_PRE_AVX)]
+    cpus = [re.findall(r"^        on_cpu (\S+) (\d) '([^']*)'$", step, re.M) for step in steps]
     assert cpus == [
-        ("spr", "8", "%zmm0-31 and %k0-7"),
-        ("hsw", "2", "%ymm0-15"),
-        ("nhm", "1", "%xmm0-15"),
+        [("spr", "8", "%zmm0-31 and %k0-7"), ("hsw", "2", "%ymm0-15")],
+        [("nhm", "1", "%xmm0-15")],
     ], cpus
-    assert '"$SDE" "-${chip}" -- ./build/bin/test_regs_wipe | tee "$out" || rc=$?' in step
-    assert '"$SDE" "-${chip}" -- ./build/bin/test_stack_scrub | tee "$out" || rc=$?' in step
-    assert step.count('if [ "$rc" -ne 0 ]; then') == 2
-    assert (
-        'grep -Fxq "${levels} level(s) of the register clear checked against the whole file"'
-        in step
-    )
-    assert (
-        'grep -Fxq "ok   the public exit clears a word of the input from every register'
-        ' (${registers})"' in step
-    )
+    bodies = []
+    for step in steps:
+        assert "shell: bash" in step, "without pipefail the exit status is tee's"
+        assert '"$SDE" "-${chip}" -- ./build/bin/test_regs_wipe | tee "$out" || rc=$?' in step
+        assert '"$SDE" "-${chip}" -- ./build/bin/test_stack_scrub | tee "$out" || rc=$?' in step
+        assert step.count('if [ "$rc" -ne 0 ]; then') == 2
+        assert (
+            'grep -Fxq "${levels} level(s) of the register clear checked against the whole file"'
+            in step
+        )
+        assert (
+            'grep -Fxq "ok   the public exit clears a word of the input from every register'
+            ' (${registers})"' in step
+        )
+        body = re.search(r"^        on_cpu\(\) \{\n.*?^        \}\n", step, re.M | re.S)
+        assert body is not None
+        bodies.append(body.group(0))
+    assert bodies[0] == bodies[1], "the two jobs no longer judge a CPU by the same lines"
+    step = steps[0]
     build = _workflow_step("test-avx512", "Build AVX-512 KAT test")
     assert "test_regs_wipe" in build
 
@@ -1095,6 +1116,48 @@ def test_the_exit_clear_runs_on_three_cpus_and_as_the_windows_form() -> None:
         "grep -q '^ok   the public exit clears a word of the input from every register'"
         ' "$RUNNER_TEMP/scrub.txt"' in mingw
     )
+
+
+def test_the_cpu_without_avx_runs_where_a_process_can_be_one() -> None:
+    """The Nehalem row needs a C runtime that starts on a Nehalem.
+
+    Ubuntu 26.04's packages are the amd64v3 build.  Its dynamic linker runs
+    VEX instructions before the program starts, so SDE as Nehalem stopped
+    the process inside ``ld-linux-x86-64.so.2`` (the AVX-512 lane on
+    f827341), and with the check confined to the test's own image the same
+    linker ends it: "Fatal glibc error: CPU does not support x86-64-v3"
+    (reproduced 2026-12-05 against libc6 2.43-2ubuntu2.7 amd64v3).  The row
+    is therefore a job on Ubuntu 24.04, whose runtime is baseline x86-64,
+    gated like every other, and both jobs take the emulator from one pin.
+    """
+    assert "\n    runs-on: ubuntu-26.04\n" in _workflow_job("test-avx512")
+    job = _workflow_job("test-regs-wipe-pre-avx")
+    assert "\n    runs-on: ubuntu-24.04\n" in job, "the row left the image it can run on"
+    assert not re.search(r"^\s+if:", job, re.M), "its payload is unconditional"
+    gate = _workflow_job("ci-gate")
+    needs = re.findall(r"^      - (\S+)$", gate[: gate.index("    runs-on:")], re.M)
+    assert "test-avx512" in needs and "test-regs-wipe-pre-avx" in needs, needs
+
+    # One build configuration, one emulator.
+    avx = _workflow_step("test-avx512", "Configure with AVX-512 enabled")
+    pre = _workflow_step("test-regs-wipe-pre-avx", "Configure as the AVX-512 lane does")
+    command = re.compile(r"^\s+run: (cmake -S \. -B build .*)$", re.M)
+    avx_command, pre_command = command.search(avx), command.search(pre)
+    assert avx_command is not None and pre_command is not None
+    assert avx_command.group(1) == pre_command.group(1)
+    build = _workflow_step("test-regs-wipe-pre-avx", "Build the stack and register harness")
+    assert "test_stack_scrub" in build and "test_regs_wipe" in build
+    fetch = "run: .github/scripts/fetch-intel-sde.sh\n"
+    for job_id in ("test-avx512", "test-regs-wipe-pre-avx"):
+        assert fetch in _workflow_step(job_id, "Fetch Intel SDE"), job_id
+    for workflow in sorted(CI_WORKFLOW.parent.glob("*.yml")):
+        text = workflow.read_text(encoding="utf-8")
+        assert not re.search(r"SDE_SHA256|sde-external-|[0-9a-f]{64}\s+\S*sde", text), workflow.name
+    script = (REPO_ROOT / ".github" / "scripts" / "fetch-intel-sde.sh").read_text(encoding="utf-8")
+    assert len(re.findall(r'^SDE_SHA256="[0-9a-f]{64}"$', script, re.M)) == 1
+    assert 'echo "${SDE_SHA256}  ${SDE_TARBALL}" | sha256sum -c -' in script
+    assert "set -euo pipefail" in script
+    assert script.index("sha256sum -c -") < script.index('tar xf "$SDE_TARBALL"')
 
 
 def test_the_first_call_is_measured_on_linux_and_never_skipped_there() -> None:
@@ -1150,3 +1213,191 @@ def test_the_first_call_is_measured_on_linux_and_never_skipped_there() -> None:
         "    target_compile_definitions(test_first_call_residue PRIVATE "
         "AMA_FIRST_CALL_PQC_GROUP=1)\n" in cmake
     )
+
+
+# ---------------------------------------------------------------------------
+# SVE named to the assembler (AArch64).
+# ---------------------------------------------------------------------------
+
+TESTS_C = REPO_ROOT / "tests" / "c"
+
+
+def _cmake_code(path: Path) -> str:
+    """A CMake file with its comments removed, so prose cannot satisfy a rule."""
+    return re.sub(r"(?m)#.*$", "", path.read_text(encoding="utf-8"))
+
+
+def _c_without_comments(text: str) -> str:
+    """C source with its comments removed and its string literals kept."""
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+
+
+#: An assembler directive that switches an extension, written in a C string.
+_ARCH_DIRECTIVE_RE = re.compile(r'"[^"\n]*\.arch(?:_extension)?\b[^"\n]*"')
+
+
+def _sve_object_sources() -> set[str]:
+    """The sources tests/c/CMakeLists.txt compiles once more with SVE on."""
+    text = _cmake_code(HARNESS_CMAKE)
+    block = re.search(r"add_library\(ama_residue_sve_build OBJECT([^)]*)\)", text)
+    assert block, "tests/c/CMakeLists.txt no longer builds ama_residue_sve_build"
+    return set(block.group(1).split())
+
+
+def test_the_instruments_never_switch_sve_off_in_a_unit_compiled_with_it() -> None:
+    """``.arch_extension nosve`` holds for the rest of the file.
+
+    The register instruments name SVE to the assembler for their own
+    statements.  Compiled with SVE themselves (``-march=native`` on an SVE
+    host), the compiler vectorises the file's loops with SVE, and a directive
+    that switched it off refuses those: 116 assembler errors in the benchmark
+    lane's harness build on 2026-12-05, from directives the run before had
+    built on a runner whose CPU has no SVE.  Every directive is therefore
+    written once, behind ``__ARM_FEATURE_SVE``, and no statement spells one
+    itself.
+    """
+    owners = {}
+    for path in sorted(TESTS_C.glob("*.[ch]")):
+        text = _c_without_comments(path.read_text(encoding="utf-8"))
+        found = _ARCH_DIRECTIVE_RE.findall(text)
+        if found:
+            owners[path.name] = (text, found)
+    assert set(owners) == {"residue_regfile.h", "test_register_residue.c"}, sorted(owners)
+    for name, (text, found) in owners.items():
+        assert len(found) == 2, f"{name}: a statement spells its own directive: {found}"
+        guard = re.search(
+            r"#if defined\(__ARM_FEATURE_SVE\)\n"
+            r'#define (\w+_SVE_ON) ""\n#define (\w+_SVE_OFF) ""\n'
+            r"(?:#define [^\n]*(?:\\\n[^\n]*)*\n)*"
+            r'#else\n#define \1 "\.arch_extension sve\\n\\t"\n'
+            r'#define \2 "\.arch_extension nosve"\n',
+            text,
+        )
+        assert guard, f"{name}: the directives are not behind __ARM_FEATURE_SVE"
+
+
+def test_every_source_that_names_sve_is_compiled_once_with_sve_on() -> None:
+    """The build that failed, on every AArch64 host and not by a runner's CPU.
+
+    ``ama_residue_sve_build`` compiles, with ``-march=armv8-a+sve`` last on
+    the command line, every test source that reaches one of those directives:
+    the ones that spell them and the ones that include the header that does.
+    """
+    reaches = set()
+    for path in sorted(TESTS_C.glob("*.c")):
+        text = _c_without_comments(path.read_text(encoding="utf-8"))
+        if _ARCH_DIRECTIVE_RE.search(text) or '#include "residue_regfile.h"' in text:
+            reaches.add(path.name)
+    assert reaches, "no test source names SVE to the assembler; the rule is vacuous"
+    assert _sve_object_sources() == reaches
+
+    text = _cmake_code(HARNESS_CMAKE)
+    options = re.search(r"target_compile_options\(ama_residue_sve_build PRIVATE([^)]*)\)", text)
+    assert options, "ama_residue_sve_build has no compile options of its own"
+    flags = options.group(1).split()
+    assert flags[-1] == "-march=armv8-a+sve", flags
+    assert "-O3" in flags, "nothing is vectorised below -O3 on every compiler"
+    condition = text[: text.index("add_library(ama_residue_sve_build")].rsplit("if(", 1)[1]
+    assert 'CMAKE_SYSTEM_NAME STREQUAL "Linux"' in condition
+    assert 'CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64"' in condition
+    assert 'CMAKE_C_COMPILER_ID MATCHES "GNU|Clang"' in condition
+
+
+def test_an_assembly_function_on_aarch64_begins_with_a_landing_pad() -> None:
+    """``bti c`` first, in every AArch64 function no compiler wrote.
+
+    The build is compiled ``-mbranch-protection=standard``.  Where the C
+    runtime carries the BTI note too, the executable is mapped ``PROT_BTI``
+    and an indirect call must land on ``bti c``; a file-scope assembly
+    function has one only if it is written there.  The first-call test's two
+    had none, and its first child died of SIGILL in the QEMU lanes built on
+    Ubuntu 26.04 (2026-12-05) while passing wherever the runtime carries no
+    note.  That lane is the measurement; this holds the source on every host.
+    """
+    seen = 0
+    for path in sorted(TESTS_C.glob("*.[ch]")) + sorted(C_ROOT.rglob("*.[ch]")):
+        text = _c_without_comments(path.read_text(encoding="utf-8"))
+        for match in re.finditer(
+            r'\.type (\w+), %function\\n"\s*\n\s*"(\w+):\\n"\s*\n\s*"([^"]*)"', text
+        ):
+            seen += 1
+            assert match.group(1) == match.group(2), f"{path.name}: {match.group(0)!r}"
+            assert (
+                match.group(3) == r"\thint #34\n"
+            ), f"{path.name}: {match.group(1)} does not begin with `hint #34` (bti c)"
+    assert seen == 2, f"{seen} AArch64 assembly function(s) found; the two of the first-call test"
+
+
+# ---------------------------------------------------------------------------
+# CPU detection can run at a scrubbed exit.
+# ---------------------------------------------------------------------------
+
+CPUID_C = C_ROOT / "ama_cpuid.c"
+
+
+def test_cpu_detection_does_not_take_cpuid_from_the_compilers_header_on_x86_64() -> None:
+    """``<cpuid.h>`` saves ``%rbx`` with XCHG under clang; the source says why not.
+
+    Every scrubbed exit asks for ``ama_regs_wipe_level()``, so the first
+    detection of a process can run with a secret-handling call's residue in
+    the caller-saved registers.  clang's header exchanges ``%rbx`` with a
+    register the function never wrote, which reads that residue with an
+    instruction Intel's DOIT list does not name (the secret-operand gate's
+    clang lane, 2026-12-05, six sites).  The x86-64 path is one statement
+    with ``%rbx`` as an output; the header's macros remain for 32-bit only.
+    """
+    code = _c_without_comments(CPUID_C.read_text(encoding="utf-8"))
+    assert "__get_cpuid" not in code, "detection calls <cpuid.h>'s __get_cpuid again"
+    uses = [m.start() for m in re.finditer(r"\b__cpuid_count\s*\(", code)]
+    assert len(uses) == 1, f"{len(uses)} use(s) of __cpuid_count; the 32-bit arm has the one"
+    helper = code[code.index("static void ama_x86_cpuid(") : uses[0]]
+    assert re.search(
+        r"#if defined\(__x86_64__\)\s.*?__asm__ volatile\(\s*\"cpuid\"\s*:\s*\"=a\"\(a\),\s*"
+        r"\"=b\"\(b\),\s*\"=c\"\(c\),\s*\"=d\"\(d\)\s*:\s*\"a\"\(leaf\),\s*\"c\"\(sub\)\);"
+        r".*?#else\s",
+        helper,
+        re.S,
+    ), "the x86-64 arm is not the one statement with %rbx as an output"
+
+
+@pytest.mark.parametrize("compiler", ["gcc", "clang"])
+@pytest.mark.parametrize("define", ["", "-DAMA_TESTING_MODE"])
+def test_the_detection_object_exchanges_no_register(
+    compiler: str, define: str, tmp_path: Path
+) -> None:
+    """Measured on the object: no XCHG but the assembler's own padding.
+
+    The source rule above is what holds on a host with neither compiler; this
+    is the instruction itself.  With ``__get_cpuid`` restored, the clang rows
+    fail on six exchanges of ``%rbx``; gcc's header has none on x86-64, so its
+    rows are the control that the reading of the listing is not vacuous
+    (``cpuid`` must be found).
+    """
+    import platform
+    import shutil
+    import subprocess
+
+    if platform.machine().lower() not in ("x86_64", "amd64") or sys.platform != "linux":
+        pytest.skip("the x86-64 ELF object is what the gate measures")
+    cc, objdump = shutil.which(compiler), shutil.which("objdump")
+    if cc is None or objdump is None:
+        pytest.skip(f"{compiler} or objdump is not on PATH")
+    obj = tmp_path / "ama_cpuid.o"
+    command = [cc, "-O2", f"-I{REPO_ROOT / 'include'}", f"-I{C_ROOT}", "-c", str(CPUID_C)]
+    built = subprocess.run(
+        [*command, *([define] if define else []), "-o", str(obj)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    listing = subprocess.run(
+        [objdump, "-d", "--no-show-raw-insn", "-M", "intel", str(obj)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    mnemonics = [line.split("\t")[1].split() for line in listing.splitlines() if "\t" in line]
+    assert sum(1 for m in mnemonics if m and m[0] == "cpuid") >= 3, "no CPUID in the listing"
+    exchanges = [" ".join(m) for m in mnemonics if m and m[0] == "xchg" and m[1:] != ["ax,ax"]]
+    assert exchanges == [], f"{compiler} {define}: {exchanges}"

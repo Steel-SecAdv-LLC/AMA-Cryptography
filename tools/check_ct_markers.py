@@ -166,20 +166,29 @@ DECLASSIFY_SITES: dict[str, tuple[str, ...]] = {
 }
 
 #: Optimizer-barrier uses per file (helper calls plus the two raw register
-#: barriers in the AVX2 ChaCha20 and VAES kernels), reviewed 2026-11-22.
+#: barriers in the AVX2 ChaCha20 and VAES kernels), reviewed 2026-12-05.  The
+#: thirteen added that day are the select masks the adversarial builds named
+#: (AMA_CT_ADVERSARIAL_CODEGEN; docs/constant-time-testing.md): the AES S-box
+#: scan (one, in the macro both scalar scans use), Argon2's index wrap and
+#: same-lane mask, the base64 range mask where it is used, Poly1305's final
+#: select, ML-DSA's Decompose (two), eta range gate and conditional add of q,
+#: ML-KEM's two conditional subtractions of q, and the secp256k1 and X25519
+#: zero tests.
 BARRIER_SITES: dict[str, int] = {
+    "src/c/ama_aes_bitsliced.c": 1,
     "src/c/ama_aes_gcm.c": 2,
+    "src/c/ama_argon2.c": 2,
     "src/c/ama_ascon.c": 4,
-    "src/c/ama_base64.c": 2,
-    "src/c/ama_chacha20poly1305.c": 1,
+    "src/c/ama_base64.c": 3,
+    "src/c/ama_chacha20poly1305.c": 2,
     "src/c/ama_consttime.c": 1,
-    "src/c/ama_dilithium.c": 1,
+    "src/c/ama_dilithium.c": 5,
     "src/c/ama_ed25519.c": 1,
-    "src/c/ama_kyber.c": 3,
+    "src/c/ama_kyber.c": 5,
     "src/c/ama_nistp.c": 1,
-    "src/c/ama_secp256k1.c": 14,
+    "src/c/ama_secp256k1.c": 15,
     "src/c/ama_sha3.c": 1,
-    "src/c/ama_x25519.c": 5,
+    "src/c/ama_x25519.c": 6,
     "src/c/avx2/ama_aes_gcm_avx2.c": 1,
     "src/c/avx2/ama_aes_gcm_vaes_avx2.c": 2,
     "src/c/avx2/ama_argon2_avx2.c": 2,

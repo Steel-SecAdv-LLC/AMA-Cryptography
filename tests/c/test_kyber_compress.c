@@ -38,6 +38,8 @@
  *   3. No 64-bit intermediate can overflow anywhere in the domain.
  *   4. Why the single 64-bit constant, and not five 32-bit ones.
  *   5. The declared width domain is exact, and widths outside it are refused.
+ *   6. The normalisation that feeds Compress_d and ByteEncode_12 is a mod q,
+ *      at every input of its domain and in every vector lane.
  */
 
 #include "ama_cryptography.h"
@@ -386,6 +388,148 @@ static int test_declared_domain_is_exact(void) {
     return failures;
 }
 
+/* TEST 6.  Compress_d's argument is a coefficient in [0, q-1], and what
+ * puts it there is poly_normalize: every coefficient of a polynomial, from
+ * [-q, 2q-1], to its residue.  The same loop runs before ByteEncode_12 and
+ * before the message decode.  On x86-64 it is SSE2, eight coefficients to a
+ * step (2026-12-05: the scalar form's two masks are selects, a compiler
+ * emitted one as a branch on a secret coefficient, and behind the barrier
+ * that cured it the loop cost ML-KEM 0.8% to 1.6% more instructions) -- a
+ * second implementation of a function a single wrong output of which is a
+ * wrong ciphertext octet.  So it is run on every value of the domain, and
+ * the sweep is repeated at eight offsets so that every value passes through
+ * every lane.  The oracle is the remainder operator.
+ *
+ * PIN on an x86-64 build (the mutations are in CHANGELOG, 2026-12-05); where
+ * the loop is scalar the same rows hold the scalar form to the same oracle. */
+static int test_normalize_is_a_mod_q(void) {
+    enum { LO = -KYBER_Q, HI = 2 * KYBER_Q - 1, SPAN = HI - LO + 1, N = 256 };
+    int16_t in[N], out[N];
+    long checked = 0, bad = 0;
+    int offset, start, j;
+
+    printf("TEST 6: poly_normalize is a mod q on [-q, 2q-1], in every lane (%s loop)\n",
+           ama_kyber_normalize_is_sse2_for_test() ? "SSE2" : "scalar");
+    for (offset = 0; offset < 8; offset++) {
+        for (start = -offset; start < SPAN; start += N) {
+            for (j = 0; j < N; j++) {
+                /* Positions before the domain's first value and after its
+                 * last wrap around inside it, so every lane always holds an
+                 * input from the domain. */
+                in[j] = (int16_t)(LO + ((start + j) % SPAN + SPAN) % SPAN);
+            }
+            ama_kyber_normalize_for_test(out, in);
+            for (j = 0; j < N; j++) {
+                const int want = ((in[j] % KYBER_Q) + KYBER_Q) % KYBER_Q;
+                checked++;
+                if (out[j] != want) {
+                    if (bad < 5) {
+                        printf("  FAIL lane %d: normalize(%d) = %d, a mod q = %d\n", j % 8, in[j],
+                               out[j], want);
+                    }
+                    bad++;
+                }
+            }
+        }
+    }
+    printf("  %ld coefficient(s) checked over %d values x 8 offsets: %ld wrong  %s\n\n", checked,
+           (int)SPAN, bad, bad ? "FAIL" : "OK");
+    return bad ? 1 : 0;
+}
+
+/* TEST 7: the encoders canonicalise what they are given.
+ *
+ * poly_tobytes (ByteEncode_12: the secret and the public key) and
+ * poly_compress (the ciphertext) each normalise their polynomial first.
+ * The mutation run of 2026-12-05 took that away -- ByteEncode_12 of the
+ * first coefficient pair straight from its input, and poly_normalize itself
+ * never subtracting q -- and outside TEST 6 none of the run's twenty-one
+ * suites failed: every polynomial their key generations and encapsulations
+ * handed an encoder was canonical already, so the call was executed on
+ * every key and constrained by nothing.  barrett_reduce's image includes q,
+ * and a coefficient q that reached ByteEncode_12 as given would be written
+ * as 3329, which FIPS 203's modulus check on an encapsulation key rejects.
+ *
+ * The oracle is FIPS 203 computed here: a mod q with the remainder operator,
+ * Compress_d with a division (section 4.2.1), and ByteEncode_d as a
+ * bit stream, least significant bit first (Algorithm 5).  Every value of
+ * [-q, 2q-1] passes through every position of a group of eight, for each of
+ * the five widths.
+ *
+ * PIN: fails with either encoder's normalisation removed, or with the first
+ * pair of ByteEncode_12 left as given (CHANGELOG, 2026-12-05).  The refusal
+ * rows are RANGE and were not mutation-tested. */
+static int test_encoders_canonicalise_their_input(void) {
+    enum { LO = -KYBER_Q, HI = 2 * KYBER_Q - 1, SPAN = HI - LO + 1, N = 256, CANARY = 0xA5 };
+    static const int ENCODED_WIDTHS[] = { 12, 4, 5, 10, 11 };
+    int16_t in[N];
+    uint8_t got[384], want[384];
+    long polys = 0, bad = 0;
+    size_t w;
+    int failed = 0;
+
+    printf("TEST 7: ByteEncode_12 and Compress_d + ByteEncode_d canonicalise [-q, 2q-1]\n");
+    for (w = 0; w < sizeof(ENCODED_WIDTHS) / sizeof(ENCODED_WIDTHS[0]); w++) {
+        const int d = ENCODED_WIDTHS[w];
+        const size_t len = (size_t)(N * d / 8);
+        int offset, start, j, b;
+
+        for (offset = 0; offset < 8; offset++) {
+            for (start = -offset; start < SPAN; start += N) {
+                memset(want, 0, sizeof(want));
+                for (j = 0; j < N; j++) {
+                    const int a = LO + ((start + j) % SPAN + SPAN) % SPAN;
+                    const uint32_t x = (uint32_t)(((a % KYBER_Q) + KYBER_Q) % KYBER_Q);
+                    const uint32_t field =
+                        (d == 12) ? x
+                                  : (uint32_t)((((uint64_t)x << d) + KYBER_Q / 2) / KYBER_Q) &
+                                        ((1u << d) - 1u);
+                    in[j] = (int16_t)a;
+                    for (b = 0; b < d; b++) {
+                        const int bit = j * d + b;
+                        want[bit / 8] |= (uint8_t)(((field >> b) & 1u) << (bit % 8));
+                    }
+                }
+                memset(got, CANARY, sizeof(got));
+                polys++;
+                if (ama_kyber_encode_for_test(got, in, d) != len || memcmp(got, want, len) != 0) {
+                    if (bad < 5) {
+                        size_t at = 0;
+                        while (at < len && got[at] == want[at]) at++;
+                        printf("  FAIL d=%d, sweep offset %d from %d: octet %zu is 0x%02x, "
+                               "FIPS 203 gives 0x%02x\n", d, offset, start, at,
+                               at < len ? got[at] : 0u, at < len ? want[at] : 0u);
+                    }
+                    bad++;
+                }
+            }
+        }
+    }
+    printf("  %ld polynomial(s) encoded over 5 widths x %d values x 8 offsets: %ld wrong  %s\n",
+           polys, (int)SPAN, bad, bad ? "FAIL" : "OK");
+    failed |= bad != 0;
+
+    /* RANGE: the hook's own refusals leave the output alone. */
+    {
+        static const int REFUSED[] = { 0, 1, 3, 6, 9, 13, -4 };
+        size_t r, i;
+        int touched = 0, accepted = 0;
+        memset(in, 0, sizeof(in));
+        for (r = 0; r < sizeof(REFUSED) / sizeof(REFUSED[0]); r++) {
+            memset(got, CANARY, sizeof(got));
+            accepted |= ama_kyber_encode_for_test(got, in, REFUSED[r]) != 0;
+            for (i = 0; i < sizeof(got); i++) touched |= got[i] != CANARY;
+        }
+        accepted |= ama_kyber_encode_for_test(NULL, in, 12) != 0;
+        accepted |= ama_kyber_encode_for_test(got, NULL, 12) != 0;
+        for (i = 0; i < sizeof(got); i++) touched |= got[i] != CANARY;
+        printf("  widths ML-KEM does not use and missing buffers refused, output untouched  %s\n\n",
+               (accepted || touched) ? "FAIL" : "OK");
+        failed |= accepted || touched;
+    }
+    return failed;
+}
+
 int main(void) {
     int failures = 0;
 
@@ -396,6 +540,8 @@ int main(void) {
     failures += test_no_intermediate_overflow();
     failures += test_derived_constant_vs_per_width();
     failures += test_declared_domain_is_exact();
+    failures += test_normalize_is_a_mod_q();
+    failures += test_encoders_canonicalise_their_input();
 
     if (failures) {
         printf("=== FAILED (%d test group(s)) ===\n", failures);

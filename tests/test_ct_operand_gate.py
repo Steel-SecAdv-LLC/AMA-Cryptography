@@ -50,6 +50,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL_PATH = REPO_ROOT / "tools" / "check_ct_operand.py"
 ALLOWLISTS = REPO_ROOT / "tools" / "ct_operand" / "allowlists.json"
 DUDECT = REPO_ROOT / ".github" / "workflows" / "dudect.yml"
+RELEASE = REPO_ROOT / ".github" / "workflows" / "release.yml"
+WHEEL_IMAGE_BUILD = REPO_ROOT / ".github" / "scripts" / "build-in-wheel-image.sh"
 
 
 @pytest.fixture(scope="module")
@@ -1372,12 +1374,16 @@ def test_the_dudect_workflow_runs_every_taint_driver_through_the_gate(
 ) -> None:
     """Every taint driver and every operand-only driver, under gcc AND clang.
 
-    Two archive loops: the gcc build, and the clang build -- clang's
+    Four archive loops: the gcc build, the clang build -- clang's
     execution-domain pass picks encodings gcc does not, and the macOS wheels
-    are clang-built, so a target measured only under gcc is half measured."""
+    are clang-built, so a target measured only under gcc is half measured --
+    the adversarial clang build, where every select is a branch, and the
+    archive the Linux wheels' compiler makes in its image."""
     every = set(ghash._TAINT_DRIVERS) | set(gate._OPERAND_ONLY_DRIVERS)
     loops = _archive_loops(_job())
-    assert len(loops) == 2, f"expected a gcc and a clang archive loop, found {len(loops)}"
+    assert (
+        len(loops) == 4
+    ), f"expected gcc, clang, adversarial and wheel-compiler loops, found {len(loops)}"
     for looped in loops:
         missing = sorted(every - looped)
         assert not missing, f"drivers an x86-64 archive loop never runs: {missing}"
@@ -1392,11 +1398,20 @@ def test_the_aarch64_job_runs_every_driver_against_the_dit_list(
     """The AArch64 lane, natively on ubuntu-24.04-arm.  ed25519-sign-sse2fold
     is the one driver it does not run: it forces the x86 SSE2 niels-select
     fold, which an AArch64 build does not contain, so there it would measure
-    ed25519-sign a second time."""
+    ed25519-sign a second time.
+
+    Four archive loops, as on x86-64: the default compiler's build, clang's,
+    the adversarial clang build, and the archive the AArch64 wheels' compiler
+    makes in its image.  Until 2026-12-05 there was one, and clang's branches
+    on ML-DSA's Decompose and on the base64 encoder's range masks were in no
+    library this job executed."""
     job = _job("secret-operand-check-arm64")
     assert job["runs-on"] == "ubuntu-24.04-arm"
     loops = _archive_loops(job)
-    assert len(loops) == 1
+    assert (
+        len(loops) == 4
+    ), f"expected gcc, clang, adversarial and wheel-compiler loops, found {len(loops)}"
+    assert loops[0] == loops[1] == loops[2] == loops[3]
     missing = sorted(
         (set(ghash._TAINT_DRIVERS) | set(gate._OPERAND_ONLY_DRIVERS))
         - {"ed25519-sign-sse2fold"}
@@ -1432,9 +1447,659 @@ def test_the_sve2_kernels_get_the_static_listing() -> None:
     assert "-fno-tree-vectorize -fno-tree-slp-vectorize" in flags.split(")", 1)[0]
 
 
+_ADVERSARIAL_FLAGS = {
+    "x86_64|amd64|AMD64": (
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        "-x86-cmov-converter-force-all",
+    ),
+    "aarch64|arm64|ARM64": (
+        "-aarch64-select-opt=true",
+        "-mispredict-default-rate=0",
+        "-select-opti-loop-cycle-gain-threshold=0",
+        "-select-opti-loop-gradient-gain-threshold=0",
+        "-select-opti-loop-relative-gain-threshold=1000000",
+    ),
+}
+
+
+def _adversarial_block() -> str:
+    cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    parts = cmake.split("    if(AMA_CT_ADVERSARIAL_CODEGEN)\n")
+    assert len(parts) == 2, "the adversarial-codegen block is gone, or there are two"
+    return parts[1].split("\n    endif()\n", 1)[0]
+
+
+def test_the_adversarial_build_is_what_its_name_says() -> None:
+    """AMA_CT_ADVERSARIAL_CODEGEN, the build in which a select is a branch.
+
+    A mask written as arithmetic is a select to the compiler, and the
+    default builds measure one cost-model decision about each.  This option
+    removes the decision: on x86-64, no vectoriser and every CMOV converted
+    to a branch; on AArch64, the select optimisation told a branch is never
+    mispredicted and needs no minimum gain.  The first x86-64 run failed 11
+    of the gate's 25 targets on the tree as it stood (2026-12-05), and the
+    AArch64 flags turned ML-DSA key generation's conditional add of q into
+    ``tbnz w, #31``.
+
+    Held here: the option is OFF unless asked for, refuses any compiler but
+    clang and any architecture but these two, and passes its flags as
+    compile options.  The last matters: clang lets a later -O3 re-enable the
+    vectoriser, and CMAKE_C_FLAGS precede the release flags on the command
+    line (measured: with the two -fno- flags ahead of -O3 the S-box scan was
+    vector code again and the build measured nothing)."""
+    cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    declared = re.search(r"option\(AMA_CT_ADVERSARIAL_CODEGEN\s+\"[^\"]+\"\s+(\w+)\)", cmake)
+    assert declared is not None and declared.group(1) == "OFF"
+    block = _adversarial_block()
+    assert block.lstrip().startswith('if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")')
+    assert block.count("FATAL_ERROR") == 2, "non-clang and other-architecture must both refuse"
+    assert "CMAKE_C_FLAGS" not in block
+    for processors, flags in _ADVERSARIAL_FLAGS.items():
+        arm = block.split(f'(CMAKE_SYSTEM_PROCESSOR MATCHES "{processors}")\n', 1)
+        assert len(arm) == 2, processors
+        options = arm[1].split("message(STATUS", 1)[0]
+        assert options.lstrip().startswith("add_compile_options("), processors
+        for flag in flags:
+            assert flag in options, f"{flag} is not among the {processors} options"
+    # The block follows the release flags, so the options land after -O3.
+    assert cmake.index('set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3') < cmake.index(
+        "    if(AMA_CT_ADVERSARIAL_CODEGEN)\n"
+    )
+
+
+@pytest.mark.parametrize("name", ["secret-operand-check", "secret-operand-check-arm64"])
+def test_both_gate_jobs_build_and_measure_the_adversarial_library(name: str) -> None:
+    """Each architecture's job configures the adversarial library with clang
+    and without LTO (an LTO archive holds no machine code for the tool to
+    read), builds the testing-mode archive from it, and runs the gate on
+    that archive with ``--cc clang``."""
+    steps = _job(name)["steps"]
+    builds = [s for s in steps if "-DAMA_CT_ADVERSARIAL_CODEGEN=ON" in s.get("run", "")]
+    assert len(builds) == 1, [s["name"] for s in builds]
+    build = builds[0]["run"].replace("\\\n", " ")
+    for needed in (
+        "cmake -B build-adversarial",
+        "-DCMAKE_C_COMPILER=clang",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DAMA_BUILD_TESTS=ON",
+        "-DAMA_ENABLE_LTO=OFF",
+        "--target ama_cryptography_test",
+    ):
+        assert needed in build, needed
+    gates = [
+        s
+        for s in steps
+        if "build-adversarial/lib/libama_cryptography_test.a" in s.get("run", "")
+        and "check_ct_operand.py" in s.get("run", "")
+    ]
+    assert len(gates) == 1
+    assert steps.index(gates[0]) == steps.index(builds[0]) + 1
+    assert "--cc clang" in gates[0]["run"]
+    assert "--inventory" not in gates[0]["run"], "the adversarial run must block, not report"
+    assert not gates[0].get("continue-on-error") and not builds[0].get("continue-on-error")
+
+
+def _clang_and_generator() -> tuple[str, str, str]:
+    cmake, clang = shutil.which("cmake"), shutil.which("clang")
+    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
+    if cmake is None or clang is None or (generator != "Ninja" and not shutil.which("make")):
+        pytest.skip("cmake, clang and ninja or make are required to configure the tree")
+    return cmake, clang, generator
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in {"x86_64", "amd64", "aarch64", "arm64"},
+    reason="the adversarial build is defined for x86-64 and AArch64",
+)
+def test_the_adversarial_flags_reach_the_compiler_after_the_optimisation_level(
+    tmp_path: Path,
+) -> None:
+    """Configured, not read: every flag is on the command line of every
+    library source, and after the last -O option on it.  And a compiler that is not
+    clang is refused with the reason, at configure time."""
+    cmake, clang, generator = _clang_and_generator()
+    build = tmp_path / "adversarial"
+    common = [
+        cmake,
+        "-S",
+        str(REPO_ROOT),
+        "-G",
+        generator,
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DAMA_USE_NATIVE_PQC=ON",
+        "-DAMA_BUILD_TESTS=ON",
+        "-DAMA_ENABLE_LTO=OFF",
+        "-DAMA_CT_ADVERSARIAL_CODEGEN=ON",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    ]
+    done = subprocess.run(
+        [*common, "-B", str(build), f"-DCMAKE_C_COMPILER={clang}"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+    rows = [c["command"] for c in commands if "/src/c/" in c["file"].replace("\\", "/")]
+    assert len(rows) > 50, f"only {len(rows)} compile commands for the library's sources"
+    machine = platform.machine().lower()
+    flags = next(f for p, f in _ADVERSARIAL_FLAGS.items() if machine in p.lower().split("|"))
+    for command in rows:
+        words = command.split()
+        last_level = max(i for i, w in enumerate(words) if re.fullmatch(r"-O[0-3sgz]|-Ofast", w))
+        for flag in flags:
+            assert flag in words, f"{flag} is not on the command line"
+            assert words.index(flag) > last_level, f"{flag} precedes {words[last_level]}"
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc is required to show the option refuses it")
+    refused = subprocess.run(
+        [*common, "-B", str(tmp_path / "refused"), f"-DCMAKE_C_COMPILER={gcc}"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert refused.returncode != 0
+    assert "AMA_CT_ADVERSARIAL_CODEGEN needs clang" in refused.stderr
+
+
 def test_the_gate_also_measures_the_shipped_shared_object() -> None:
     runs = [step.get("run", "") for step in _job()["steps"]]
     assert any("libama_cryptography.so" in r and "check_ct_operand" in r for r in runs)
+
+
+# ---------------------------------------------------------------------------
+# The wheel's compiler
+# ---------------------------------------------------------------------------
+#
+# Every lane above measures what the runner's compilers emit.  The Linux
+# wheels are built by neither: release.yml builds them with cibuildwheel in
+# manylinux_2_28, whose compiler is the image's own GCC 14.  On 2026-12-05
+# libraries that compiler made failed the gate where the runner's passed, on
+# MOVHPS: on two limbs of X25519's inversion chain, and on the Keccak state
+# in SHA3-512's absorb, which no driver had given a second block of secret
+# (CMakeLists.txt has the measurements).  The tests below hold four things:
+# that the cure is on the compiler's command line, that both gate jobs build
+# the shared library and the testing archive in the image the pinned
+# cibuildwheel uses and measure them on every target the runner's get, that
+# the build refuses to measure any other compiler, and that a driver hashes
+# a multi-block secret through every public hash.
+
+_WHEEL_IMAGES = {
+    "secret-operand-check": "manylinux_2_28_x86_64",
+    "secret-operand-check-arm64": "manylinux_2_28_aarch64",
+}
+_WHEEL_BUILDS = {
+    "shared": "bash .github/scripts/build-in-wheel-image.sh shared build-wheelcc",
+    "archive": "bash .github/scripts/build-in-wheel-image.sh archive build-wheelcc-archive",
+}
+_WHEEL_SHARED = "--lib build-wheelcc/lib/libama_cryptography.so"
+_WHEEL_ARCHIVE = "--lib build-wheelcc-archive/lib/libama_cryptography_test.a"
+_RUNNER_ARCHIVE = "--lib build/lib/libama_cryptography_test.a"
+_VECTORISER_OFF = ("-fno-tree-vectorize", "-fno-tree-slp-vectorize")
+_VECTORISER_OFF_SOURCES = ("src/c/ama_x25519.c", "src/c/ama_sha3.c")
+
+#: Targets a shared object cannot take, measured 2026-12-05 on the wheel
+#: compiler's.  The first three do not link: their drivers call a symbol the
+#: library does not export (test_a_driver_a_shared_object_cannot_link_is_named
+#: holds that half to the export list).  The other nine run and are reported
+#: by design: each meets a branch on a value the library publishes, which
+#: AMA_CT_DECLASSIFY marks only in AMA_TESTING_MODE.
+_UNEXPORTED = frozenset({"ghash", "aead-verify", "ml-kem-keygen"})
+_NEEDS_TESTING_MODE = _UNEXPORTED | {
+    "ecdsa",
+    "nistp-ecdsa",
+    "base64",
+    "secp256k1-seckey",
+    "slhdsa-sign",
+    "ml-dsa-sign",
+    "frost-sign",
+    "aead-bulk",
+    "api-surface",
+}
+
+
+def _loop_targets(run: str) -> list[str]:
+    match = re.search(r"for target in (.*?); do", run.replace("\\\n", " "), re.S)
+    assert match is not None, run
+    return match.group(1).split()
+
+
+def _asked(run: str, tool: str) -> list[tuple[str, ...]]:
+    """What a step asks of a library, in order: the flags of each invocation
+    of `tool`, whatever the library and however the step collects failures."""
+    lines = [line for line in run.splitlines() if not line.lstrip().startswith("#")]
+    flat = re.sub(r"\s+", " ", "\n".join(lines).replace("\\\n", " "))
+    calls = flat.split(f"python tools/{tool}")[1:]
+    assert calls, tool
+    return [
+        tuple(
+            sorted(
+                re.findall(
+                    r"--(?:dispatch-only \S+|assume-adx|taint\b|target \S+|cc \S+|inventory)",
+                    call,
+                )
+            )
+        )
+        for call in calls
+    ]
+
+
+def _one_step(steps: list[dict[str, Any]], tool: str, lib: str) -> dict[str, Any]:
+    found = [s for s in steps if tool in s.get("run", "") and lib in s.get("run", "")]
+    assert len(found) == 1, (tool, lib, [s.get("name") for s in found])
+    return found[0]
+
+
+@pytest.mark.parametrize("name", sorted(_WHEEL_IMAGES))
+def test_the_gate_measures_the_libraries_the_wheel_compiler_makes(name: str) -> None:
+    """Two steps build inside the wheel image, pinned by digest and run with
+    the image's own entry point and environment: the shared library the
+    wheel ships, and the AMA_TESTING_MODE archive the other twelve targets
+    need.  The gate then runs on each for every target the runner-built
+    library of its kind gets, and blocks."""
+    steps = _job(name)["steps"]
+    builds = [s for s in steps if str(s.get("uses", "")).startswith("docker://")]
+    assert len(builds) == 2, [s.get("name") for s in builds]
+    assert [b["with"] for b in builds] == [{"args": a} for a in _WHEEL_BUILDS.values()]
+    for build in builds:
+        assert re.fullmatch(
+            rf"docker://quay\.io/pypa/{_WHEEL_IMAGES[name]}:\d{{4}}\.\d{{2}}\.\d{{2}}-\d+"
+            r"@sha256:[0-9a-f]{64}",
+            build["uses"],
+        ), build["uses"]
+        # The toolset is on PATH because the image's environment puts it
+        # there: an overridden entry point or environment is another
+        # compiler's lane.
+        assert "env" not in build and not build.get("continue-on-error")
+    assert builds[0]["uses"] == builds[1]["uses"], "the two libraries are one compiler's"
+
+    shared = _one_step(steps[steps.index(builds[0]) + 1 :], "check_ct_operand.py", _WHEEL_SHARED)
+    run = shared["run"]
+    assert "--optimized-witness build-wheelcc/CMakeCache.txt" in run
+    assert "--inventory" not in run and not shared.get("continue-on-error")
+    assert '|| failed="$failed $target"' in run and "exit 1" in run
+    shipped = _one_step(
+        _job()["steps"], "check_ct_operand.py", "--lib build-shared/lib/libama_cryptography.so"
+    )
+    x86_64 = name == "secret-operand-check"
+    # The SSE2 fold is x86-64's; AArch64 has no runner-built shared lane.
+    assert _loop_targets(run) == [
+        t for t in _loop_targets(shipped["run"]) if x86_64 or t != "ed25519-sign-sse2fold"
+    ]
+    assert len(_loop_targets(run)) == (13 if x86_64 else 12)
+
+    # The archive: every target, and every extra run, that this job gives the
+    # archive its own default compiler made.
+    archive = _one_step(steps[steps.index(builds[1]) + 1 :], "check_ct_operand.py", _WHEEL_ARCHIVE)
+    reference = next(
+        s
+        for s in steps
+        if "check_ct_operand.py" in s.get("run", "")
+        and _RUNNER_ARCHIVE in s.get("run", "")
+        and "--cc clang" not in s.get("run", "")
+    )
+    assert _asked(archive["run"], "check_ct_operand.py") == _asked(
+        reference["run"], "check_ct_operand.py"
+    )
+    assert _loop_targets(archive["run"]) == _loop_targets(reference["run"])
+    every = 25 if x86_64 else 24
+    assert len(_loop_targets(archive["run"])) == every
+    # A target that can run on the object the wheel ships is measured there:
+    # the shared list is the archive's, less what needs the testing archive.
+    assert set(_loop_targets(run)) == set(_loop_targets(archive["run"])) - _NEEDS_TESTING_MODE
+    assert "--inventory" not in archive["run"] and not archive.get("continue-on-error")
+    assert "exit 1" in archive["run"]
+
+
+def test_the_taint_lane_asks_its_question_of_the_wheel_compilers_libraries() -> None:
+    """On x86-64 both wheel-compiler libraries also get the taint lane's
+    check (no branch and no address on a secret): the shared object for the
+    targets the runner-built shared object gets in ghash-scalar-invariance,
+    the archive for every target and extra run the runner's archive gets
+    there."""
+    workflow = yaml.safe_load(DUDECT.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["secret-operand-check"]["steps"]
+    reference_steps = workflow["jobs"]["ghash-scalar-invariance"]["steps"]
+    tool = "check_ghash_constant_time.py"
+
+    shared = _one_step(steps, tool, _WHEEL_SHARED)["run"]
+    assert "--taint" in shared and "exit 1" in shared
+    reference = next(
+        s["run"]
+        for s in reference_steps
+        if "--lib build-shared/lib/libama_cryptography.so" in s.get("run", "")
+        and "--taint" in s.get("run", "")
+    )
+    assert _loop_targets(shared) == _loop_targets(reference)
+    # hkdf is the driver that hashes a multi-block secret through every
+    # public hash: the shipped object is where its answer matters most.
+    assert "hkdf" in _loop_targets(shared)
+
+    archive = _one_step(steps, tool, _WHEEL_ARCHIVE)["run"]
+    assert "exit 1" in archive and '|| failed="$failed' in archive
+    reference = next(
+        s["run"]
+        for s in reference_steps
+        if _RUNNER_ARCHIVE in s.get("run", "")
+        and "--taint" in s.get("run", "")
+        and "for target in" in s.get("run", "")
+        and "api-surface" in s.get("run", "")
+    )
+    assert _loop_targets(archive) == _loop_targets(reference)
+    # As for the operand gate: whatever can run on the shipped object does.
+    assert set(_loop_targets(shared)) == set(_loop_targets(archive)) - _NEEDS_TESTING_MODE
+
+    assert _asked(archive, tool) == _asked(reference, tool)
+    # The loop, the AES-NI kernel alone, and the MULX+ADX kernels.
+    assert len(_asked(archive, tool)) == 3
+
+
+def test_a_driver_a_shared_object_cannot_link_is_named(gate: ModuleType, ghash: ModuleType) -> None:
+    """The three targets left off the shared-object lists for want of a
+    symbol are exactly the drivers that call one outside the exported ABI.
+    A driver that starts to call a test-only hook has to be named here (its
+    shared-object run stops linking), and one that stops calling its hook is
+    measured on the shipped object from then on.
+
+    `ed25519-sign-sse2fold` is why this is held: its override is public, it
+    passed on the shared objects of both compilers, and until 2026-12-05 it
+    was on none of the shared-object lists."""
+    path = REPO_ROOT / "tools" / "check_export_allowlist.py"
+    spec = importlib.util.spec_from_file_location("check_export_allowlist", path)
+    assert spec is not None and spec.loader is not None
+    exports = importlib.util.module_from_spec(spec)
+    sys.modules["check_export_allowlist"] = exports
+    spec.loader.exec_module(exports)
+    abi = exports.declared_abi(REPO_ROOT)
+
+    drivers = {**ghash._TAINT_DRIVERS, **gate._OPERAND_ONLY_DRIVERS}
+    assert _NEEDS_TESTING_MODE <= set(drivers)
+    unexported = {
+        target
+        for target, source in drivers.items()
+        if set(re.findall(r"\b(ama_[a-z0-9_]+)\s*\(", source)) - abi
+    }
+    assert unexported == _UNEXPORTED
+    assert "ama_ed25519_set_avx2_fold_override" in abi
+
+
+def test_the_wheel_image_follows_the_cibuildwheel_pin() -> None:
+    """The image is the one the pinned cibuildwheel resolves `manylinux_2_28`
+    to, and nothing in this repository can read that file: the lane records
+    the cibuildwheel commit it was read at.  When release.yml's pin moves,
+    this fails until the lane is moved with it -- read
+    cibuildwheel/resources/pinned_docker_images.cfg at the new commit, put
+    its two manylinux_2_28 digests in dudect.yml, and name the commit there."""
+    release = RELEASE.read_text(encoding="utf-8")
+    pins = set(re.findall(r"uses:\s*pypa/cibuildwheel@([0-9a-f]{40})", release))
+    assert len(pins) == 1, f"release.yml pins cibuildwheel at {sorted(pins)}"
+    (pin,) = pins
+    lane = DUDECT.read_text(encoding="utf-8")
+    assert lane.count(pin) == len(_WHEEL_IMAGES), (
+        f"dudect.yml's wheel-image steps were read from another cibuildwheel commit than "
+        f"release.yml's {pin}"
+    )
+    # The lane's two images are manylinux_2_28 because the wheels' are.
+    for arch in ("X86_64", "AARCH64"):
+        assert re.search(
+            rf'CIBW_MANYLINUX_{arch}_IMAGE:\s*"manylinux_2_28"\s*$', release, re.M
+        ), arch
+    assert not re.search(r"manylinux_2_28 has GCC 12", release)
+
+
+def test_x25519_and_sha3_are_compiled_with_the_vectoriser_off(tmp_path: Path) -> None:
+    """Configured, not read: both flags are on the command line of
+    src/c/ama_x25519.c and src/c/ama_sha3.c in every library target, after
+    the last -O option (clang lets a later -O3 turn its vectorisers back on).
+    Without them the wheel compiler's libraries fail the gate, which is what
+    the wheel-image steps measure; this is the half that can fail on any
+    host."""
+    cmake = shutil.which("cmake")
+    compiler = shutil.which("gcc") or shutil.which("clang")
+    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
+    if cmake is None or compiler is None or (generator != "Ninja" and not shutil.which("make")):
+        pytest.skip("cmake, gcc or clang, and ninja or make are required to configure the tree")
+    build = tmp_path / "build"
+    done = subprocess.run(
+        [
+            cmake,
+            "-S",
+            str(REPO_ROOT),
+            "-B",
+            str(build),
+            "-G",
+            generator,
+            f"-DCMAKE_C_COMPILER={compiler}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DAMA_USE_NATIVE_PQC=ON",
+            "-DAMA_BUILD_TESTS=ON",
+            "-DAMA_BUILD_EXAMPLES=OFF",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+    for source in _VECTORISER_OFF_SOURCES:
+        # The library targets: a source property belongs to the directory
+        # that sets it, and executables under tests/c that compile one of
+        # these files themselves are neither shipped nor measured.
+        rows = [
+            c["command"]
+            for c in commands
+            if c["file"].replace("\\", "/").endswith("/" + source)
+            and "CMakeFiles/ama_cryptography_" in c["command"].replace("\\", "/")
+        ]
+        # The shared, the static and the testing library each compile it.
+        assert len(rows) == 3, f"{len(rows)} library compile command(s) for {source}"
+        for command in rows:
+            words = command.split()
+            last_level = max(
+                i for i, w in enumerate(words) if re.fullmatch(r"-O[0-3sgz]|-Ofast", w)
+            )
+            for flag in _VECTORISER_OFF:
+                assert flag in words, f"{flag} is not on the command line: {command}"
+                assert words.index(flag) > last_level, f"{flag} precedes {words[last_level]}"
+
+
+def test_a_driver_hashes_a_multi_block_secret_through_every_public_hash(
+    ghash: ModuleType,
+) -> None:
+    """The wheel compiler's MOVHPS in SHA3-512's absorb met a secret only
+    from the second block of a secret message on, and no driver gave that
+    entry point one: every hash was reached as the KDFs and the signature
+    schemes call it.  The `hkdf` taint driver now gives a 400-byte secret,
+    as the message, to every public hash and XOF the header declares: more
+    than two blocks of the widest rate, so every absorb loop meets a secret
+    state.  The names are read from the header, so a hash added there is a
+    failure here until a driver hashes a secret with it."""
+    header = (REPO_ROOT / "include" / "ama_cryptography.h").read_text(encoding="utf-8")
+    declared = re.findall(r"^AMA_API\b[^;(]*?\b(ama_[a-z0-9_]+)\s*\(", header, re.M | re.S)
+    hashes = [
+        n for n in declared if re.search(r"(?:^ama|_)(?:sha\d+|sha3|shake\d+|hash\d*)(?:_|$)", n)
+    ]
+    # The pattern is not vacuous: one of each family, and the incremental API.
+    for known in ("ama_sha256", "ama_sha3_512", "ama_shake128_inc_absorb", "ama_sha512"):
+        assert known in hashes, known
+    driver = ghash._TAINT_DRIVERS["hkdf"]
+    elsewhere = ghash._TAINT_DRIVERS["api-surface"]
+    size = re.search(r"static uint8_t msg\[(\d+)\];", driver)
+    assert size is not None and "TAINT(msg, sizeof msg);" in driver
+    assert int(size.group(1)) > 2 * 168, "two blocks of the widest rate (SHAKE128), and more"
+    for name in hashes:
+        if re.search(r"hmac|hkdf|pbkdf2", name):
+            # Keyed constructions: the secret is the key or the keying
+            # material, in this driver or in api-surface.
+            assert f"{name}(" in driver or f"{name}(" in elsewhere, name
+        elif name == "ama_sha256":
+            assert "ama_sha256(dg, msg, sizeof msg);" in driver
+        elif re.search(r"_(?:update|absorb)$", name):
+            # Split inside a block of every rate, so the buffered path runs.
+            assert f"{name}(&ctx, msg, 77)" in driver, name
+            assert f"{name}(&ctx, msg + 77, sizeof msg - 77)" in driver, name
+        elif re.search(r"_(?:init|final|finalize|squeeze)$", name):
+            assert f"{name}(&ctx" in driver, name
+        else:
+            assert f"{name}(msg, sizeof msg, " in driver, name
+
+
+_WHEEL_BUILD_LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("bash") is None,
+    reason="build-in-wheel-image.sh runs inside a Linux image only (it calls nproc)",
+)
+_WHEEL_LIBRARIES = {
+    "shared": "libama_cryptography.so",
+    "archive": "libama_cryptography_test.a",
+}
+
+
+def _wheel_build(
+    tmp_path: Path, *, toolset: bool, gcc_in_toolset: bool, builds: bool, args: list[str]
+) -> subprocess.CompletedProcess[str]:
+    """Run the build script with a stand-in gcc and cmake.
+
+    The stand-in cmake records every invocation, and on `--build` leaves the
+    library its --target implies when `builds` is set."""
+    root = tmp_path / "toolset"
+    inside, outside = root / "usr" / "bin", tmp_path / "system"
+    for directory in (inside, outside):
+        directory.mkdir(parents=True, exist_ok=True)
+    gcc = (inside if gcc_in_toolset else outside) / "gcc"
+    gcc.write_text("#!/bin/sh\necho 'gcc (stand-in) 14.2.1'\n", encoding="utf-8")
+    cmake = outside / "cmake"
+    leave = (
+        'case "$*" in\n'
+        '  *"--target ama_cryptography_shared"*) : > "$2/lib/libama_cryptography.so" ;;\n'
+        '  *"--target ama_cryptography_test"*) : > "$2/lib/libama_cryptography_test.a" ;;\n'
+        "esac\n"
+    )
+    cmake.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{tmp_path / "cmake.log"}"\n'
+        'if [ "$1" = "--version" ]; then echo "cmake version 0.0"; exit 0; fi\n'
+        'if [ "$1" = "--build" ]; then\n'
+        '  mkdir -p "$2/lib"\n' + (leave if builds else "") + "fi\n",
+        encoding="utf-8",
+    )
+    for tool in (gcc, cmake):
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    env = {
+        "PATH": os.pathsep.join([str(inside), str(outside), "/usr/bin", "/bin"]),
+        "HOME": str(tmp_path),
+    }
+    if toolset:
+        env["DEVTOOLSET_ROOTPATH"] = str(root)
+    return subprocess.run(
+        ["bash", str(WHEEL_IMAGE_BUILD), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=120,
+    )
+
+
+@_WHEEL_BUILD_LINUX_ONLY
+def test_the_wheel_image_build_refuses_a_compiler_outside_the_images_toolset(
+    tmp_path: Path,
+) -> None:
+    """AlmaLinux 8 has a system GCC 8.5 at /usr/bin/gcc.  A step that lost
+    the image's environment would build with it, and the gate would measure
+    the wrong compiler without complaint; so nothing is configured unless
+    gcc resolves inside the toolset the image names."""
+    log = tmp_path / "cmake.log"
+
+    for kind in _WHEEL_LIBRARIES:
+        no_env = _wheel_build(
+            tmp_path, toolset=False, gcc_in_toolset=True, builds=True, args=[kind, "out"]
+        )
+        assert no_env.returncode == 1, kind
+        assert "DEVTOOLSET_ROOTPATH names no directory" in no_env.stderr
+        assert not log.exists(), "cmake ran without the image's environment"
+
+        system = _wheel_build(
+            tmp_path / f"system-gcc-{kind}",
+            toolset=True,
+            gcc_in_toolset=False,
+            builds=True,
+            args=[kind, "out"],
+        )
+        assert system.returncode == 1 and "refusing to measure another compiler" in system.stderr
+        assert not (tmp_path / f"system-gcc-{kind}" / "cmake.log").exists()
+
+    for bad in ([], ["out"], ["shared"], ["shared", ""], ["both", "out"], ["shared", "a", "b"]):
+        usage = _wheel_build(
+            tmp_path / "usage", toolset=True, gcc_in_toolset=True, builds=True, args=bad
+        )
+        assert usage.returncode == 2 and "usage:" in usage.stderr, bad
+        assert not (tmp_path / "usage" / "cmake.log").exists(), bad
+
+
+@_WHEEL_BUILD_LINUX_ONLY
+def test_the_wheel_image_build_makes_the_wheels_library_and_the_testing_archive(
+    tmp_path: Path,
+) -> None:
+    """With the toolset's gcc named to CMake, Release and native PQC:
+    `shared` is the wheel's configuration, LTO left at its default (the
+    wheel ships it on), and builds the shared target; `archive` is every
+    archive lane's (tests on, LTO off) made position-independent, and builds
+    the AMA_TESTING_MODE target.  A build that leaves no library is a
+    failure, not an empty lane."""
+    wanted = {
+        "shared": (
+            ["-DAMA_BUILD_TESTS=OFF", "-DAMA_BUILD_EXAMPLES=OFF"],
+            ["AMA_ENABLE_LTO", "AMA_TESTING_MODE", "POSITION_INDEPENDENT"],
+            "ama_cryptography_shared",
+        ),
+        "archive": (
+            [
+                "-DAMA_BUILD_TESTS=ON",
+                "-DAMA_ENABLE_LTO=OFF",
+                "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+            ],
+            ["AMA_BUILD_EXAMPLES"],
+            "ama_cryptography_test",
+        ),
+    }
+    for kind, (present, absent, target) in wanted.items():
+        where = tmp_path / kind
+        good = _wheel_build(
+            where, toolset=True, gcc_in_toolset=True, builds=True, args=[kind, "out"]
+        )
+        assert good.returncode == 0, good.stderr
+        toolset_gcc = where / "toolset" / "usr" / "bin" / "gcc"
+        assert f"({toolset_gcc})" in good.stdout
+        configure, build = [
+            line
+            for line in (where / "cmake.log").read_text(encoding="utf-8").splitlines()
+            if not line.startswith("--version")
+        ]
+        for needed in (
+            "-S . -B out",
+            f"-DCMAKE_C_COMPILER={toolset_gcc}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DAMA_USE_NATIVE_PQC=ON",
+            *present,
+        ):
+            assert needed in configure, (kind, needed)
+        for unwanted in absent:
+            assert unwanted not in configure, (kind, unwanted)
+        assert build.startswith("--build out ") and build.endswith(f"--target {target}"), build
+
+        empty = _wheel_build(
+            tmp_path / f"{kind}-empty",
+            toolset=True,
+            gcc_in_toolset=True,
+            builds=False,
+            args=[kind, "out"],
+        )
+        assert empty.returncode == 1, kind
+        assert f"the build left no out/lib/{_WHEEL_LIBRARIES[kind]}" in empty.stderr
 
 
 @pytest.mark.parametrize("name", ["secret-operand-check", "secret-operand-check-arm64"])

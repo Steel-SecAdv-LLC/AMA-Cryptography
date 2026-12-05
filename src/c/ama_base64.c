@@ -53,7 +53,17 @@ static uint32_t in_range(uint32_t c, uint32_t lo, uint32_t hi) {
      * which is not on Intel's Data Operand Independent Timing list
      * (tools/check_ct_operand.py --target base64). */
     uint32_t t = ama_ct_value_barrier_u32((lo - 1u - c) & (c - hi - 1u)) >> 31;
-    return 0u - t;
+    /* And the mask itself, after it is widened.  The barrier above hides how
+     * the sign bit was computed, not what is done with it: `0 - (x >> 31)`
+     * ANDed with a value is `x < 0 ? value : 0` to the compiler, a select,
+     * and clang 18.1 for AArch64 (generic, Neoverse and Cortex-A72 tuning,
+     * whose select optimisation runs at -O3) compiled the five of enc6 to
+     * `tbnz w, #31`: thirty-two branches on the sextets of the input in
+     * ama_base64_encode_body, which is how a private key becomes PEM.
+     * Measured 2026-12-05 from a cross compiler's listing; with
+     * -aarch64-select-opt=false, or Apple tuning, the same source has none.
+     * A mask is opaque where it is used, or it is not opaque. */
+    return ama_ct_value_barrier_u32(0u - t);
 }
 
 static uint32_t eq_mask(uint32_t a, uint32_t b) {

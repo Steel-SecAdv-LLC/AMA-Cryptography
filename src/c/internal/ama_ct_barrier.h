@@ -74,19 +74,47 @@
  * all, so it is gone and those comments now name what the code calls.
  *
  * The one byte-width masked accumulate in the tree is the AES S-box scan in
- * ama_aes_bitsliced.c, and it must NOT be barriered.  Its mask is built from
- * `state[k] ^ i` where `i` is the loop counter, and the inner loop applies
- * one table entry to all sixteen state bytes — sixteen independent byte
- * operations over contiguous arrays, which is precisely the shape gcc and
- * clang auto-vectorise, and which is worth ~14x on that path.  A register
- * in/out constraint forces the value into a general-purpose register and
- * defeats the vectoriser, so adding the barrier there would trade a large,
- * measured speedup for protection against a transformation the compiler has
- * no reason to make: there are sixteen distinct masks per table entry, so
- * there is no single branch that skips a block.  If a byte-width barrier is
- * ever needed, add it back together with the call site that needs it, and
- * re-measure that path.
+ * ama_aes_bitsliced.c.  This comment used to say it "must NOT be barriered":
+ * that the vectorised form was worth ~14x, and that a barrier would trade it
+ * "for protection against a transformation the compiler has no reason to
+ * make".  Corrected 2026-12-05 (AGENTS.md section 6.6): the compiler makes
+ * it.  With the loop not vectorised, clang 18.1 at -O2 and -O3 compiled the
+ * scan to a compare of the key byte with the index, a branch on the result
+ * and a table read taken only when they are equal -- in the single-byte scan
+ * and in every copy the key expansion inlines -- and compiled the
+ * sixteen-wide form to compare-and-branch per state byte.  The default build
+ * had no such branch only because its loops were vectorised, which is the
+ * reliance on "which optimizer happens to be in use" this file exists to
+ * refuse.  The scan's mask now goes through the u32 barrier below, and the
+ * sixteen-wide form is written with SSE2 intrinsics where the target has
+ * them, so the vector code is stated and not left to a cost model; the
+ * speed-up that earlier paragraph defended is kept on x86-64 and was never
+ * available on AArch64, whose portable sources are -mgeneral-regs-only.
  *
+ * HOW THE SITES ARE FOUND
+ * Not by reading.  The secret-operand gate (tools/check_ct_operand.py,
+ * dudect.yml) runs a build made with AMA_CT_ADVERSARIAL_CODEGEN, in which a
+ * select the compiler formed from a mask is a conditional jump and one that
+ * depends on a secret is a Memcheck report.  On x86-64 that is clang with no
+ * vectoriser and every CMOV converted to a branch; its first run on this
+ * tree (2026-12-05) failed 11 of the gate's 25 targets on 119 sites in 13
+ * functions: the S-box scan and SubBytes, ML-DSA's Decompose and its eta
+ * range gate, ML-KEM's conditional subtraction of q, Poly1305's final
+ * reduction, the secp256k1 and X25519 zero tests, and Argon2's
+ * reference-index wrap.  On AArch64 it is clang with its select
+ * optimisation told that a branch is never mispredicted, which named two
+ * more that the x86-64 build cannot: the base64 encoder's range masks
+ * (branches in the default AArch64 clang build, with no flag) and ML-DSA's
+ * conditional add of q.  Each mask named here is one of those.
+ *
+ * WHERE THE BARRIER GOES
+ * On the mask as it is used, after it is widened -- not on the value it was
+ * computed from.  ama_base64.c had the barrier on the pre-shift value of its
+ * range test, `barrier(x) >> 31`, and then built the mask as `0 - that`:
+ * the compiler could not see how x was computed, but it could see that the
+ * result was the sign of something, and `sign(y) & value` is the select
+ * `y < 0 ? value : 0`.  It branched on y.  A barrier hides what is behind
+ * it and nothing in front of it.
  * Verify, do not assume: after touching such code, disassemble the object
  * and confirm the only branches inside the routine are loop control.
  * tools/check_ghash_constant_time.py does the equivalent for GHASH without
@@ -135,8 +163,11 @@ static inline uint64_t ama_ct_value_barrier_u64(uint64_t v) {
  * measures every such site.  Callers: kyber_compress_d_impl and the secret
  * decode/encode loops of src/c/ama_kyber.c, enc6 in src/c/ama_base64.c.
  *
- * Do not apply it to a loop whose vectorised form is integer-domain and
- * measured: the AES S-box scan above is the standing example.
+ * It is also a select-mask barrier, as the u64 form is, wherever the mask is
+ * 32 bits or narrower: the AES S-box scan, ML-DSA's Decompose, ML-KEM's
+ * csubq.  A loop that must stay vector code for speed is written with
+ * intrinsics (aes_subbytes_consttime) rather than left unbarriered for the
+ * auto-vectoriser.
  */
 static inline uint32_t ama_ct_value_barrier_u32(uint32_t v) {
 #if defined(__GNUC__) || defined(__clang__)

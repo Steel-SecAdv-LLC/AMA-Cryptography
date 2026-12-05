@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "internal/ama_ct_barrier.h"
 #include "internal/ama_ct_declassify.h"
 #include "internal/ama_stack_wipe.h"
 
@@ -534,10 +535,16 @@ static inline uint32_t argon2_ct_mod_u32(uint32_t n, uint64_t c, uint32_t d) {
     return (uint32_t)argon2_mulhi_u64_u32(c * n, d);
 }
 
-/* All-ones when a == b, else zero, without a branch. */
+/* All-ones when a == b, else zero, without a branch -- and without the
+ * compiler knowing it is a mask.  Its one caller selects with it
+ * (`same & u | ~same & v`, on a reference lane that derives from the
+ * password), and clang 21.1.8 compiled that select to a CMOV, which the
+ * adversarial build turns into `test r8d, r8d; js` and Memcheck reports
+ * (2026-12-05, the first run of that build under CI's compiler; clang 18.1
+ * formed no select there). */
 static inline uint32_t argon2_eq_mask(uint32_t a, uint32_t b) {
     const uint32_t x = a ^ b;
-    return ((x | (0u - x)) >> 31) - 1u;
+    return ama_ct_value_barrier_u32(((x | (0u - x)) >> 31) - 1u);
 }
 
 /**
@@ -614,9 +621,15 @@ static uint32_t argon2_index_alpha(
     const uint32_t start = ref_start;
 
     /* start < lane_length and z < reference_area_size <= lane_length, so the
-     * sum is below 2 * lane_length and one masked subtraction reduces it. */
+     * sum is below 2 * lane_length and one masked subtraction reduces it.
+     *
+     * `ge` goes through the value barrier: the product below is
+     * `sum >= lane_length ? lane_length : 0` to the compiler, a select on a
+     * value derived from the block being read, which clang 18.1 emits as
+     * CMOV and may emit as a branch (Memcheck reported it with every CMOV
+     * forced to one). */
     const uint64_t sum = (uint64_t)start + z;
-    const uint64_t ge = 1u - ((sum - lane_length) >> 63);
+    const uint64_t ge = ama_ct_value_barrier_u64(1u - ((sum - lane_length) >> 63));
     uint32_t abs_index = (uint32_t)(sum - ge * lane_length);
     return ref_lane * lane_length + abs_index;
 }

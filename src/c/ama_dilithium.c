@@ -54,6 +54,16 @@
 #include "internal/ama_ct_declassify.h"
 #include "internal/ama_ct_barrier.h"
 
+/* The coefficient loops that reduce, round and range-check -- conditional
+ * add of q, Power2Round, Decompose, UseHint and skDecode's range gate -- are
+ * written with SSE2 where the compiler is GNU C and the target has it (every
+ * x86-64): see dil_freeze_x4() and what follows it.  SSE2 is the x86-64 baseline, so these are not dispatched
+ * kernels and need no CPUID gate. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#define AMA_DIL_ROUNDING_SSE2 1
+#endif
+
 /* Forward declarations from ama_sha3.c */
 extern ama_error_t ama_sha3_256(const uint8_t* input, size_t input_len, uint8_t* output);
 extern ama_error_t ama_sha3_512(const uint8_t* input, size_t input_len, uint8_t* output);
@@ -272,9 +282,20 @@ static int32_t dil_reduce32(int32_t a) {
 /**
  * Conditional addition of q
  * If a is negative, add q
+ *
+ * This and dil_freeze are the scalar forms.  Where the coefficient loops
+ * are SSE2 (AMA_DIL_ROUNDING_SSE2, below) nothing calls them and they are
+ * not compiled; tests/c/test_ml_dsa_rounding.c holds whichever form the
+ * build has to FIPS 204's definitions, on every input.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_caddq(int32_t a) {
-    a += (-(int32_t)((uint32_t)a >> 31)) & DIL_Q;
+    /* The sign mask through the value barrier.  `(a >> 31) & q` is
+     * `a < 0 ? q : 0` to the compiler, and with its select optimisation
+     * given every reason to convert (the AArch64 adversarial build,
+     * CMakeLists.txt) clang 18.1 compiled the two of key generation's
+     * t = A*s1 + s2 to `tbnz w, #31`: t0 is half of the secret key. */
+    a += (int32_t)ama_ct_value_barrier_u32(0u - ((uint32_t)a >> 31)) & DIL_Q;
     return a;
 }
 
@@ -286,6 +307,63 @@ static int32_t dil_freeze(int32_t a) {
     a = dil_caddq(a);
     return a;
 }
+#endif
+
+#if defined(AMA_DIL_ROUNDING_SSE2)
+/* THE SAME ARITHMETIC, FOUR COEFFICIENTS AT A TIME, WRITTEN AND NOT HOPED FOR.
+ *
+ * Every mask in the scalar helpers above and below is a select to the
+ * compiler (`(a >> 31) & q` is `a < 0 ? q : 0`), and what it does with a
+ * select is its own decision: the adversarial builds (CMakeLists.txt,
+ * AMA_CT_ADVERSARIAL_CODEGEN) showed clang branching on Decompose's two and
+ * on this file's conditional add of q.  The scalar helpers therefore pass
+ * each mask through the value barrier, and the barrier is an empty asm
+ * statement no vectoriser crosses: with it, gcc 15.2 stopped vectorising the
+ * loops that call them, and key generation, signing and verification cost
+ * 2.8%, 6.5% and 2.9% more instructions (callgrind, 2026-12-05).
+ *
+ * A vector compare has no branch to become.  So where the target has SSE2
+ * the loops are these: PSRAD, PSLLD, PAND, PANDN, POR, PADDD, PSUBD,
+ * PCMPGTD and, for the two multiplications that are not a pair of shifts,
+ * PMULLW and PMULHUW -- integer domain, all on Intel's DOIT list, and the
+ * same on every compiler instead of whatever its cost model made of the
+ * scalar form.  They cost what the loops the vectoriser used to make cost
+ * (callgrind, 2026-12-05, ML-DSA-65 against the unbarriered tree: key
+ * generation, signing and verification -29, +452 and -3,487 instructions of
+ * 870,653, 5,591,844 and 911,703 with gcc 15.2; all three lower with gcc
+ * 13.3).  A second implementation of a rounding function is held to its
+ * definition or not at all: tests/c/test_ml_dsa_rounding.c runs each loop
+ * on every input and compares it with FIPS 204's Algorithm 35, 36 or 40,
+ * computed there with the remainder operator.
+ *
+ * q = 2^23 - 2^13 + 1, so t*q is two shifts, a subtraction and an addition.
+ * The intermediate shifts wrap; the sum is exact because the scalar product
+ * fits in 32 bits (dil_reduce32's header). */
+static inline __m128i dil_reduce32_x4(__m128i a) {
+    const __m128i t = _mm_srai_epi32(_mm_add_epi32(a, _mm_set1_epi32(1 << 22)), 23);
+    const __m128i tq =
+        _mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(t, 23), _mm_slli_epi32(t, 13)), t);
+    return _mm_sub_epi32(a, tq);
+}
+
+static inline __m128i dil_caddq_x4(__m128i a) {
+    return _mm_add_epi32(a, _mm_and_si128(_mm_srai_epi32(a, 31), _mm_set1_epi32(DIL_Q)));
+}
+
+static inline __m128i dil_freeze_x4(__m128i a) {
+    return dil_caddq_x4(dil_reduce32_x4(a));
+}
+
+/* a*c in each lane, for 0 <= a < 2^16 and 0 <= c < 2^16.  SSE2 has no
+ * 32-bit low multiply, and none is needed: with the upper word of every
+ * lane of a zero, the 16-bit low and high multiplies give the two halves of
+ * the 32-bit product in the lane's low word, and the upper word's own
+ * products are zero. */
+static inline __m128i dil_mul16_x4(__m128i a, int32_t c) {
+    const __m128i cv = _mm_set1_epi32(c);
+    return _mm_or_si128(_mm_mullo_epi16(a, cv), _mm_slli_epi32(_mm_mulhi_epu16(a, cv), 16));
+}
+#endif /* AMA_DIL_ROUNDING_SSE2 */
 
 /* ============================================================================
  * NTT FOR DILITHIUM
@@ -511,9 +589,16 @@ static void dil_poly_reduce(dil_poly *a) {
  */
 static void dil_poly_caddq(dil_poly *a) {
     unsigned int i;
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    for (i = 0; i < DIL_N; i += 4) {
+        __m128i *const at = (__m128i *)(void *)&a->coeffs[i];
+        _mm_storeu_si128(at, dil_caddq_x4(_mm_loadu_si128(at)));
+    }
+#else
     for (i = 0; i < DIL_N; ++i) {
         a->coeffs[i] = dil_caddq(a->coeffs[i]);
     }
+#endif
 }
 
 /* Cached dispatch table pointer, set once per top-level API call */
@@ -583,7 +668,11 @@ static int dil_poly_chknorm(const dil_poly *a, int32_t B) {
 
 /**
  * Power2Round: decompose a = a1*2^d + a0
+ *
+ * The scalar form.  Where the loops are SSE2 (dil_poly_power2round) it is
+ * not compiled; see dil_caddq.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_power2round(int32_t *a0, int32_t a) {
     int32_t a1;
     a = dil_freeze(a);
@@ -591,6 +680,7 @@ static int32_t dil_power2round(int32_t *a0, int32_t a) {
     *a0 = a - (a1 << DIL_D);
     return a1;
 }
+#endif
 
 /**
  * Decompose: a = a1*alpha + a0 with |a0| <= alpha/2, where alpha = 2*gamma2
@@ -601,7 +691,19 @@ static int32_t dil_power2round(int32_t *a0, int32_t a) {
  * constants and the final mask do too.  gamma2 = (q-1)/32 gives a1 in [0, 15]
  * (mask 15); gamma2 = (q-1)/88 gives a1 in [0, 43], where the reference
  * subtracts a borrow instead of masking because 44 is not a power of two.
+ *
+ * Both masks go through the value barrier.  In signing the argument is a
+ * coefficient of w = A*y, secret on every attempt, and without the barrier
+ * each mask is a select the compiler is free to branch on.  Measured
+ * 2026-12-05: clang 18.1 for AArch64 (generic, Neoverse N1 and Cortex-A72
+ * tuning) under this file's own -mgeneral-regs-only emitted
+ * `cmp w13, #43; b.le` and `cmp w14, #1023, lsl #12; b.le` in the signing
+ * loop -- the clamp and the centring, both as branches on the coefficient --
+ * and on x86-64 with the loop not vectorised it emitted the first as
+ * `cmp r14d, 44; jge`.  gcc emitted neither, and no lane built this file
+ * with clang for AArch64 and ran it.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_decompose(int32_t *a0, int32_t a, const dil_params *P) {
     int32_t a1;
     a = dil_freeze(a);
@@ -612,12 +714,97 @@ static int32_t dil_decompose(int32_t *a0, int32_t a, const dil_params *P) {
         a1 &= 15;
     } else {
         a1 = (a1 * 11275 + (1 << 23)) >> 24;
-        a1 ^= (-(int32_t)((uint32_t)(43 - a1) >> 31)) & a1;   /* clamp a1 == 44 back to 0 */
+        /* clamp a1 == 44 back to 0 */
+        a1 ^= (int32_t)ama_ct_value_barrier_u32(0u - ((uint32_t)(43 - a1) >> 31)) & a1;
     }
 
     *a0 = a - a1 * 2 * P->gamma2;
-    *a0 -= (-(int32_t)((uint32_t)((DIL_Q - 1) / 2 - *a0) >> 31)) & DIL_Q;
+    *a0 -= (int32_t)ama_ct_value_barrier_u32(
+               0u - ((uint32_t)((DIL_Q - 1) / 2 - *a0) >> 31)) & DIL_Q;
     return a1;
+}
+#endif
+
+/**
+ * Power2Round and Decompose over one polynomial.  a1 and a0 may each be the
+ * polynomial a itself: every coefficient is read before either result for it
+ * is written, in the scalar loop and in each group of four alike.
+ */
+static void dil_poly_power2round(dil_poly *a1, dil_poly *a0, const dil_poly *a) {
+    unsigned int j;
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    for (j = 0; j < DIL_N; j += 4) {
+        const __m128i f =
+            dil_freeze_x4(_mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[j]));
+        /* t = f + 2^(d-1) - 1 is not negative, so the high part is t >> d
+         * and the low part, f - (high << d), is (t mod 2^d) - (2^(d-1) - 1). */
+        const __m128i half = _mm_set1_epi32((1 << (DIL_D - 1)) - 1);
+        const __m128i t = _mm_add_epi32(f, half);
+        _mm_storeu_si128((__m128i *)(void *)&a0->coeffs[j],
+                         _mm_sub_epi32(_mm_and_si128(t, _mm_set1_epi32((1 << DIL_D) - 1)), half));
+        _mm_storeu_si128((__m128i *)(void *)&a1->coeffs[j], _mm_srai_epi32(t, DIL_D));
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        a1->coeffs[j] = dil_power2round(&a0->coeffs[j], a->coeffs[j]);
+    }
+#endif
+}
+
+#if defined(AMA_DIL_ROUNDING_SSE2)
+/* Decompose on four coefficients: the high parts returned, the low parts in
+ * *lo.  `wide` says which gamma2 the set has ((q-1)/32, or (q-1)/88) and is
+ * a public parameter of the set, so the two forms of the high part are a
+ * branch on public data, the same in every group of a call. */
+static inline __m128i dil_decompose_x4(__m128i a, __m128i *lo, int wide) {
+    const __m128i f = dil_freeze_x4(a);
+    /* f is in [0, q), so this is at most (q + 126) >> 7 = 65472: 16 bits. */
+    __m128i hi = _mm_srai_epi32(_mm_add_epi32(f, _mm_set1_epi32(127)), 7);
+    __m128i l;
+
+    if (wide) {
+        /* hi*1025 = (hi << 10) + hi */
+        hi = _mm_srai_epi32(
+            _mm_add_epi32(_mm_add_epi32(_mm_slli_epi32(hi, 10), hi), _mm_set1_epi32(1 << 21)),
+            22);
+        hi = _mm_and_si128(hi, _mm_set1_epi32(15));
+        /* hi * 2*gamma2, and 2*gamma2 = (q-1)/16 = 2^19 - 2^9 */
+        l = _mm_sub_epi32(_mm_slli_epi32(hi, 19), _mm_slli_epi32(hi, 9));
+    } else {
+        hi = _mm_srai_epi32(
+            _mm_add_epi32(dil_mul16_x4(hi, 11275), _mm_set1_epi32(1 << 23)), 24);
+        /* clamp 44 back to 0: keep hi where it is not above 43 */
+        hi = _mm_andnot_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(43)), hi);
+        /* hi * 2*gamma2, and 2*gamma2 = (q-1)/44 = 93 * 2^11 */
+        l = _mm_slli_epi32(dil_mul16_x4(hi, 93), 11);
+    }
+    l = _mm_sub_epi32(f, l);
+    /* centre: the representative above (q-1)/2 is the one q below it */
+    l = _mm_sub_epi32(l, _mm_and_si128(_mm_cmpgt_epi32(l, _mm_set1_epi32((DIL_Q - 1) / 2)),
+                                       _mm_set1_epi32(DIL_Q)));
+    *lo = l;
+    return hi;
+}
+#endif
+
+static void dil_poly_decompose(dil_poly *a1, dil_poly *a0, const dil_poly *a,
+                               const dil_params *P) {
+    unsigned int j;
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
+
+    for (j = 0; j < DIL_N; j += 4) {
+        __m128i lo;
+        const __m128i hi = dil_decompose_x4(
+            _mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[j]), &lo, wide);
+        _mm_storeu_si128((__m128i *)(void *)&a0->coeffs[j], lo);
+        _mm_storeu_si128((__m128i *)(void *)&a1->coeffs[j], hi);
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        a1->coeffs[j] = dil_decompose(&a0->coeffs[j], a->coeffs[j], P);
+    }
+#endif
 }
 
 /**
@@ -677,6 +864,7 @@ int ama_dilithium_test_make_hint(ama_ml_dsa_param_set_t ps, int32_t a0, int32_t 
     }
     return (int)dil_make_hint(a0, a1, P);
 }
+
 #endif /* AMA_TESTING_MODE */
 
 /**
@@ -686,6 +874,7 @@ int ama_dilithium_test_make_hint(ama_ml_dsa_param_set_t ps, int32_t a0, int32_t 
  * gamma2 = (q-1)/32, 44 for gamma2 = (q-1)/88.  A mask only works for the
  * former, so the latter is written out explicitly rather than approximated.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_use_hint(int32_t a, unsigned int hint, const dil_params *P) {
     int32_t a0, a1;
 
@@ -703,6 +892,97 @@ static int32_t dil_use_hint(int32_t a, unsigned int hint, const dil_params *P) {
     }
     return (a1 == 0) ? 43 : a1 - 1;
 }
+#endif
+
+/**
+ * UseHint over one polynomial; `flags[j]` is 1 where the signature's hint
+ * names coefficient j and 0 elsewhere.  w may be the polynomial v itself.
+ * Verification only: every operand is public.
+ */
+static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flags[DIL_N],
+                              const dil_params *P) {
+    unsigned int j;
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
+    const __m128i zero = _mm_setzero_si128();
+
+    for (j = 0; j < DIL_N; j += 4) {
+        __m128i lo, hi, step, hinted;
+        uint32_t four;
+
+        memcpy(&four, flags + j, sizeof(four));
+        /* four flag octets to four 32-bit lanes, then 0 or all-ones */
+        hinted = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)four), zero), zero);
+        hinted = _mm_sub_epi32(zero, hinted);
+        hi = dil_decompose_x4(_mm_loadu_si128((const __m128i *)(const void *)&v->coeffs[j]), &lo,
+                              wide);
+        /* +1 where the low part is positive, -1 elsewhere; 0 where no hint */
+        step = _mm_sub_epi32(_mm_and_si128(_mm_cmpgt_epi32(lo, zero), _mm_set1_epi32(2)),
+                             _mm_set1_epi32(1));
+        hi = _mm_add_epi32(hi, _mm_and_si128(step, hinted));
+        if (wide) {
+            hi = _mm_and_si128(hi, _mm_set1_epi32(15));
+        } else {
+            /* modulo 44, from [-1, 44]: -1 becomes 43 and 44 becomes 0 */
+            hi = _mm_add_epi32(hi, _mm_and_si128(_mm_srai_epi32(hi, 31), _mm_set1_epi32(44)));
+            hi = _mm_sub_epi32(hi, _mm_and_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(43)),
+                                                 _mm_set1_epi32(44)));
+        }
+        _mm_storeu_si128((__m128i *)(void *)&w->coeffs[j], hi);
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        w->coeffs[j] = dil_use_hint(v->coeffs[j], flags[j], P);
+    }
+#endif
+}
+
+#ifdef AMA_TESTING_MODE
+/* The polynomial-level conditional add of q (operation 0), Power2Round (1),
+ * Decompose (2) and UseHint (3), as key generation, signing and verification
+ * run them -- SSE2 where the build has it -- on one polynomial of the
+ * caller's coefficients.  `high` receives the result (the high part, for the
+ * two that split) and `low` the low part of Power2Round and Decompose;
+ * `hints` is read by UseHint only and `ps` by Decompose and UseHint only.
+ * Returns 0, or -1 for an unknown operation, an unknown parameter set where
+ * one is read, or a missing buffer.  tests/c/test_ml_dsa_rounding.c is the
+ * caller, and computes FIPS 204's definitions itself. */
+int ama_dilithium_test_rounding_is_sse2(void) {
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int ama_dilithium_test_rounding(ama_ml_dsa_param_set_t ps, int operation,
+                                const int32_t in[256], const uint8_t hints[256],
+                                int32_t high[256], int32_t low[256]) {
+    const dil_params *P = dil_params_for(ps);
+    dil_poly a, a1, a0;
+
+    if (!in || !high || operation < 0 || operation > 3 || (operation >= 2 && !P) ||
+        ((operation == 1 || operation == 2) && !low) || (operation == 3 && !hints)) {
+        return -1;
+    }
+    memcpy(a.coeffs, in, sizeof(a.coeffs));
+    if (operation == 0) {
+        dil_poly_caddq(&a);
+        a1 = a;
+    } else if (operation == 1) {
+        dil_poly_power2round(&a1, &a0, &a);
+    } else if (operation == 2) {
+        dil_poly_decompose(&a1, &a0, &a, P);
+    } else {
+        dil_poly_use_hint(&a1, &a, hints, P);
+    }
+    memcpy(high, a1.coeffs, sizeof(a1.coeffs));
+    if (operation == 1 || operation == 2) {
+        memcpy(low, a0.coeffs, sizeof(a0.coeffs));
+    }
+    return 0;
+}
+#endif /* AMA_TESTING_MODE */
 
 /* ============================================================================
  * POLYNOMIAL PACKING / UNPACKING
@@ -809,10 +1089,31 @@ static int dil_polyeta_unpack(dil_poly *r, const uint8_t *a, const dil_params *P
      * that exits at the first out-of-range value leaks its index. */
     {
         int32_t bad = 0;
-        for (i = 0; i < DIL_N; ++i) {
-            bad |= -(int32_t)((uint32_t)(P->eta - r->coeffs[i]) >> 31);              /* c >  eta */
-            bad |= -(int32_t)((uint32_t)(r->coeffs[i] + (int32_t)P->eta) >> 31);     /* c < -eta */
+#if defined(AMA_DIL_ROUNDING_SSE2)
+        /* eta - c and c + eta, ORed over the polynomial four at a time: a
+         * sign bit set in any lane is a coefficient out of range.  The lanes
+         * are folded to one word only after the last group. */
+        const __m128i eta = _mm_set1_epi32(P->eta);
+        __m128i acc = _mm_setzero_si128();
+        for (i = 0; i < DIL_N; i += 4) {
+            const __m128i c = _mm_loadu_si128((const __m128i *)(const void *)&r->coeffs[i]);
+            acc = _mm_or_si128(acc, _mm_or_si128(_mm_sub_epi32(eta, c), _mm_add_epi32(c, eta)));
         }
+        acc = _mm_srai_epi32(acc, 31);
+        acc = _mm_or_si128(acc, _mm_srli_si128(acc, 8));
+        acc = _mm_or_si128(acc, _mm_srli_si128(acc, 4));
+        bad = _mm_cvtsi128_si32(acc);
+#else
+        for (i = 0; i < DIL_N; ++i) {
+            /* Each term through the value barrier: an OR of sign bits is a
+             * comparison to the compiler, and it may test a coefficient and
+             * jump on it rather than accumulate (dil_decompose says where
+             * that was measured). */
+            const uint32_t over = (uint32_t)(P->eta - r->coeffs[i]) >> 31;            /* c >  eta */
+            const uint32_t under = (uint32_t)(r->coeffs[i] + (int32_t)P->eta) >> 31;  /* c < -eta */
+            bad |= -(int32_t)ama_ct_value_barrier_u32(over | under);
+        }
+#endif
         return bad ? -1 : 0;
     }
 }
@@ -1541,12 +1842,9 @@ static void dil_polyvec_matrix_pointwise(dil_polyveck *w,
  */
 static void dil_polyveck_power2round(dil_polyveck *v1, dil_polyveck *v0,
                                       const dil_polyveck *v, unsigned int k) {
-    unsigned int i, j;
+    unsigned int i;
     for (i = 0; i < k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            v1->vec[i].coeffs[j] = dil_power2round(
-                &v0->vec[i].coeffs[j], v->vec[i].coeffs[j]);
-        }
+        dil_poly_power2round(&v1->vec[i], &v0->vec[i], &v->vec[i]);
     }
 }
 
@@ -1555,12 +1853,9 @@ static void dil_polyveck_power2round(dil_polyveck *v1, dil_polyveck *v0,
  */
 static void dil_polyveck_decompose(dil_polyveck *v1, dil_polyveck *v0,
                                     const dil_polyveck *v, const dil_params *P) {
-    unsigned int i, j;
+    unsigned int i;
     for (i = 0; i < P->k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            v1->vec[i].coeffs[j] = dil_decompose(
-                &v0->vec[i].coeffs[j], v->vec[i].coeffs[j], P);
-        }
+        dil_poly_decompose(&v1->vec[i], &v0->vec[i], &v->vec[i], P);
     }
 }
 
@@ -1630,7 +1925,7 @@ static void dil_polyveck_pack_hint(uint8_t *hint, uint8_t hbits[DIL_K_MAX][DIL_N
  */
 static void dil_polyveck_use_hint(dil_polyveck *w, const dil_polyveck *v,
                                    const uint8_t *hint, const dil_params *P) {
-    unsigned int i, j, k_idx;
+    unsigned int i, k_idx;
 
     /* Unpack hint bits into per-coefficient flags */
     uint8_t hint_flags[DIL_K_MAX][DIL_N];
@@ -1646,9 +1941,7 @@ static void dil_polyveck_use_hint(dil_polyveck *w, const dil_polyveck *v,
 
     /* Single pass: apply use_hint with correct flag for each coefficient */
     for (i = 0; i < P->k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            w->vec[i].coeffs[j] = dil_use_hint(v->vec[i].coeffs[j], hint_flags[i][j], P);
-        }
+        dil_poly_use_hint(&w->vec[i], &v->vec[i], hint_flags[i], P);
     }
 }
 
@@ -2191,9 +2484,7 @@ static ama_error_t dil_pubkey_from_sk(const dil_params *P,
         dil_poly_reduce(&acc);
         dil_poly_caddq(&acc);
 
-        for (j = 0; j < DIL_N; ++j) {
-            t1_i.coeffs[j] = dil_power2round(&t0_i.coeffs[j], acc.coeffs[j]);
-        }
+        dil_poly_power2round(&t1_i, &t0_i, &acc);
         dil_polyt1_pack(pk + DIL_SEEDBYTES + i * DIL_POLYT1_PACKEDBYTES, &t1_i);
 
         /* The stored t0 for this row, compared in place rather than collected. */

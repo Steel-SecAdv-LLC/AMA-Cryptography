@@ -55,6 +55,16 @@
 #include "internal/ama_test_csprng.h"
 #include "internal/ama_testing_exports.h"
 
+/* The loop that brings a polynomial's coefficients to [0, q-1] before they
+ * are encoded or compressed is written with SSE2 where the compiler is GNU C
+ * and the target has it (every x86-64): see poly_normalize().  SSE2 is the
+ * x86-64 baseline, so this is not a dispatched kernel and needs no CPUID
+ * gate. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#define AMA_KYBER_NORMALIZE_SSE2 1
+#endif
+
 /* Forward declarations from ama_sha3.c */
 extern ama_error_t ama_sha3_256(const uint8_t* input, size_t input_len, uint8_t* output);
 extern ama_error_t ama_sha3_512(const uint8_t* input, size_t input_len, uint8_t* output);
@@ -164,7 +174,10 @@ static void poly_frombytes(poly* r, const uint8_t* a);
 static ama_error_t kyber_pubkey_check(const kyber_params* P,
                                       const uint8_t* ek, size_t ek_len);
 static int16_t montgomery_reduce(int32_t a);
+#if !defined(AMA_KYBER_NORMALIZE_SSE2) || defined(AMA_KYBER_BUILD_DIAGNOSTICS)
 static int16_t coeff_normalize(int16_t a);
+#endif
+static void poly_normalize(int16_t out[KYBER_N], const poly* a);
 /* Division-free FIPS 203 Compress_d — defined beside coeff_normalize, whose
  * [0, q-1] output is its documented input domain.  No production call site
  * names it: every one goes through the kyber_compress_d() macro below, which
@@ -1290,12 +1303,20 @@ static ama_error_t kyber_decapsulate_internal(
 
         /* Decode message from polynomial.
          * Each coefficient is approximately 0 (bit=0) or (q+1)/2 (bit=1).
-         * We normalize to [0,q-1] then check if closer to 0 or q/2. */
+         * We normalize to [0,q-1] then check if closer to 0 or q/2.
+         *
+         * The normalisation states kyber_compress_d's input domain; it is
+         * not what makes the decoded bit right.  poly_reduce leaves [0, q]
+         * (barrett_reduce's image), the one value outside the domain is q,
+         * and Compress_1(q) = floor((2q + 1664) / q) mod 2 = 0 =
+         * Compress_1(0).  Deleting the line fails no test (mutation N5,
+         * CHANGELOG 2026-12-05) and can change no output. */
+        poly_normalize(mp.coeffs, &mp);
         for (i = 0; i < 32; i++) {
             m[i] = 0;
             unsigned int j;
             for (j = 0; j < 8; j++) {
-                int16_t t = coeff_normalize(mp.coeffs[8*i + j]);
+                int16_t t = mp.coeffs[8*i + j];
                 /* Compress_1: round(2t/q) mod 2.  Division-free — mp is
                  * secret-key-derived, see kyber_compress_d (KyberSlash). */
                 t = (int16_t)kyber_compress_d((uint32_t)(uint16_t)t, 1);
@@ -2660,12 +2681,32 @@ static int16_t barrett_reduce(int16_t a) {
 
 /**
  * Conditional subtraction of q
+ *
+ * This and coeff_normalize are the scalar form of poly_normalize.  Where
+ * that loop is SSE2 (AMA_KYBER_NORMALIZE_SSE2) only the build diagnostics
+ * call them, and without the diagnostics they are not compiled.
  */
+#if !defined(AMA_KYBER_NORMALIZE_SSE2) || defined(AMA_KYBER_BUILD_DIAGNOSTICS)
 static int16_t csubq(int16_t a) {
     a -= KYBER_Q;
-    a += (a >> 15) & KYBER_Q;
+    /* The sign mask through the value barrier: `(a >> 15) & q` is
+     * `a < 0 ? q : 0` to the compiler, a select on a coefficient that is
+     * secret in decapsulation and key generation, and a select may be
+     * emitted as a branch.  clang 18.1 emits CMOV for it on x86-64; with
+     * every CMOV forced to a branch (the secret-operand gate's adversarial
+     * build) Memcheck reported it in kyber_decapsulate_internal,
+     * kyber_keygen_internal and poly_compress.
+     *
+     * The sign is read from the zero-extended coefficient.  `a >> 15` first
+     * widens a to int, and with the barrier wanting the result in a 32-bit
+     * register gcc 15.2 did that with CWDE, which Intel's list does not
+     * name (it lists MOVSX): 30 sites in poly_compress and
+     * kyber_decapsulate_internal on the first run of this change under
+     * CI's compiler.  gcc 13.3, gcc 14.2 and clang emitted none. */
+    a += (int16_t)(ama_ct_value_barrier_u32(0u - ((uint32_t)(uint16_t)a >> 15)) & KYBER_Q);
     return a;
 }
+#endif
 
 /* NTT twiddle factors (zetas) - primitive 256th root of unity in Montgomery form */
 static const int16_t zetas[128] = {
@@ -2926,9 +2967,46 @@ static void poly_tomont(poly* r) {
  * First conditionally add q to make non-negative, then csubq to
  * reduce values in [q, 2q-1] back to [0, q-1].
  */
+#if !defined(AMA_KYBER_NORMALIZE_SSE2) || defined(AMA_KYBER_BUILD_DIAGNOSTICS)
 static int16_t coeff_normalize(int16_t a) {
-    a += (a >> 15) & KYBER_Q;  /* Make non-negative: [-q,q] -> [0,2q-1] */
+    /* Make non-negative: [-q,q] -> [0,2q-1].  Barrier, and the sign from
+     * the zero-extended coefficient: see csubq(). */
+    a += (int16_t)(ama_ct_value_barrier_u32(0u - ((uint32_t)(uint16_t)a >> 15)) & KYBER_Q);
     return csubq(a);            /* Reduce: [0,2q-1] -> [0,q-1] */
+}
+#endif
+
+/**
+ * Every coefficient of a, from [-q, 2q-1], to its residue in [0, q-1].
+ * `out` may be a->coeffs itself.
+ *
+ * The coefficients are secret in decapsulation and key generation, and the
+ * two conditional steps are selects to a compiler (csubq says what one
+ * became).  With SSE2 they are a shift, an AND and an add on eight
+ * coefficients at once, which no compiler measured turns into a branch.
+ * Measured with gcc 15.2 (benchmarks/instruction-count-acknowledgements.json
+ * has the host and the run): key generation, encapsulation and
+ * decapsulation cost 498,948, 573,002 and 739,829 instructions with this
+ * loop, and 521,444, 587,348 and 757,115 with the scalar one behind the
+ * barrier.  tests/c/test_kyber_compress.c holds whichever form the build has
+ * to a mod q on every input of the domain.
+ */
+static void poly_normalize(int16_t out[KYBER_N], const poly* a) {
+    unsigned int i;
+#if defined(AMA_KYBER_NORMALIZE_SSE2)
+    const __m128i q = _mm_set1_epi16(KYBER_Q);
+    for (i = 0; i < KYBER_N; i += 8) {
+        __m128i c = _mm_loadu_si128((const __m128i *)(const void *)&a->coeffs[i]);
+        c = _mm_add_epi16(c, _mm_and_si128(_mm_srai_epi16(c, 15), q));   /* [0, 2q-1] */
+        c = _mm_sub_epi16(c, q);
+        c = _mm_add_epi16(c, _mm_and_si128(_mm_srai_epi16(c, 15), q));   /* [0, q-1] */
+        _mm_storeu_si128((__m128i *)(void *)&out[i], c);
+    }
+#else
+    for (i = 0; i < KYBER_N; i++) {
+        out[i] = coeff_normalize(a->coeffs[i]);
+    }
+#endif
 }
 
 /* FIPS 203 Compress_d, division-free (the KyberSlash fix).
@@ -3076,6 +3154,42 @@ uint32_t ama_kyber_compress_d_for_test(uint32_t x_normalized, unsigned d) {
 int16_t ama_kyber_montgomery_reduce_for_test(int32_t a) {
     return montgomery_reduce(a);
 }
+
+/* Test-only export of poly_normalize, the loop ByteEncode_12, Compress_d and
+ * the message decode run over a polynomial first; `..._is_sse2` says which
+ * form this build has.  tests/c/test_kyber_compress.c is the caller. */
+int ama_kyber_normalize_is_sse2_for_test(void) {
+#if defined(AMA_KYBER_NORMALIZE_SSE2)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void ama_kyber_normalize_for_test(int16_t out[256], const int16_t in[256]) {
+    poly a;
+    memcpy(a.coeffs, in, sizeof(a.coeffs));
+    poly_normalize(out, &a);
+}
+
+/* One polynomial through the unit's own encoders: ByteEncode_12
+ * (poly_tobytes) for bits == 12, Compress_d and ByteEncode_d (poly_compress)
+ * for the four ciphertext widths.  Returns the octets written, or 0 for a
+ * width ML-KEM does not use, with `out` untouched. */
+size_t ama_kyber_encode_for_test(uint8_t out[384], const int16_t in[256], int bits) {
+    poly a;
+    if (out == NULL || in == NULL ||
+        (bits != 12 && bits != 4 && bits != 5 && bits != 10 && bits != 11)) {
+        return 0;
+    }
+    memcpy(a.coeffs, in, sizeof(a.coeffs));
+    if (bits == 12) {
+        poly_tobytes(out, &a);
+    } else {
+        poly_compress(out, &a, bits);
+    }
+    return (size_t)(KYBER_N * (unsigned)bits / 8u);
+}
 #endif
 
 /**
@@ -3085,10 +3199,12 @@ int16_t ama_kyber_montgomery_reduce_for_test(int32_t a) {
 static void poly_tobytes(uint8_t* r, const poly* a) {
     unsigned int i;
     uint16_t t0, t1;
+    int16_t n[KYBER_N];
 
+    poly_normalize(n, a);
     for (i = 0; i < KYBER_N / 2; i++) {
-        t0 = (uint16_t)coeff_normalize(a->coeffs[2*i]);
-        t1 = (uint16_t)coeff_normalize(a->coeffs[2*i + 1]);
+        t0 = (uint16_t)n[2*i];
+        t1 = (uint16_t)n[2*i + 1];
 
         r[3*i + 0] = (uint8_t)(t0);
         r[3*i + 1] = (uint8_t)((t0 >> 8) | (t1 << 4));
@@ -3124,12 +3240,15 @@ static void poly_frombytes(poly* r, const uint8_t* a) {
 static void poly_compress(uint8_t* r, const poly* a, int bits) {
     unsigned int i, j;
     uint8_t t[8];
+    int16_t n[KYBER_N];
+
+    poly_normalize(n, a);
 
     if (bits == 4) {
         /* Compress to 4 bits per coefficient */
         for (i = 0; i < KYBER_N / 2; i++) {
             for (j = 0; j < 2; j++) {
-                int16_t coeff = coeff_normalize(a->coeffs[2*i + j]);
+                int16_t coeff = n[2*i + j];
                 t[j] = (uint8_t)(kyber_compress_d((uint32_t)(uint16_t)coeff, 4) & 0xF);
             }
             r[i] = (uint8_t)(t[0] | (t[1] << 4));
@@ -3138,7 +3257,7 @@ static void poly_compress(uint8_t* r, const poly* a, int bits) {
         /* Compress to 5 bits per coefficient */
         for (i = 0; i < KYBER_N / 8; i++) {
             for (j = 0; j < 8; j++) {
-                int16_t coeff = coeff_normalize(a->coeffs[8*i + j]);
+                int16_t coeff = n[8*i + j];
                 t[j] = (uint8_t)(kyber_compress_d((uint32_t)(uint16_t)coeff, 5) & 0x1F);
             }
             /* (uint8_t) narrowing is the packing itself: high bits of a
@@ -3155,7 +3274,7 @@ static void poly_compress(uint8_t* r, const poly* a, int bits) {
         for (i = 0; i < KYBER_N / 4; i++) {
             uint16_t d[4];
             for (j = 0; j < 4; j++) {
-                int16_t coeff = coeff_normalize(a->coeffs[4*i + j]);
+                int16_t coeff = n[4*i + j];
                 d[j] = (uint16_t)(kyber_compress_d((uint32_t)(uint16_t)coeff, 10) & 0x3FF);
             }
             r[5*i + 0] = (uint8_t)(d[0]);
@@ -3169,7 +3288,7 @@ static void poly_compress(uint8_t* r, const poly* a, int bits) {
         for (i = 0; i < KYBER_N / 8; i++) {
             uint16_t d[8];
             for (j = 0; j < 8; j++) {
-                int16_t coeff = coeff_normalize(a->coeffs[8*i + j]);
+                int16_t coeff = n[8*i + j];
                 d[j] = (uint16_t)(kyber_compress_d((uint32_t)(uint16_t)coeff, 11) & 0x7FF);
             }
             r[11*i + 0]  = (uint8_t)(d[0]);
