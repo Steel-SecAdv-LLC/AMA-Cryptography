@@ -1900,7 +1900,7 @@ jobs:
           -DAMA_BUILD_EXAMPLES=OFF \
           -DAMA_ENABLE_AVX512=ON \
           -DAMA_ENABLE_NATIVE_ARCH=ON
-        cmake --build build-harness --target ama_cryptography test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
+        cmake --build build-harness --target ama_cryptography_shared test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
         ./build-harness/bin/test_stack_wipe_coverage
         ./build-harness/bin/test_stack_scrub
 

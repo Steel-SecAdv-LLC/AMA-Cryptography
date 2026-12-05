@@ -208,6 +208,18 @@ def test_missing_from_oss_fuzz_is_reported(tmp_path: Path) -> None:
         " *   clang -fsanitize=address,fuzzer,undefined -O1 -g -I../include fuzz_a.c",
         " *   clang -g -fsanitize=signed-integer-overflow,fuzzer-no-link -c fuzz_a.c",
         " *         ../src/c/dispatch/ama_dispatch.c -o fuzz_a",
+        # The same argument vectors, quoted (second review of #434): a shell
+        # hands the compiler what the rows above do.
+        ' *   clang -fsanitize="address,fuzzer" fuzz_a.c -L../build/lib -lama_cryptography',
+        " *   clang -fsanitize='fuzzer,address' -O1 -g -I../include fuzz_a.c",
+        ' *   clang "-fsanitize=fuzzer" -O1 -g -I../include fuzz_a.c',
+        " *   clang '-fsanitize=address,fuzzer' -O1 -g -I../include fuzz_a.c",
+        ' *   clang -fsanitize=address,"fuzzer",undefined -O1 -g fuzz_a.c',
+        " *   clang -fsanitize=address,\\fuzzer -O1 -g -I../include fuzz_a.c",
+        # A list one of whose items is a variable.
+        " *   $CC -fsanitize=$SANITIZERS,fuzzer -O1 -g fuzz_a.c",
+        ' *   $CC -fsanitize="${SANITIZERS},fuzzer-no-link" -c fuzz_a.c',
+        ' *         "../src/c/ama_sha3.c" -o fuzz_a',
     ],
 )
 def test_a_hand_listed_compile_command_in_a_harness_is_reported(tmp_path: Path, line: str) -> None:
@@ -249,7 +261,12 @@ def test_a_sanitizer_list_without_libfuzzer_is_not_a_libfuzzer_command(tmp_path:
     body = source.read_text(encoding="utf-8")
     source.write_text(
         "/*\n * The sanitizer lanes build this with -fsanitize=address,undefined\n"
-        " * and -fsanitize=memory -DFUZZER_SEED=1; see fuzzer.md.\n */\n" + body,
+        " * and -fsanitize=memory -DFUZZER_SEED=1; see fuzzer.md.\n"
+        ' * Quoted, the same lists: -fsanitize="address,undefined" and\n'
+        " * '-fsanitize=memory' \"fuzzer.md\"; -fsanitize=$SANITIZERS alone.\n"
+        " * A list ends with its word: -fsanitize=address (see above),fuzzer\n"
+        " * builds are CMake's.  An item that only contains the name is not\n"
+        " * it: -fsanitize=address,not-a-fuzzer.\n */\n" + body,
         encoding="utf-8",
     )
     assert audit(root) == []

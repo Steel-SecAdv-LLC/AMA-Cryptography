@@ -29,6 +29,151 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### A build target that did not exist: what CI found in `94408c6`, and the gate that now reads it — 2026-12-05
+
+**How it was found.** CI on `94408c6`, the commit of the entry below. Two
+checks were red when this was written, the two legs of the job that entry
+was about: `Benchmark Regression Detection (aarch64)` (job 145771639598)
+and `(x86_64)` (job 145771639614). On AArch64 the configure of the harness
+step succeeded and printed what the entry below had arranged for it to
+print -- the runner drew the CPU gcc names (`Neoverse-N2`; "the driver
+resolves -march=native to
+-mcpu=neoverse-n2+crc+sve2-sm4+sve2-aes+sve2-sha3+norng+nossbs"; "PAC-RET
+signs each return address and authenticates it once") -- and then, on both
+legs, the build stopped: `gmake: *** No rule to make target
+'ama_cryptography'`.
+
+**The defect (High: a step that could not run, in the commit whose subject
+it was).** The entry below moved the shared library's build into the
+harness tree and wrote `--target ama_cryptography`. The target is
+`ama_cryptography_shared`. The step was never executed before it was
+pushed: the tree was validated by `ctest`, by `pytest` and by the cross
+build, none of which runs a workflow step, and a test added in the same
+commit asserted that the job configures one tree and requires the benchmark
+option, not that its build command names something buildable. The step now
+names the target.
+
+*The job, replayed before this push.* Because the step stopped the job,
+nothing after it had run in CI either, and the benchmark command the entry
+below changed had never executed anywhere but in unit tests. So the job's
+five `run:` steps were extracted from the YAML (not retyped) and run in
+order in a fresh clone with its own virtual environment and no `./build`
+tree, as a runner has it (gcc 13.3, x86-64, Unix Makefiles): the harness
+step built its three targets and both stack tests passed all 130 entry
+points; the install built setup.py's library; the benchmark, with
+`--require-build-option AMA_ENABLE_NATIVE_ARCH=OFF`, measured twenty
+benchmarks and exited 0, its record naming `build/python-cmake` by digest;
+and the same command requiring `=ON` refused before the first figure with
+exit 2 and wrote no result file. That is one host, not the runners: the
+lane's own run is the measurement, and is not claimed here.
+
+**The gate (INVARIANT-25, seventh class).** Section 10: a defect that
+reaches CI is also the gate's. `tools/check_workflow_commands.py` already
+decides what "only fails when the workflow runs", and a build target is
+such a thing. `check_cmake_build_targets` reads the tree's declared targets
+from its CMake files -- a small reader of CMake's own syntax (comments,
+quoted and bracket arguments, nested parentheses), the three declaring
+commands, every macro or function that passes its own parameter on as the
+name, and `foreach` over literal items or a list a `set` spells out -- and
+holds every `cmake --build ... --target` name in every workflow to them.
+`${{ matrix.x }}` is resolved through the job's matrix. A name that cannot
+be read, a declaration that cannot be read, and a `--target` with no name
+are findings: nothing passes by being unreadable. On `94408c6`'s workflow
+it reports the step, and names `ama_cryptography_shared`,
+`ama_cryptography_static` and `ama_cryptography_test` as what was meant.
+Measured on this tree: 142 targets declared, none unreadable; the workflows
+name 52, 18 written out and 34 through the two fuzzing matrices; all
+declared. (The same sentence in `INVARIANTS.md` first read "142 targets
+declared": the derived-figure refresh took a count of targets in a
+paragraph that mentions fuzzing for the fuzz-harness count and rewrote it
+to 17, and `tests/test_documented_counts_gate.py` failed on a fuzz family
+of 14 claims against its floor of 13. The sentence there now says "142
+names".)
+
+*The reader is not tested only against itself.* One row configures this
+tree and asks CMake's File API which targets exist: 122 under the default
+options, every one of them in the set read from the files. The 20 the
+files declare beyond those are the fuzz targets and targets of other
+platforms and options, which is the union the docstring says it is.
+
+*Limit, stated.* That union is over every option, so a target that exists
+only under an option a job does not enable is not caught here;
+`check_cmake_gated_binaries` holds that for the binaries a job runs. The
+four generator-defined names accepted (`all`, `clean`, `install`, `test`)
+were read from `--target help` under Ninja and Unix Makefiles; no Visual
+Studio spelling is accepted because none was measured.
+
+**Mutation evidence** (section 6.2; 63 new test cases in
+`tests/test_workflow_command_checks.py`, the module 529 in all). Twenty
+single-point mutations of the check, each run against the module:
+
+| Mutation | Tests failing |
+|---|---|
+| an undeclared name passes | 14 |
+| the check is not in the sweep | 1 |
+| a redirection after the names is read as a name | 2 |
+| the short option `-t` is not read | 1 |
+| only the first name after `--target` is judged | 5 |
+| an unreadable name passes | 8 |
+| a matrix name resolves to nothing | 4 |
+| macros that declare targets are not followed | 19 |
+| comments in CMake files are read as code | 11 |
+| `foreach` is not expanded | 10 |
+| a `--target` with no name passes | 1 |
+| `add_subdirectory` is not followed | 20 |
+| any command with `--build` is taken for a CMake build | 1 |
+| a quoted string is read as code | 4 |
+| every `CMakeLists.txt` under the root is read, added or not | 1 |
+| an unreadable declaration is dropped without a word | 2 |
+| a fifth name in the generator-defined set | 1 |
+| the counter does not count | 14 |
+| a configure carrying `--target` is judged as a build | 1 |
+| a `set()` keeps `CACHE` and `PARENT_SCOPE` as values | 1 |
+
+All twenty are caught; every row is a PIN. The nineteenth survived the
+first run: a step with no `--build` anywhere is not tokenized at all, so
+the configure row passed with or without the per-command test (section
+6.3). The row that holds it is a configure beside a build in one step.
+
+**The review of `94408c6` (Copilot), two findings, both reproduced before
+they were changed.**
+
+- *A quoted sanitizer list was not seen (Medium: a gate that could not
+  detect what it claims, in a shape a shell treats as the same command).*
+  `tools/check_fuzz_target_registration.py` refuses a compile command kept
+  by hand in a harness's header, and recognised
+  `-fsanitize=address,fuzzer` by a list of word-character items. Written
+  `-fsanitize="address,fuzzer"`, or with any item quoted, or with an item
+  that is a variable (`$SANITIZERS,fuzzer`), the same argument vector
+  passed. The line is now read as a shell reads it: the two quotes and the
+  backslash are taken out first, and an item is whatever stands between two
+  commas of one word. Nine rows added, six of which fail on the gate as it
+  was; the other three (a quote around the whole option, a quoted source
+  path) matched before and are SMOKE for this change. Three negative rows
+  hold the other side: a quoted list without libFuzzer, a list that ends at
+  white space before prose that goes on to say "fuzzer", and an item that
+  only contains the name. Eight mutations, all caught (quoting not
+  removed, 3 tests; word-character items only, 2; white space allowed in an
+  item, 1; only double quotes removed, 2; only single, 2; the backslash
+  kept, 1; "fuzzer" anywhere after the option, 1; anywhere in the word, 1
+  -- that last one survived until the third negative row was written). No
+  harness in the tree carries such a command, before or after.
+- *A test asked for `cc` and ran `gcc` (Low: a test's own prerequisite).*
+  `tests/test_makefile_targets.py` builds `tools/constant_time/Makefile`,
+  which assigns `CC = gcc`; the test skipped unless `cc` was installed. On
+  a Linux host whose `cc` is clang and which has no gcc it would have run
+  and failed on a missing compiler. It now reads the name from the
+  Makefile's own assignment, a row requires that name to be one word, and a
+  row reports every tool present but that one and requires the build to
+  skip, naming it. With the old prerequisite, and with none, that row fails
+  on Linux (PIN there; on other platforms the platform test skips first and
+  it is SMOKE).
+
+**What CI's run of `94408c6` measured.** On the named CPU the correction of
+the entry below did not fire, as designed: the driver's answer is an Armv9
+CPU name and the probe read one authentication. What the driver answers on
+the unnamed CPU is still not measured; that entry's "Not measured" stands.
+
 ### What CI found in the carry change: a return address authenticated twice on a CPU gcc does not name, and a benchmark that did not measure the library its lane built — 2026-12-05
 
 **How it was found.** CI on `2b8b1f7`, the commit of the entry below. One
@@ -154,7 +299,9 @@ amended in place.
 
 What is changed. The unused build is gone; the shared library it linked is
 built in the harness tree, whose tests run, so no configuration lost its
-compile. `benchmarks/benchmark_runner.py --require-build-option NAME=VALUE`
+compile. (Corrected per section 6.6, same date: in the commit that carried
+this entry, `94408c6`, the harness step named that library by a target that
+does not exist, and built nothing; the entry above.) `benchmarks/benchmark_runner.py --require-build-option NAME=VALUE`
 refuses, before the first figure, to measure a library whose recorded CMake
 configuration (the tree holding the loaded object's digest) does not carry
 that option, or has no recorded configuration at all; the job passes
