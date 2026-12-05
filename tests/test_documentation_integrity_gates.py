@@ -228,9 +228,53 @@ def _logical_lines(text: str) -> list[str]:
     return joined
 
 
-#: Tokens that end a simple command in the shell (`shlex.split` keeps them
-#: whole when, as in every workflow here, they are space-separated).
-_SHELL_CONTROL_OPERATORS = frozenset({"||", "&&", ";", "|", "&"})
+#: Stretches of a shell line in which ``;``, ``|`` and ``&`` are not control
+#: operators: quoted text, an escaped character, a GitHub expression, and the
+#: ``&`` or ``|`` that belongs to a redirection (``2>&1``, ``<&3``, ``>|f``,
+#: ``&>f``).
+_SHELL_INERT = re.compile(
+    r"'[^']*'"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|`(?:\\.|[^`\\])*`"
+    r"|\\."
+    r"|\$\{\{.*?\}\}"
+    r"|[<>]+[&|]"
+    r"|&>"
+)
+
+
+def _first_simple_command(line: str) -> str:
+    """``line`` up to the first shell control operator that is one.
+
+    ``||``, ``&&``, ``;``, ``|`` and ``&`` end a simple command only where the
+    shell reads them as operators, and that is decided by the quoting, which
+    :func:`shlex.split` throws away.  Until 2026-12-05 the cut was made after
+    splitting, on any token equal to an operator, so ``--cc "|"
+    --not-a-real-flag`` was read as ending at ``--cc`` and the flag behind it
+    was never shown to the parser.  The same reading missed an operator with
+    no spaces round it (``gate --static||true`` is one token), and cut a
+    GitHub expression in two (``${{ a || b }}``).
+
+    Not operators here: everything :data:`_SHELL_INERT` matches, and the
+    inside of ``$( )``, ``<( )`` and ``>( )``.
+    """
+    depth = 0
+    index = 0
+    while index < len(line):
+        inert = _SHELL_INERT.match(line, index)
+        if inert:
+            index = inert.end()
+            continue
+        char = line[index]
+        if line.startswith(("$(", "<(", ">("), index):
+            depth += 1
+            index += 1  # past the "(", which the next branch would count again
+        elif depth:
+            depth += (char == "(") - (char == ")")
+        elif char in ";|&":
+            return line[:index]
+        index += 1
+    return line
 
 
 def _gate_argv(line: str) -> Optional[list[str]]:
@@ -245,18 +289,16 @@ def _gate_argv(line: str) -> Optional[list[str]]:
     line = line.lstrip("-").strip()
     if not _GATE_INVOCATION.match(line):
         return None
+    # The command ends at the first shell control operator.  A step that runs
+    # every target and records failures (`gate --target "$t" || failed=...`)
+    # is one gate invocation followed by an assignment, not one long argv.
+    # The cut is made on the line as written, before the quoting is gone.
     try:
-        argv = shlex.split(line)
+        argv = shlex.split(_first_simple_command(line))
     except ValueError:
         return None  # unbalanced quoting from a YAML fragment
     while argv and "=" in argv[0] and not argv[0].startswith("-"):
         argv = argv[1:]  # strip leading VAR=value assignments
-    # The command ends at the first shell control operator.  A step that runs
-    # every target and records failures (`gate --target "$t" || failed=...`)
-    # is one gate invocation followed by an assignment, not one long argv.
-    for index, part in enumerate(argv):
-        if part in _SHELL_CONTROL_OPERATORS:
-            return argv[:index]
     return argv
 
 
@@ -3083,6 +3125,68 @@ class TestTheWorkflowInvokesTheseGatesCorrectly:
             "tools/check_ct_operand.py",
             "--static",
         ]
+        # An operator needs no spaces round it to be one.
+        for op in ("||", "&&", ";", "|", "&"):
+            assert _gate_argv(f"python tools/check_ct_operand.py --static{op}true") == [
+                "python",
+                "tools/check_ct_operand.py",
+                "--static",
+            ], op
+
+    @pytest.mark.parametrize(
+        ("written", "argument"),
+        [
+            ('"|"', "|"),
+            ("'||'", "||"),
+            ('"a && b"', "a && b"),
+            ("\\;", ";"),
+            ("\\|", "|"),
+            ('"x\\"|y"', 'x"|y'),
+            ('"$(ls build | head -1)"', "$(ls build | head -1)"),
+            ("$(ls build | head -1)", None),
+            ("`ls build | head -1`", None),
+            ("${{ matrix.cc || 'gcc' }}", None),
+        ],
+    )
+    def test_an_operator_that_is_an_argument_does_not_end_the_command(
+        self, written: str, argument: Optional[str]
+    ) -> None:
+        """The cut used to be made after ``shlex.split`` had dropped the
+        quoting, on any token equal to an operator: ``--cc "|"`` ended the
+        command, and the flag after it was never shown to the gate's parser.
+        Each row is an argument the shell passes whole; the flag behind it
+        must still be in the argv.  (``None``: the row is unquoted shell
+        syntax, several tokens after splitting; only the flag is asserted.)"""
+        argv = _gate_argv(
+            f"python tools/check_ct_operand.py --cc {written} --not-a-real-flag || true"
+        )
+        assert argv is not None
+        assert argv[-1] == "--not-a-real-flag", argv
+        assert "true" not in argv, argv
+        if argument is not None:
+            assert argv == [
+                "python",
+                "tools/check_ct_operand.py",
+                "--cc",
+                argument,
+                "--not-a-real-flag",
+            ]
+
+    @pytest.mark.parametrize("redirect", ["2>&1", ">&2", "&>log", ">|log", "<&3"])
+    def test_a_redirection_does_not_end_the_command(self, redirect: str) -> None:
+        argv = _gate_argv(f"python tools/check_ct_operand.py {redirect} --not-a-real-flag")
+        assert argv is not None and argv[-1] == "--not-a-real-flag", argv
+
+    def test_a_flag_behind_a_quoted_operator_reaches_the_parser(self) -> None:
+        """The whole path, on the line the defect was reported with: the gate's
+        own parser must be shown ``--not-a-real-flag`` and refuse it."""
+        argv = _gate_argv(
+            'python tools/check_ct_operand.py --lib build/lib.so --cc "|" --not-a-real-flag'
+        )
+        assert argv is not None
+        module = _load(REPO_ROOT / argv[1])
+        rejection = _flag_rejection(module, argv[2:])
+        assert rejection is not None and "--not-a-real-flag" in rejection, rejection
 
     def test_every_gate_invocation_uses_flags_its_parser_declares(self) -> None:
         """Every ``--flag`` in a workflow line must exist on that gate's parser.

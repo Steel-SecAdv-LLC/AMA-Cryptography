@@ -55,7 +55,7 @@ LTCG), `tests/c/test_stack_wipe_coverage.c`: 13 of 13 verdicts failed.
   cl.exe put the word in the home area and kept the padding: sixteen
   unwritten bytes.
 
-None of this was reachable from another lane: MinGW shares the calling
+No other lane could have shown any of this: MinGW shares the calling
 convention and none of the layout.
 
 **Fixed at source.**  On cl.exe x64 the wipe is assembly,
@@ -93,12 +93,44 @@ and the build's selection of it to the header's (five mutations, each
 failing).  The cl.exe lane also reads the DLL's export table back against
 the declared ABI.
 
-**Not established by this entry.**  The assembly had been run only as
-llvm-ml assembles it, on a MinGW build under Wine, when this was written;
-what cl.exe and ml64 make of it, and what the entry points leave on that
-build (`test_stack_scrub`, which has never produced a verdict there), are
-the lane's to report.  MSVC for ARM64, 32-bit x86 and unoptimised builds
-still takes the C form that failed here and is measured by nothing.
+**Measured on cl.exe after the fix.**  Run 47460031352, job 145483207398,
+same runner and compiler, head `333d09b`.  ml64 assembled the file as
+written.  `test_stack_wipe_coverage`: every depth `wrote depth+8, 0
+unwritten, its own to 8 down`, `ama_secure_stack_wipe()` 4,104 of 4,096,
+the home area zero, the kept registers back for all twelve routines.
+`test_stack_wipe_guard`: `code c00000fd, 15728 bytes above the stack's
+lowest, called with 97696 left`.  The DLL exports the 199 names the header
+declares, `ama_secure_stack_wipe` among them.
+
+**The entry points, measured on that build for the first time (a second
+finding, Critical, INVARIANT-6).**  `test_stack_scrub` had never produced a
+verdict on a cl.exe library.  Of its 131 rows 130 passed: every wrapped
+entry point clears its depth and leaves nothing that varies with its
+input, at the depths measured on Linux.  One failed:
+`ama_aes_sbox_consttime`, which takes a secret byte by value and is not
+wrapped, kept a 96-byte frame and left eighteen bytes of it differing with
+the input.  cl.exe vectorises the 256-entry scan, the Windows convention
+gives a function six vector registers of its own, and the compiler spilled
+the broadcast of the input byte to its frame.  Reproduced outside CI on
+the vendor's compiler (19.latest, `/O2`: the same 96-byte frame, the same
+spill).  The library's own callers were not exposed, because the key
+schedule that calls it clears 2,048 bytes below itself and its row passed;
+a direct caller of the exported function was.
+
+Fixed at source: the scan is not vectorised on cl.exe (`#pragma
+loop(no_vector)`, that compiler's own directive, in
+`src/c/ama_aes_bitsliced.c`).  The scalar scan needs five values, keeps
+them in registers and stores nothing of the input (read from the
+compiler's output for 19.29, 19.44, 19.51 and the current release).  The
+cost, read from the same output and not timed: 14 instructions per table
+entry where the vectorised loop took 62 per eight, in this function, on
+this compiler, which reaches it only from the table-scan key schedule (the
+AES-NI path has its own).  No other compiler's output changes.  The row
+that failed is what holds it (PIN: red without the directive, in the run
+above).
+
+**Still measured by nothing.**  MSVC for ARM64, 32-bit x86, clang in MSVC
+mode and unoptimised builds takes the C form that failed here.
 
 **Also.**  `tools/check_headers.py` selected no `.asm` file: two tracked
 MASM sources, one under `src/c`, carried a licence header only because
@@ -107,6 +139,14 @@ their author wrote one.  It holds them now (`;` style; PIN, two mutations).
 The assembly is an object library of its own in `CMakeLists.txt`, so the
 assembler is handed none of the C targets' definitions, one of which is a
 quoted string.
+
+Both benchmark baselines acknowledge the new file, which the first push of
+this entry did not (the guard needs the calibration commit, a shallow
+checkout skips it, and CI said so on five lanes).  The acknowledgement is a
+measurement: the Linux x86-64 Release library built before this pass and
+after it is the same file, byte for byte (gcc 13.3.0, SHA-256
+`555180ae…f2ee2c`), and the AArch64 disassembly of the three C files it
+edited is unchanged.
 
 **An intermittent test, made deterministic (section 5).**
 `tests/test_reference_integrity_gate.py::TestTheScanIsLinear` failed two of
@@ -121,6 +161,58 @@ the best of three attempts: 0 of 15 under the same load.  A control was
 added, because a timing test nothing fails is a SMOKE test: a deliberately
 quadratic scan must be refused by the same estimator (it spans about 19x),
 and a ceiling raised far enough to admit it (80) fails the control (PIN).
+
+### DIT can be set on Apple arm64, and three statements that claimed more than was true — 2026-12-05
+
+Review findings on this pull request, each checked against the tree before
+it was acted on.
+
+**`ama_ct_hw_mode_enable()` did nothing on Apple arm64 (High: a contract
+the implementation did not meet, INVARIANT-37).**  `include/ama_dispatch.h`
+said the call sets PSTATE.DIT "where FEAT_DIT is implemented", and
+`docs/constant-time-testing.md` tells every AArch64 deployment to call it
+on each thread and check for ENABLED.  The implementation had a probe for
+Linux only (HWCAP_DIT).  The macOS arm64 build, the one AArch64 platform a
+wheel is made for besides Linux, answered UNKNOWN to everything and wrote
+nothing, on cores that all implement the feature.  The mechanism was
+missing, so it was built rather than the sentence narrowed: the Apple
+build asks the system (`hw.optional.arm.FEAT_DIT`, the name Apple
+documents) and then runs the code Linux runs.  A system that does not know
+the name has not said the control is absent: the answer is UNKNOWN and the
+register is neither read nor written.  Windows on Arm still has no probe,
+and the header, `INVARIANTS.md` and the deployment requirement now say so
+and say what UNKNOWN obliges the caller to do.
+
+What holds it.  `tests/c/test_ct_hw_mode.c` asks the system itself and
+reads the register itself on Apple as on Linux.  The Apple branch was run
+under QEMU on AArch64 Linux with a stand-in for the one Apple call, on a
+core with FEAT_DIT and one without, for each of the three answers, and
+five planted defects each fail it (PIN, on that stand-in): unknown
+answered as absent; unknown not handled; enable writing when unknown (an
+illegal instruction on the core without the feature, and undetected on the
+core with it, where the test must not read the register); enable writing
+nothing; a wrong name in the library.  A wrong name in the library and the
+test alike would be UNKNOWN twice and pass, so the macOS arm64 jobs
+require the test's ENABLED line.  Not established until those jobs have
+run: that the hosted runner's virtual machine reports the feature.
+
+**A gate that read a quoted `|` as the end of a command (High: a gate that
+could not detect what it claims).**
+`tests/test_documentation_integrity_gates.py` holds every workflow line
+that runs a `tools/check_*.py` gate to flags that gate's parser declares.
+It cut the command at the first shell operator after `shlex.split` had
+dropped the quoting, so `--cc "|" --not-a-real-flag` ended at `--cc` and
+the flag was never shown to the parser.  The same cut missed an operator
+written without spaces and split a GitHub expression holding `||`.  The
+cut is now made on the line as written: quotes, escapes, `$( )`,
+backquotes, `${{ }}` and redirections are read as the shell reads them.
+Seventeen cases; five planted defects each fail (PIN).  No workflow line
+in the tree was being misread.
+
+**`wiki/Security-Model.md` said a library MSVC builds "takes the same code
+and is not measured" (Low).**  Neither half is true of x64 since the entry
+above; the sentence now says which MSVC builds are measured and which are
+not.
 
 ### Two gates that passed with their property gone (issues #440, #442) — 2026-12-04
 

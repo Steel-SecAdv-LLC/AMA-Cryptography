@@ -153,6 +153,23 @@ jobs:
         # job log.
         run: cd build && ctest --output-on-failure --verbose
 
+      - name: DIT is set on Apple Silicon (ama_ct_hw_mode_enable)
+        # The test passes on any answer the library gives truthfully, and
+        # on an Apple system that includes UNKNOWN, which is what a
+        # misspelt feature name would produce in the library and in the
+        # test alike.  Every Apple Silicon Mac implements FEAT_DIT, so on
+        # this runner the only acceptable outcome is the bit set and
+        # ENABLED reported, and a run that reached neither line fails here
+        # (INVARIANT-47).
+        if: matrix.os == 'macos-latest'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          ./build/bin/test_ct_hw_mode | tee "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF 'probe: hw.optional.arm.FEAT_DIT answered (1)' "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF '[ OK ] enable() leaves DIT bit 24 set in PSTATE' "$RUNNER_TEMP/ct_hw_mode.txt"
+          grep -qF '[ OK ] enable() reports ENABLED' "$RUNNER_TEMP/ct_hw_mode.txt"
+
   # ---------------------------------------------------------------------
   # AMA_USE_NATIVE_PQC=OFF configuration guard
   # ---------------------------------------------------------------------
@@ -364,7 +381,10 @@ jobs:
   # It is assembly now (src/c/ama_stack_wipe_win64.asm, which has the
   # figures), and this job is what holds that file to its three properties,
   # to the registers it must keep, and to a fault on the guard page when the
-  # stack is too small.
+  # stack is too small.  The run after that was the first in which
+  # test_stack_scrub produced a verdict on a cl.exe library: 130 of 131
+  # entry points clean, and ama_aes_sbox_consttime leaving its input in a
+  # frame the vectoriser made (src/c/ama_aes_bitsliced.c has the fix).
   #
   # The runner is the image release.yml builds the Windows wheels on, and
   # the configuration is the one setup.py asks for: Release, x64, native PQC

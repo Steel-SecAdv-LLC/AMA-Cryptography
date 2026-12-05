@@ -105,11 +105,29 @@ static inline uint8_t ct_eq(uint8_t a, uint8_t b) {
  * Scans all 256 entries of the S-box table using constant-time
  * equality checks. Every entry is read regardless of input value.
  *
+ * A LEAF THAT KEEPS NO FRAME, ON EVERY COMPILER.  This function takes its
+ * secret by value, returns a secret by value, and is not wrapped in a stack
+ * wipe (tests/c/test_stack_scrub.c says why), so whatever it stores stays.
+ * cl.exe vectorises the scan, and the Windows x64 convention leaves a
+ * function six vector registers of its own: it kept a 96-byte frame and
+ * spilled the broadcast of `x` into it.  Measured 2026-12-05, the first
+ * time the entry points were measured on a library cl.exe built (19.52,
+ * /O2 with LTCG): eighteen bytes of that frame differed with the input.
+ * Told not to vectorise, the same compiler keeps the five values the scan
+ * needs in registers and stores nothing of the input (read from its output
+ * for 19.29, 19.44, 19.51 and the current release; the lane that measured
+ * the defect holds it).  The directive is cl.exe's own and changes no other
+ * compiler's output: gcc and clang vectorise the scan without spilling it
+ * and their rows were already clean.
+ *
  * @param x Input byte
  * @return S-box output byte
  */
 uint8_t ama_aes_sbox_consttime(uint8_t x) {
     uint8_t result = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
     for (int i = 0; i < 256; i++) {
         uint8_t mask = ct_eq(x, (uint8_t)i);
         result |= mask & ct_sbox[i];

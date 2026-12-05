@@ -63,8 +63,15 @@
  * THE LEAF HELPERS IN AN UNOPTIMISED BUILD.  ama_consttime_memcmp, _copy,
  * _swap and _lookup, ama_secure_memzero and ama_aes_sbox_consttime make no
  * call and are not wrapped: wrapped, every call of a helper this small would
- * pay for a stack wipe.  Optimised, they keep no frame at all, and their rows
- * hold them to that.  Unoptimised, a compiler gives every parameter and every
+ * pay for a stack wipe.  Optimised, they store nothing of their input, and
+ * their rows hold them to that.  (This said "they keep no frame at all"
+ * until 2026-12-05.  The S-box keeps one wherever its scan is vectorised
+ * under the Windows convention: 168 bytes of saved vector registers from
+ * MinGW gcc, which is the caller's and the same twice, and 96 from cl.exe
+ * 19.52 with the broadcast of the input spilled into it, eighteen bytes
+ * that differed, on the first run of this file on that compiler.  The
+ * function no longer lets cl.exe vectorise it; src/c/ama_aes_bitsliced.c.)
+ * Unoptimised, a compiler gives every parameter and every
  * named local a slot in the function's own frame, three of the six take
  * their secret by value (the swap condition, the lookup index, the S-box
  * input), and a wrapper would home the same argument in its own frame.

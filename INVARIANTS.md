@@ -815,8 +815,9 @@ the wiring; each class was shown to fail by a planted defect.
 **Limit, stated.** The vendor lists hold only in the vendor's timing mode
 (Intel DOITM, Arm PSTATE.DIT). The library reports that mode
 (`ama_ct_hw_mode_status`, `tests/c/test_ct_hw_mode.c`) and can set
-PSTATE.DIT for the calling thread; it cannot set or read DOITM, which needs
-privilege. SVE2 is not analysed (Valgrind implements no SVE), and the gate
+PSTATE.DIT for the calling thread on Linux and on Apple arm64, where the
+system reports the feature to user code, and not on Windows on Arm; it
+cannot set or read DOITM, which needs privilege. SVE2 is not analysed (Valgrind implements no SVE), and the gate
 says nothing about power, electromagnetic, acoustic, fault, speculative or
 frequency-scaling channels.
 

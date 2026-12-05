@@ -536,9 +536,16 @@ AMA_API int ama_dispatch_table_is_sealed(void);
  *                                  Intel part with IA32_ARCH_CAPABILITIES,
  *                                  or a platform with no probe here.
  *
- * ama_ct_hw_mode_enable() sets PSTATE.DIT for the calling thread where
- * FEAT_DIT is implemented and returns the resulting status.  Everywhere else
- * it changes nothing and returns the same value as ama_ct_hw_mode_status().
+ * ama_ct_hw_mode_enable() sets PSTATE.DIT for the calling thread and returns
+ * the resulting status where the system reports FEAT_DIT to user code: Linux
+ * on AArch64 (HWCAP_DIT) and Apple platforms on arm64
+ * (hw.optional.arm.FEAT_DIT).  Everywhere else it changes nothing and
+ * returns the same value as ama_ct_hw_mode_status(), and that includes an
+ * AArch64 core that implements FEAT_DIT under a system with no probe here
+ * (Windows on Arm, a C library without HWCAP_DIT, an Apple system that does
+ * not know the name): the answer there is UNKNOWN, the bit is not written,
+ * and a caller that needs the mode sets it by its own means.  Only ENABLED
+ * means the mode is in force.
  * The library never sets the mode on its own: DIT is caller-visible thread
  * state, and changing it behind the caller's back is not this library's
  * decision.  The deployment requirement is in docs/constant-time-testing.md.

@@ -499,7 +499,10 @@ assumption it recorded held. The first run on a cl.exe library failed all
 thirteen verdicts of `tests/c/test_stack_wipe_coverage.c`: the wipe left a
 return address 72 bytes under every depth and sixteen bytes at the top that
 nothing wrote. On that compiler the wipe is now assembly
-(`src/c/ama_stack_wipe_win64.asm`; CHANGELOG, 2026-12-05). What is still
+(`src/c/ama_stack_wipe_win64.asm`; CHANGELOG, 2026-12-05). The first run of
+`tests/c/test_stack_scrub.c` there passed 130 of 131 entry points and found
+the 131st, `ama_aes_sbox_consttime`, leaving its input in a frame the
+vectoriser made; the scan is no longer vectorised on cl.exe. What is still
 measured by nothing is every other MSVC target: ARM64, 32-bit x86, clang in
 MSVC mode and an unoptimised build with run-time checks take the C form that
 failed on x64, the tests skip or do not build there, and no wheel is made
