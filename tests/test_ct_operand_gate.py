@@ -1548,6 +1548,32 @@ def _clang_and_generator() -> tuple[str, str, str]:
     return cmake, clang, generator
 
 
+def _configure_with(
+    common: list[str], build: Path, compiler: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*common, "-B", str(build), f"-DCMAKE_C_COMPILER={compiler}"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
+
+def _compiler_identification(done: subprocess.CompletedProcess[str]) -> str:
+    """What CMake took the compiler for: Clang, AppleClang, GNU."""
+    found = re.search(r"The C compiler identification is (\S+)", done.stdout)
+    assert found, done.stdout[-3000:] + done.stderr[-3000:]
+    return found.group(1)
+
+
+def _assert_refused_as(done: subprocess.CompletedProcess[str], identification: str) -> None:
+    """Refused at configure time, with the reason and the compiler it is."""
+    assert done.returncode != 0, f"{identification} was accepted for the adversarial build"
+    said = " ".join(done.stderr.split())
+    assert "AMA_CT_ADVERSARIAL_CODEGEN needs clang" in said, said[-2000:]
+    assert f"identifies as {identification}" in said, said[-2000:]
+
+
 @pytest.mark.skipif(
     platform.machine().lower() not in {"x86_64", "amd64", "aarch64", "arm64"},
     reason="the adversarial build is defined for x86-64 and AArch64",
@@ -1557,7 +1583,14 @@ def test_the_adversarial_flags_reach_the_compiler_after_the_optimisation_level(
 ) -> None:
     """Configured, not read: every flag is on the command line of every
     library source, and after the last -O option on it.  And a compiler that is not
-    clang is refused with the reason, at configure time."""
+    clang is refused with the reason, at configure time.
+
+    Which of the two ``clang`` on the path gets is CMake's to say, not this
+    test's: on macOS it is Apple's, CMake identifies it as AppleClang, and the
+    option refuses it as it refuses gcc (CMakeLists.txt says why).  Until
+    2026-12-05 this assumed upstream clang and failed on the first macOS job
+    that ran it.
+    """
     cmake, clang, generator = _clang_and_generator()
     build = tmp_path / "adversarial"
     common = [
@@ -1573,36 +1606,33 @@ def test_the_adversarial_flags_reach_the_compiler_after_the_optimisation_level(
         "-DAMA_CT_ADVERSARIAL_CODEGEN=ON",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    done = subprocess.run(
-        [*common, "-B", str(build), f"-DCMAKE_C_COMPILER={clang}"],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
-    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
-    rows = [c["command"] for c in commands if "/src/c/" in c["file"].replace("\\", "/")]
-    assert len(rows) > 50, f"only {len(rows)} compile commands for the library's sources"
-    machine = platform.machine().lower()
-    flags = next(f for p, f in _ADVERSARIAL_FLAGS.items() if machine in p.lower().split("|"))
-    for command in rows:
-        words = command.split()
-        last_level = max(i for i, w in enumerate(words) if re.fullmatch(r"-O[0-3sgz]|-Ofast", w))
-        for flag in flags:
-            assert flag in words, f"{flag} is not on the command line"
-            assert words.index(flag) > last_level, f"{flag} precedes {words[last_level]}"
+    done = _configure_with(common, build, clang)
+    identification = _compiler_identification(done)
+    if identification == "Clang":
+        assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+        commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+        rows = [c["command"] for c in commands if "/src/c/" in c["file"].replace("\\", "/")]
+        assert len(rows) > 50, f"only {len(rows)} compile commands for the library's sources"
+        machine = platform.machine().lower()
+        flags = next(f for p, f in _ADVERSARIAL_FLAGS.items() if machine in p.lower().split("|"))
+        for command in rows:
+            words = command.split()
+            last_level = max(
+                i for i, w in enumerate(words) if re.fullmatch(r"-O[0-3sgz]|-Ofast", w)
+            )
+            for flag in flags:
+                assert flag in words, f"{flag} is not on the command line"
+                assert words.index(flag) > last_level, f"{flag} precedes {words[last_level]}"
+    else:
+        _assert_refused_as(done, identification)
 
     gcc = shutil.which("gcc")
     if gcc is None:
         pytest.skip("gcc is required to show the option refuses it")
-    refused = subprocess.run(
-        [*common, "-B", str(tmp_path / "refused"), f"-DCMAKE_C_COMPILER={gcc}"],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert refused.returncode != 0
-    assert "AMA_CT_ADVERSARIAL_CODEGEN needs clang" in refused.stderr
+    refused = _configure_with(common, tmp_path / "refused", gcc)
+    identification = _compiler_identification(refused)
+    assert identification != "Clang", f"`gcc` on this host is upstream clang ({gcc})"
+    _assert_refused_as(refused, identification)
 
 
 def test_the_gate_also_measures_the_shipped_shared_object() -> None:

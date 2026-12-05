@@ -204,6 +204,9 @@ def test_missing_from_oss_fuzz_is_reported(tmp_path: Path) -> None:
     [
         " *         fuzz_a.c ../src/c/ama_sha3.c ../src/c/ama_consttime.c \\",
         " *   clang -fsanitize=fuzzer,address -O1 -g -I../include fuzz_a.c",
+        " *   clang -fsanitize=address,fuzzer -O1 -g -I../include fuzz_a.c",
+        " *   clang -fsanitize=address,fuzzer,undefined -O1 -g -I../include fuzz_a.c",
+        " *   clang -g -fsanitize=signed-integer-overflow,fuzzer-no-link -c fuzz_a.c",
         " *         ../src/c/dispatch/ama_dispatch.c -o fuzz_a",
     ],
 )
@@ -227,6 +230,29 @@ def test_a_hand_listed_compile_command_in_a_harness_is_reported(tmp_path: Path, 
     assert len(failures) == 1, failures
     assert failures[0].startswith("fuzz/fuzz_a.c: 1 line(s) of a hand-kept compile command")
     assert "--target fuzz_a`" in failures[0]
+
+
+def test_a_sanitizer_list_without_libfuzzer_is_not_a_libfuzzer_command(tmp_path: Path) -> None:
+    """``fuzzer`` is found anywhere in the list, and only there.
+
+    The other half of the rows above: a list that does not name it, and a
+    later option that does, are not the invocation the rule is about.
+    """
+    root = _tree(
+        tmp_path,
+        harnesses=["fuzz_a"],
+        cmake=["fuzz_a"],
+        workflow=["fuzz_a"],
+        ossfuzz=["fuzz_a"],
+    )
+    source = root / "fuzz" / "fuzz_a.c"
+    body = source.read_text(encoding="utf-8")
+    source.write_text(
+        "/*\n * The sanitizer lanes build this with -fsanitize=address,undefined\n"
+        " * and -fsanitize=memory -DFUZZER_SEED=1; see fuzzer.md.\n */\n" + body,
+        encoding="utf-8",
+    )
+    assert audit(root) == []
 
 
 def test_prose_naming_a_library_source_is_not_a_compile_command(tmp_path: Path) -> None:

@@ -289,10 +289,20 @@ adversarial build"):
   `src/c/ama_sha3.c` are compiled with the vectoriser off, and the `hkdf`
   taint driver gives a multi-block secret to every public hash and XOF.
 
+- The AArch64 clang archive's first run under the gate failed three targets
+  on a secret carry that clang keeps across the two passes of a Montgomery
+  product by moving NZCV to a general register and back (`MRS`/`MSR`,
+  neither on Arm's DIT list), in `nistp_mont_mul` and secp256k1's
+  `sc_mont_mul`. The top word of the product pass goes through the value
+  barrier in both, and neither object has the pair at any optimisation
+  level under clang 18.1 or 21.1. The same compiler makes the pair of the
+  5.0.0 release source, at its default tuning and at Apple's.
+
 Not measured: what cl.exe makes of the scalar forms, and the Windows wheels
 it builds, under any taint instrument; a gcc build with every conditional
 forced to a branch (no such option was found); Apple clang, which builds the
-macOS wheels, as executed code.
+macOS wheels, as executed code -- so whether the 5.0.0 macOS arm64 wheels
+hold the NZCV pair is assumed from upstream clang and not read.
 
 ### Review of AI-assisted code that handles secret material
 

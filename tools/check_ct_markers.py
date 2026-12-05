@@ -173,7 +173,10 @@ DECLASSIFY_SITES: dict[str, tuple[str, ...]] = {
 #: same-lane mask, the base64 range mask where it is used, Poly1305's final
 #: select, ML-DSA's Decompose (two), eta range gate and conditional add of q,
 #: ML-KEM's two conditional subtractions of q, and the secp256k1 and X25519
-#: zero tests.
+#: zero tests.  Two more the same day are not masks: the top word of the
+#: Montgomery product in ama_nistp.c and in ama_secp256k1.c, which keeps
+#: clang on AArch64 from holding a secret carry in NZCV across the reduction
+#: (the comment at each says how it was found and why it is that word).
 BARRIER_SITES: dict[str, int] = {
     "src/c/ama_aes_bitsliced.c": 1,
     "src/c/ama_aes_gcm.c": 2,
@@ -185,8 +188,8 @@ BARRIER_SITES: dict[str, int] = {
     "src/c/ama_dilithium.c": 5,
     "src/c/ama_ed25519.c": 1,
     "src/c/ama_kyber.c": 5,
-    "src/c/ama_nistp.c": 1,
-    "src/c/ama_secp256k1.c": 15,
+    "src/c/ama_nistp.c": 2,
+    "src/c/ama_secp256k1.c": 16,
     "src/c/ama_sha3.c": 1,
     "src/c/ama_x25519.c": 6,
     "src/c/avx2/ama_aes_gcm_avx2.c": 1,

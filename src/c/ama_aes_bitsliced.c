@@ -182,7 +182,7 @@ static inline int aes_sbox_scan_sse2(__m128i b) {
 
     for (c = 0; c < 16; c++) {
         const __m128i entries =
-            _mm_loadu_si128((const __m128i *)(const void *)(ct_sbox + 16 * c));
+            _mm_loadu_si128((const __m128i *)(ct_sbox + 16 * c));
         acc = _mm_or_si128(acc, _mm_and_si128(_mm_cmpeq_epi8(b, idx), entries));
         idx = _mm_add_epi8(idx, step);
     }

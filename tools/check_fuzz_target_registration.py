@@ -115,8 +115,12 @@ _PY_HARNESS_RE = re.compile(
 #: A compile command kept by hand in a harness's header: a library source
 #: named by the relative path a command run from ``fuzz/`` uses, or a direct
 #: libFuzzer compiler invocation.  Prose that names ``src/c/ama_lms.c`` is
-#: neither, and is not matched.
-_HAND_BUILD_RE = re.compile(r"\.\./src/c/[\w./-]+\.c\b|-fsanitize=fuzzer")
+#: neither, and is not matched.  ``fuzzer`` is looked for anywhere in the
+#: sanitizer list: ``-fsanitize=address,fuzzer`` is the same command as
+#: ``-fsanitize=fuzzer,address``, and until 2026-12-05 only the second was
+#: seen (review of #434).  Each list item ends at its comma, so the
+#: repetition has one way to match.
+_HAND_BUILD_RE = re.compile(r"\.\./src/c/[\w./-]+\.c\b|-fsanitize=(?:[\w-]+,)*fuzzer")
 
 
 def _hand_listed_builds(root: Path) -> dict[str, int]:

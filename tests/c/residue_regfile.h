@@ -127,40 +127,73 @@ static uint32_t g_regfile_offset[8]; /* of each component in the area */
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", \
         "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
 
-/* ON WINDOWS THE RESET ENDS WITH ONE WRITE TO AN SSE REGISTER, and under
- * Wine the measurement is wrong without it.  XRSTOR from an area whose
- * XSTATE_BV is zero puts the SSE component in its initial configuration, and
- * the processor records that (XINUSE[1] = 0).  Wine's system-call entry
- * stores the register file with XSAVEC, which writes nothing for a component
- * in that configuration, and its exit reloads %xmm6-15, the registers the
- * Windows convention has a callee keep, from the slots that store did not
- * write: they come back holding what they held at an EARLIER system call.
- * Measured 2026-12-05 (wine 9.0, MinGW gcc 13, an AVX-512 host): %xmm7 set
- * to a pattern, VirtualQuery(), this reset, VirtualQuery() again, and %xmm7
- * is the pattern; with the two instructions below after the reset it is
- * zero, as it is after a PXOR with no XRSTOR.  In tests/c/test_stack_scrub.c
- * that was three or four rows on every run -- ama_dilithium_keypair with the
- * ML-KEM modulus in every lane of %xmm7, left by the row before it -- each
- * the first system call of its row made with nothing yet in a vector
- * register.  Nothing the library wrote: a register the caller owns, changed
- * by the emulator.  The write makes the component in use and leaves every
- * register zero, so the control that reads the reset back still holds. */
+/* ON WINDOWS THE RESET LEAVES THE CALLER'S TEN REGISTERS ALL-ONES, and under
+ * Wine the measurement is wrong without it.  %xmm6-15 are the caller's in
+ * that convention: a callee puts them back, so nothing it computed can be
+ * left in them, and what they hold across the call is the harness's to
+ * choose.  Zero is the one value it must not choose.
+ *
+ * Wine's system-call entry stores the register file with XSAVEC, and its
+ * exit reloads %xmm6-15 from the slots that store wrote
+ * (__wine_syscall_dispatcher; read from the disassembly of wine 10.0's
+ * ntdll.so, 2026-12-05).  XSAVEC writes nothing for a component the
+ * processor reports as in its initial configuration, and for SSE that is
+ * all sixteen registers zero: the slots then keep what an EARLIER system
+ * call stored, and the caller's registers come back holding that.  Nothing
+ * the library wrote: registers the caller owns, changed by the emulator.
+ *
+ * WHEN a processor reports it is its own business, and three were met in
+ * one day (2026-12-05, MinGW gcc 13, wine 9.0 and 10.0):
+ *   - one cleared the report on XRSTOR-to-initial and set it again on the
+ *     next write of any register, zero or not.  There the first system call
+ *     of a row came back with the row before's %xmm7 (ama_dilithium_keypair
+ *     with the ML-KEM modulus in every lane), three or four rows a run, and
+ *     a PCMPEQD and PXOR of %xmm0 after the reset cured it.  That pair was
+ *     this file's reset until the third.
+ *   - one never clears it (XGETBV with ECX = 1 reads the SSE bit set after
+ *     XRSTOR-to-initial, and XSAVEC writes the slots): nothing to cure, and
+ *     thirty-one runs with the pair passed.
+ *   - CI's runner for d70cf48 failed six rows with it, each an entry point
+ *     that draws from the system generator, each differing in %xmm6 alone,
+ *     on the image and the Wine that had passed on f827341.  All sixteen
+ *     registers zero again is the initial configuration whatever was
+ *     written on the way, and a processor may say so.
+ * So the pair rested on how one processor keeps its books.  A register that
+ * is not zero does not: the component is then not in its initial
+ * configuration, XSAVEC must write it, and that is the architecture's rule
+ * and no model's.  The ten the callee keeps are set all-ones after the
+ * XRSTOR and stay so through the call.
+ *
+ * WHAT IS JUDGED OF THEM.  They are compared between the two inputs with the
+ * rest, and tests/c/test_stack_scrub.c holds each row to more: after the
+ * call they are all-ones still (REGFILE_KEPT_AT, REGFILE_KEPT_BYTES).  A
+ * callee that returned with one changed, or an emulator that changed one,
+ * fails the row whether or not the two passes agree.  The harness prints
+ * what the processor reports with every register zero, so that a run's log
+ * says which of the three it was. */
 #if defined(_WIN32)
-#define REGFILE_RESET_IN_USE_ "\n\tpcmpeqd %%xmm0, %%xmm0\n\tpxor %%xmm0, %%xmm0"
+#define REGFILE_KEPT_AT (REGFILE_XMM_AT + 6u * 16u)
+#define REGFILE_KEPT_BYTES (10u * 16u)
+#define REGFILE_RESET_KEPT_                                                              \
+    "\n\tpcmpeqd %%xmm6, %%xmm6\n\tpcmpeqd %%xmm7, %%xmm7\n\tpcmpeqd %%xmm8, %%xmm8"   \
+    "\n\tpcmpeqd %%xmm9, %%xmm9\n\tpcmpeqd %%xmm10, %%xmm10\n\tpcmpeqd %%xmm11, %%xmm11" \
+    "\n\tpcmpeqd %%xmm12, %%xmm12\n\tpcmpeqd %%xmm13, %%xmm13"                         \
+    "\n\tpcmpeqd %%xmm14, %%xmm14\n\tpcmpeqd %%xmm15, %%xmm15"
 #else
-#define REGFILE_RESET_IN_USE_ ""
+#define REGFILE_RESET_KEPT_ ""
 #endif
 
-/* Every register of the measured components to its initial value: zero. */
+/* Every register of the measured components to its initial value: zero
+ * (and on Windows the caller's ten all-ones, above). */
 #define REGFILE_RESET()                                                          \
     do {                                                                         \
         if (g_regfile_mask) {                                                    \
-            __asm__ volatile("xrstor64 (%0)" REGFILE_RESET_IN_USE_               \
+            __asm__ volatile("xrstor64 (%0)" REGFILE_RESET_KEPT_                 \
                              :                                                   \
                              : "r"(g_regfile_init), "a"(g_regfile_mask), "d"(0u) \
                              : REGFILE_XMM_CLOBBERS);                            \
         } else {                                                                 \
-            __asm__ volatile("fxrstor64 (%0)" REGFILE_RESET_IN_USE_              \
+            __asm__ volatile("fxrstor64 (%0)" REGFILE_RESET_KEPT_                \
                              :                                                   \
                              : "r"(g_regfile_init)                               \
                              : REGFILE_XMM_CLOBBERS);                            \

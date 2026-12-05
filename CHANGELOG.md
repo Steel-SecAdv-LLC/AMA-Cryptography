@@ -29,6 +29,189 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### What CI found in the select change: a carry clang saves through NZCV on AArch64, thirteen casts, a regular expression, a compiler that is not clang, ten registers an emulator returns — 2026-12-05
+
+**How it was found.** CI on `d70cf48`, the commit of the entry below.
+Seventeen checks were red, three of them roll-up gates, from five causes. Each is
+in what that commit and `f827341` wrote, or in what they ran for the first
+time; none is a runner fault. Three were reproduced here before they were
+changed. Two could not be -- this host is neither macOS nor the runner's
+CPU -- and for those the cure rests on what CI printed and on a rule that
+does not depend on the host, and CI's next run is their measurement.
+
+**1. A secret carry through `MRS`/`MSR NZCV` (INVARIANT-12; Critical by
+section 7 until measured otherwise).** The entry below said the AArch64
+clang steps "were written from cross listings" and that "CI's first run of
+them is their first measurement". It was, and the clang archive failed 3 of
+25 targets (`ecdsa`, `nistp-ecdsa`, `api-surface`; the gcc archive passed
+all 25): in `nistp_mont_mul` and secp256k1's `sc_mont_mul`, clang fuses the
+top-word carries of the CIOS product pass into one add-with-carry chain that
+straddles the reduction pass, and keeps the carry flag across the gap with
+`mrs x16, nzcv` ... `msr nzcv, x16` -- 12,045 secret-consuming executions in
+one run of the `nistp-ecdsa` driver. Neither instruction is on Arm's DIT list, so
+nothing guarantees its timing is independent of the flag it moves. Measured
+here by listing: clang 18.1.3 and 21.1.8, `-O3` with `-funroll-loops` (the
+Release flags), make the pair; `-O2`, `-O1`, `-Os` and `-O3` without the
+unrolling do not; gcc 13.3, the runner's, does not. **It is not new.** The same
+compiler makes the same pair from the 5.0.0 release commit's source
+(`702e253`), at its default tuning and at `-mcpu=apple-m1`/`apple-m2`. The
+Linux AArch64 wheels are GCC 14's, which the lane's wheel-image steps are to
+measure and have not yet run. The macOS arm64 wheels
+are Apple clang's, which nothing here executes or reads: until that library
+is read, the released 5.0.0 macOS arm64 wheels are to be assumed to move a
+secret carry of ECDSA signing and ECDH on the NIST curves and secp256k1
+through an instruction Arm does not list. No timing difference was
+measured or is claimed; the rule is the list.
+
+*The cure, at source.* The top word of the product pass goes through
+`ama_ct_value_barrier_u64` before the reduction pass reads it, in both
+functions, so the two carry chains cannot be joined. Where the barrier goes
+was measured, not chosen: seven placements on seven compiler and target
+pairs; four removed the pair; this one costs least. `nistp_mont_mul` is 28
+instructions shorter under gcc 13.3 for x86-64, 4 longer under gcc 15.2 and
+1 longer under either clang for AArch64; `secp256k1_ecdsa_sign` is 1,848
+instructions (0.16%) *cheaper* under the runner's gcc 15.2
+(`benchmarks/instruction-baseline.json`, that one row; the seventeen others
+did not move, and the runner's A/B job on `d70cf48`, 145706916206, had
+reproduced all eighteen recorded rows exactly). The first placement tried
+cost 2,310 instructions on that row and was replaced. After: no `NZCV` in
+either file at `-O3`, `-O2`, `-O1`, `-Os`, without unrolling or in the
+adversarial build, with either clang; none in the default or the
+adversarial clang AArch64 archive (130,795 and 130,896 instructions read
+with the gate's own static listing); the curve, FROST and known-answer
+tests of both archives pass under QEMU. **PIN, by the lane:** the clang
+archive step of `secret-operand-check-arm64` is what failed without the
+barrier and is what holds it; nothing on this host executes AArch64 under
+Memcheck, so its pass on this commit is CI's to show.
+
+*What the listing also showed, and is not a finding.* At
+`-mcpu=neoverse-n1` and `-mcpu=cortex-a72` clang 18.1 makes fourteen such
+pairs in `nistp_shamir`, before this change and after it. That function is
+ECDSA verification's double-scalar multiplication: its scalars, its points
+and its result are public, and it is variable-time by its own contract.
+
+**2. Thirteen casts through `void *` (static analysis; High, a red gate).**
+The SSE2 loops of the entry below loaded and stored through
+`(const __m128i *)(const void *)p`. clang-tidy 21, the runner's, has
+`bugprone-casting-through-void` and reported all thirteen
+(`ama_dilithium.c` 10, `ama_kyber.c` 2, `ama_aes_bitsliced.c` 1);
+clang-tidy 18, this host's, does not have the check, which is why the
+commit was pushed with them. The casts are direct now: the intrinsics are
+the unaligned ones, the strict flags have no `-Wcast-align`, and both
+compilers build the tree under them with no diagnostic. clang-tidy 21 was
+installed in the 26.04 root and run over every source and header as the job
+runs it: 13 findings before, none after.
+
+**3. A regular expression that backtracks exponentially (CodeQL
+`py/redos`; High, the severity gate refuses it).**
+`tests/test_stack_scrub_surface.py` matched the `#define` lines between the
+two halves of the SVE guard with a repetition inside a repetition; on a
+file of `#define` lines ending in backslashes it took 1.07 s at 22 lines
+and doubles with each. The check is a function that walks the lines
+(`_directives_are_behind_the_sve_guard`). Against the expression on 200,000
+generated inputs it disagrees on 8,078, all one way and all one kind: the
+expression accepted a last `#define` ending in a backslash, which makes the
+`#else` part of that macro, and the function refuses it. **PIN:** four
+mutants of the header each fail the test (the guard `#if 0`, `nosve`
+defined in the SVE half, a conditional closed between the halves, the
+second half naming another macro).
+
+**4. `clang` on macOS is not clang (ten Python jobs; High, a test that
+asserted what it had not measured).**
+`test_the_adversarial_flags_reach_the_compiler_after_the_optimisation_level`
+configured with a compiler named `clang` and asserted the flags' placement.
+On macOS that name is Apple's compiler, CMake identifies it as `AppleClang`,
+and `AMA_CT_ADVERSARIAL_CODEGEN` refuses it -- correctly: the options are
+upstream LLVM's and Apple's releases are not held to carry them. The test
+now reads the identification CMake prints and holds whichever answer is
+due: the placement for `Clang`, the refusal for anything else, and the
+refusal names the compiler it met. **PIN:** with the refusal removed, and
+with the message not naming the compiler, the test fails (M1, M2); with a
+`clang` on the path that is gcc, it passes on the refusal.
+
+**5. Ten registers an emulator returns (the MinGW step under Wine; High,
+an instrument that reported what the library had not done).** Six rows of
+the register harness failed on the runner -- the three ECDSA signers,
+`ama_frost_round1_commit`, `ama_slhdsa_keygen_sha2`, `ama_sphincs_keypair`
+-- each an entry point that draws from the system generator, each differing
+in `%xmm6` alone, on the image and the Wine 10.0 that had passed on
+`f827341`. Wine's system-call entry stores the register file with XSAVEC
+and its exit reloads `%xmm6-15` from the slots that store wrote
+(`__wine_syscall_dispatcher`, read from the disassembly of Wine 10.0's
+`ntdll.so`). XSAVEC writes nothing for a component the processor reports in
+its initial configuration, and the slots then hold an earlier call's
+registers. **Correction (section 6.6):** the entry of the same day below
+says the reset "writes one register to put the component in use". That
+rested on how one processor keeps its books. All sixteen registers zero
+again is the initial configuration whatever was written on the way, a
+processor may say so, and CI's did; this host's never clears the report at
+all, which is why thirty-one runs here passed. The reset now leaves the ten
+registers the Windows convention makes the caller's all-ones: a register
+that is not zero is not in its initial configuration, XSAVEC must write it,
+and that is the architecture's rule and no model's. Each row is also held
+to more than before -- those ten are all-ones after the call, whether or
+not the two inputs agree -- and the harness prints what the processor
+reports, so a run's log says which kind it was. **PIN:** the reset leaving
+`%xmm6` zero fails the reset's own control (K1); a `pxor %xmm7, %xmm7` in
+the register clear fails 248 rows (K2). Not reproduced here: no run on this
+host showed the six rows, under Wine 9.0 or 10.0, before the change or
+after it; the cure is the rule above, and the runner is the measurement.
+
+**And one from review (Copilot on `d70cf48`; Medium, a gate that saw one
+spelling of what it refuses).** `tools/check_fuzz_target_registration.py`
+refuses a hand-kept libFuzzer compile command in a harness's header, and
+recognised it by `-fsanitize=fuzzer`: `-fsanitize=address,fuzzer` is the
+same command and passed. `fuzzer` is now found anywhere in the sanitizer
+list. No harness in the tree carried the other spelling. **PIN:** three
+rows with the item second, in the middle and as `fuzzer-no-link` fail on
+the old expression (F1); a list that does not name it is not reported, and
+an expression that reports any list fails that row (F2).
+
+**Validation of this change, measured on this tree.**
+The secret-operand lane of `dudect.yml`, its steps as written, in the 26.04
+root with gcc 15.2, clang 21.1.8 and Valgrind 3.26: 95 of 95 runs (28 on
+the gcc archive, 27 on the clang archive, 25 on the adversarial archive, the
+two static listings and 13 on the LTO shared object). The wheel compiler's
+steps, built in the unpacked image (gcc 14.2.1, no warning): 80 of 80 (13
+operand and 12 taint runs on the shared object, 28 and 27 on the archive).
+The count-and-taint job (`ghash-scalar-invariance`), its thirty-one steps
+as written, in the 26.04 root: thirty-one pass, none INCONCLUSIVE; the one
+such verdict the entry below records did not recur and is no better
+explained. The instruction-count A/B job in the same root: 18 rows within
+tolerance, 17 on the recorded figure and `secp256k1_ecdsa_sign` re-recorded.
+clang-tidy 21.1.8 over the 94 sources and headers, as the job runs it: no
+finding. `ctest` 187 of 187 (gcc 13.3, Release, no warning) and
+`pytest tests/` 11,755 passed, 33 skipped.
+Its first run on this tree failed three tests, which is what it is for: the
+two barriers were not in the inventory `tools/check_ct_markers.py` pins (1
+and 15 sites, now 2 and 16), and a comment had been put ahead of the refusal
+that `test_the_adversarial_build_is_what_its_name_says` requires to come
+first.
+The strict-warning lanes' flags with gcc and clang, unoptimised: no
+warning, 181 of 181 each; the whole tree under `-std=c11 -Wall -Wextra
+-Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror` with both: no
+diagnostic.
+ASan with UBSan 181 of 181, MSan 182 of 182, TSan 119 of 119, gcc 14.2 181 of 181.
+MinGW gcc 13 under Wine 9.0 and under Wine 10.0 in the 26.04 root: the
+stack coverage, the guard page and the register clear at 8 levels, three
+runs each on each, and the harness's 130 entry points three and eight
+runs, no failing row. Intel SDE as Nehalem, Haswell and Sapphire Rapids:
+the register clear at 1, 2 and 8 levels, the harness and the coverage, and
+the AVX-512 Keccak KAT pinned.
+AArch64 (gcc 13.3 cross, QEMU 8.2.2): 180 of 180.
+The clang AArch64 archives, default and adversarial (clang 18.1 cross, QEMU
+8.2.2): the curve, FROST, Ed25519, X25519 and known-answer tests pass.
+
+**Not measured.** Apple clang, as above: the `NZCV` pair in the 5.0.0 macOS
+arm64 wheels is an assumption from upstream clang with Apple tuning, in
+both directions. The AArch64 job stopped at its clang archive step, so its
+adversarial archive and its two wheel-image libraries have still not run
+once; this commit's run is their first. A tuning or a clang version no lane
+builds with: the fused chain is a cost model's choice, as the selects were,
+and the barrier holds it only where a lane reads the result. And what
+cl.exe makes of the barrier's `volatile` form in these two functions, in
+size or in time.
+
 ### A mask is a select: branches on secrets three builds held and the gate's two did not, the wheels' compiler under the gate and what it had shipped, and the loops that replaced the barrier — 2026-12-05
 
 **How it was found.** By asking what the secret-operand gate's two builds do
@@ -637,7 +820,10 @@ rows, and under Wine as the Windows form.
 MinGW lane failed, three were the defect above. Four were Wine: after a
 system call it returned `%xmm6-15` from a stale save when the SSE state was
 still in its initial configuration, so the reset now writes one register to
-put the component in use (`tests/c/residue_regfile.h`). Three were the
+put the component in use (`tests/c/residue_regfile.h`; corrected per section
+6.6 the same day, in "What CI found in the select change" above: that held
+on one processor and not on CI's, and the reset leaves the caller's ten
+registers all-ones instead). Three were the
 probe: it was link-time optimised against the static archive, the entry
 points were inlined into it, and their epilogues were no longer in what was
 measured; a probe is now always compiled `-fno-lto` (`tests/c/CMakeLists.txt`).

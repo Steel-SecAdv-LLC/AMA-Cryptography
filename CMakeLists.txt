@@ -459,9 +459,19 @@ else()
     # S-box scan is vector code again).
     if(AMA_CT_ADVERSARIAL_CODEGEN)
         if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            # Upstream clang, and nothing else.  AppleClang is LLVM as well
+            # and is refused with the rest: the options below are LLVM's own
+            # (-mllvm), a vendor's fork need not have them or mean the same
+            # by them, and nothing has measured Apple's.  A build that passed
+            # them on unmeasured would be adversarial in name.  (The first
+            # configure of this option on macOS was a test's, 2026-12-05,
+            # which took `clang` on the path to be upstream clang;
+            # tests/test_ct_operand_gate.py now reads what CMake identified
+            # and holds each answer.)
             message(FATAL_ERROR
                 "AMA_CT_ADVERSARIAL_CODEGEN needs clang: the options that take the "
-                "select decision away are LLVM's")
+                "select decision away are LLVM's, and this compiler identifies as "
+                "${CMAKE_C_COMPILER_ID}")
         endif()
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
             add_compile_options(-fno-vectorize -fno-slp-vectorize

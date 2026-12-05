@@ -605,7 +605,12 @@ was, and for which the remedy is the driver; a library cl.exe builds
 (no taint instrument runs on Windows; the Windows wheels are its), a
 library Apple clang builds as executed code (the macOS wheels are its;
 upstream clang 18.1 with Apple tuning does not run the pass that made the
-AArch64 branches, which is a measurement of that compiler), and gcc with
+AArch64 branches, which is a measurement of that compiler; it does keep a
+secret carry of two Montgomery products in NZCV through `MRS` and `MSR`,
+which Arm does not list, in the 5.0.0 source as in every tree before the
+value barrier there, and that is what the AArch64 clang archive's first run
+under the gate failed on, so the 5.0.0 macOS arm64 wheels are to be assumed
+to hold the pair until that library is read), and gcc with
 every conditional forced to a branch, for which no option was found. Until
 one is measured, a mask that passes here is to be read as passing under the
 compilers named, and a compiler bump in a lane or in the wheel image is a
