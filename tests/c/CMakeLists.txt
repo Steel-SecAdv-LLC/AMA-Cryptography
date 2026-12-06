@@ -973,6 +973,14 @@ if(AMA_USE_NATIVE_PQC)
     add_ama_test(test_dilithium_invntt_bound test_dilithium_invntt_bound.c)
     add_ama_test(test_dilithium_ntt_equiv test_dilithium_ntt_equiv.c)
     set_tests_properties(test_dilithium_ntt_equiv PROPERTIES SKIP_RETURN_CODE 77)
+    # The AVX2 transforms and pointwise product over the whole of their
+    # input: a zeta table of the test's own for each trial, coefficients over
+    # all of int32, every unit polynomial, every pair of extremes.  The test
+    # above gives the transforms what the library gives them, which is not
+    # what decides whether a kernel is the scalar loop.  77 on a build or a
+    # CPU without AVX2.
+    add_ama_test(test_dilithium_avx2_equiv test_dilithium_avx2_equiv.c)
+    set_tests_properties(test_dilithium_avx2_equiv PROPERTIES SKIP_RETURN_CODE 77)
     add_ama_test(test_dilithium_rej_equiv test_dilithium_rej_equiv.c)
     # SKIP_RETURN_CODE 77, matching test_dilithium_ntt_equiv directly above.
     # dispatch_table.dilithium_rej_uniform is assigned only in the AVX2 block

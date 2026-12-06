@@ -347,6 +347,106 @@ the auto-tune reverted it on every host measured), so `sha3-256`,
 that `ama_get_dispatch_info()` reports.  The 4-way AVX2 kernel remains for
 batched callers and is auto-tuned on its own.
 
+### Where a driver's stack starts (2026-12-06)
+
+The count gate pins the simulated cache's geometry so that a miss count is a
+property of the code and not of the runner's CPU.  One thing was still the
+runner's.  A process's stack begins below its environment and argument
+strings, so how many bytes of environment a job has decides which bytes of
+a frame share a 64-byte line, and a driver that hands its two classes two
+different stack buffers has a miss count that depends on the class at some
+alignments and not at others.
+
+**How it was found.**  `argon2id-verify` passed on `f2275a3` and failed on
+`3a7bd9a` (`Scalar AES-GCM instruction-count invariance`, job 145941029524):
+2,601 D1 misses for the accepting class and 2,605 for the other seven,
+instructions and data references equal, reproduced with the classes in
+reverse order.  That commit changed neither the library nor the driver.  The
+driver verified `tag_good` for one class and `tag_bad` for the others, two
+adjacent 32-byte arrays; each derivation walks 8 KiB and evicts them, so
+every verify misses on the tag again, once for each line it touches.
+
+**Measured** on x86-64 (Valgrind 3.22, the `AMA_TESTING_MODE` archive, LTO
+off, the driver compiled by gcc 13.3 against each), each target at 0, 16,
+32 and 48 bytes of added environment, the gate otherwise as it was on
+`3a7bd9a`:
+
+| Archive | `argon2id-verify` at +0, +16, +32, +48 | The other twenty-four targets |
+|---|---|---|
+| gcc 13.3 | PASS, FAIL by 24 D1 misses, FAIL by 24, PASS | equal at all four |
+| clang 18.1 | PASS, FAIL by 21, FAIL by 21, PASS | equal at all four |
+
+The finding was the driver's, and the gate's for reporting one of four
+alignments as the property.  Among the twenty-four that showed nothing were
+two more drivers of the same shape (`aead-verify`, whose pointer was merged
+from two by mask, with no branch and two addresses all the same, and
+`agent-binding`) and one that chose the *source* of its staging copy by
+class (`kyber-decaps`, whose comment said an unstaged driver "FAILS this
+gate"; it fails at the alignments where the two buffers split a line
+differently).
+
+**What holds it now.**
+
+- All four drivers give both classes one object, changed in place by
+  arithmetic on the class byte.
+- The gate takes its whole sweep (the floor, eight classes, the closing
+  floor, and the reverse-order confirmation on a breach) at each of four
+  starts of the stack, by adding 0, 16, 32 and 48 bytes to one environment
+  variable, and a breach at any of them is the verdict; its report prints
+  the worst cross-class delta at each.  Sixteen bytes is the stack's
+  alignment on x86-64 and AArch64, so those are the four positions a frame
+  can take in a line whatever the runner's environment is.  With the old
+  `argon2id-verify` driver put back, the gate as it is now fails at +16
+  (D1 misses by 24) on the gcc archive above.
+- A control with no library in it
+  (`tests/test_ghash_constant_time_gate.py`, `_ADDRESS_CONTROL`) runs under
+  Callgrind in the two jobs that install Valgrind for the test suite, one
+  on each architecture: a driver reading one of two stack buffers by class
+  must be seen at one of the four starts at least, the same driver reading
+  one buffer must be equal at all four, and the four starts must be four
+  different places in a line.
+
+**Mutation.**  Thirteen, each failing a named test: no padding, half the
+padding, the variable absent at 0, one offset swept, four offsets of one
+alignment, a later breach not the verdict, an unmeasurable sweep skipped,
+the offset left set, the count of starts not reported, and each of the four
+drivers put back.  The four driver mutations are caught by a test that
+knows the two shapes a class-chosen address has had here (RANGE); a third
+shape would have to be seen by the sweep.
+
+**A driver its compiler branched in.**  Replaying the changed gate with
+the drivers compiled by clang (`--cc clang`; every CI step uses `cc`, which
+is gcc) failed one target on both archives: `secp256k1-scalarmult`, I refs
+by 1 and D refs by 1 the other way, on this gate and on `3a7bd9a`'s alike.
+The driver staged one of two scalars with a select it wrote as arithmetic,
+`(k_high[i] & mask) | (k_low[i] & ~mask)`; clang 18.1 at `-O2` vectorises
+the loop and branches on the mask for its second half, in the driver's
+`main`.  That is the secret-select class of "The adversarial build" above,
+in the instrument, and the gate's remedy text sent the reader to a ladder
+that was clean.  The driver now copies one scalar and has
+`ama_consttime_copy` lay the other over it, a library call its compiler
+cannot see through.  `TestADriverDoesNotSelectItsOwnSecret` compiles the
+driver's text with gcc and with clang, links it to a stub of its two
+library calls built at `-O0`, and holds its instruction and data-reference
+counts equal for all eight classes under Callgrind: a PIN under clang 18.1
+on x86-64 (245,901 against 245,900 instructions with the select put back)
+and SMOKE under gcc 13.3, which never made the branch.  Four mutations,
+each failing a named test: the select put back, the select with its
+complement spelled as an exclusive-or (which the structural test does not
+see and the measurement does), `security-checks` installing Valgrind
+without clang, and a compiler the host lacks where the lane requires both.
+
+**Not covered.**  The cache *set* a line falls in depends on the stack's
+position modulo 4,096 against the heap's and the image's; four of those 256
+positions are measured, not all.  Static and heap addresses do not move
+with the environment, so a class-chosen address there is measured at the
+one layout the link gives.  On AArch64 nothing was run here; the control in
+`secret-operand-check-arm64` and the `aead-verify-invariance` job on this
+commit are that measurement.  No CI step compiles a count driver with
+clang: one driver's own code is held under both compilers by the stub
+test, and the other twenty-four were run that way once, on x86-64, on the
+clang archive (equal at all four starts).
+
 ## Secret-operand gate: instructions whose latency may depend on their operands
 
 ### Leakage model, and what this gate claims within it
@@ -504,7 +604,7 @@ the tree before the cure the same command fails with the row named.
 | `MOVHLPS` (`x25519_scalarmult+0x12b`, CI gcc 15.2 only) | the 32-byte scalar copy and clamp moved through XMM registers | `src/c/ama_x25519.c` `x25519_copy_clamp`: four 64-bit words through value barriers; gcc 13/14 and clang never emitted the row, so locally the cure is SMOKE and CI's gcc 15 run is its pin |
 | `FMOV` general <-> SIMD (AArch64, gcc 13; first AArch64 run, `x25519`) | the auto-vectoriser and register allocator moved the portable C's secret words into the SIMD file: 514 such FMOVs over the library (static census of the cross-built archive), among them the X25519 ladder's output, its all-zero check, P-256 and ML-DSA signing, SHA-256 and bitsliced AES | `CMakeLists.txt`: every portable source on AArch64 GCC/Clang compiles with `-mgeneral-regs-only` (configure fails if refused), after which those objects contain no SIMD instruction at all; the NEON kernels compile without the auto-vectoriser; 514 -> 5, and the 5 left move public values (NTT zetas, the GCM length block, the ChaCha20 block counter) |
 | `FMOV` from NEON intrinsics (Keccak theta, AES-256 key schedule; clang: the GHASH multiply) | gcc lowers `vgetq_lane_u64/u32(v, 0)` to FMOV and `vcombine_u64(vcreate_u64(..))` to FMOV + INS; clang routed GHASH's Karatsuba halves (H and the accumulator) through general registers | `src/c/neon/ama_neon_dit.h` pins lane moves to UMOV, DUP and INS; `ghash_mul_neon` keeps every operand in its vector register (PMULL/PMULL2 on lanes in place); NEON AES-GCM equivalence and the SHA-3, ML-KEM, ML-DSA NEON KAT sweeps pass under QEMU |
-| `CDQE` (`ama_dilithium_ntt_avx2`, `_invntt_avx2`, CI gcc 15.2) | `(int64_t)` of a secret coefficient in the scalar len <= 4 layers and the Montgomery fallback, emitted as CDQE (Intel lists MOVSXD, not CDQE) | `src/c/avx2/ama_dilithium_avx2.c` `dil_sext32`: zero-extend through a value barrier, then `(z ^ 2^31) - 2^31`; exact for all 2^32 inputs; gcc 13/14 and clang emit no CDQE/CWDE/CDQ in the object |
+| `CDQE` (`ama_dilithium_ntt_avx2`, `_invntt_avx2`, CI gcc 15.2) | `(int64_t)` of a secret coefficient in the scalar len <= 4 layers and the Montgomery fallback, emitted as CDQE (Intel lists MOVSXD, not CDQE) | `src/c/avx2/ama_dilithium_avx2.c` `dil_sext32`: zero-extend through a value barrier, then `(z ^ 2^31) - 2^31`; exact for all 2^32 inputs; gcc 13/14 and clang emit no CDQE/CWDE/CDQ in the object. Since 2026-12-06 the kernel has no scalar layer, no fallback and no `dil_sext32`: all eight layers are vector code (VPMULDQ on even and odd lanes), and the row's instruction has nothing left to be emitted for |
 | Memcheck-confirmed branch in `ama_argon2_g_avx2` (`argon2id`, CI gcc 15.2) | the loop iterated on a pointer derived from the reference block's address, which is password-derived by RFC 9106's design, so its exit inherited that taint | the reference index is declassified where it becomes an address (AMA_TESTING_MODE only; see the declassification list) |
 | `VMOVUPS` (`ama_chacha20_block_x8_avx2`, clang; reached once `aead-bulk` ran 768 bytes) | sixteen saved initial rows beside sixteen working rows overflowed the YMM file, and clang spilled the key-word broadcasts (VBROADCASTSS from memory, merged with the add-back) and the transposed output with VMOVUPS | `src/c/avx2/ama_chacha20poly1305_avx2.c`: the initial rows are re-broadcast at the add-back, each key word from a general register through a volatile barrier (`chacha_bcast_key_word`), and each transposed half is stored as soon as it is formed; clang, gcc 13 and gcc 14 now emit no FP-domain move in the kernel; mutation: the pre-fix kernel fails at its 4 sites |
 

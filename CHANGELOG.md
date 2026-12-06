@@ -29,14 +29,366 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The AVX2 ML-DSA transforms rewritten: one product, every layer vector code, no staging array — 2026-12-06
+
+**Why.** The 2026-12-05 entry on the AArch64 kernels carried it unassigned:
+x86-64 `dilithium_sign` retired 5,595,711 instructions against 3,683,877 on
+AArch64, the wrong way round for the wider register. Three causes, all in
+`src/c/avx2/ama_dilithium_avx2.c`, none a defect of correctness:
+
+1. *The product.* Two VPMULDQ gave the 64-bit products of the even and the
+   odd lanes; the kernel then took both apart with AND, shift and OR into a
+   low and a high vector, formed `t` with VPMULLD, multiplied by q twice
+   more and recombined again. About twenty instructions a vector, and the
+   zeta's multiple by q^-1 was formed again for every vector that used it.
+2. *Three layers were scalar.* len 4, 2 and 1 pair coefficients inside one
+   register, and the kernel did them one coefficient at a time through a
+   64-bit reduction behind three value barriers (`dil_sext32`, the reduction's
+   operand and its result). The barriers were cures, each for a finding of
+   the secret-operand gate: gcc 15.2 emitted CDQE for the sign extension,
+   and clang 18 vectorised the loop back through VSHUFPS, neither on Intel's
+   list. They held, at the price of three layers in eight done a
+   coefficient at a time.
+3. *The staging array.* The polynomial was copied to `__m256i f[32]` on the
+   stack, transformed there, copied back, and the 1 KiB array scrubbed
+   (INVARIANT-6), in each of the two transforms.
+
+**What it is now.** `dil_montgomery_reduce((int64_t)a * b)` of
+`src/c/ama_dilithium.c` on eight lanes: VPMULDQ on the even lanes and on
+the odd lanes shifted down, `t` as a second VPMULDQ by the zeta's q^-1
+multiple (formed once a zeta: `dil_zeta_avx2`), `t * q`, one 64-bit
+subtraction whose low half is zero by construction, and a blend. Eleven
+instructions a vector, twelve where neither operand is a zeta, where there
+were about twenty. All eight layers are vector code: for len 4, 2 and 1
+the halves a butterfly joins are shuffled into separate registers
+(VPERM2I128; VPUNPCK[LH]QDQ; VPSLLQ/VPSRLQ with VPBLENDD) and the layer's
+zetas laid across the lanes to match with VPERMD from the table, sixteen
+coefficients at a time. The polynomial is transformed in place: nothing is
+staged, so nothing of it is left in the kernel's frame beyond what the
+compiler spills, which the entry points' stack clearing covers as it covers
+every other kernel's. The pointwise product is the same reduction with
+neither operand a constant. Zetas are public. The file has no scalar
+arithmetic on a coefficient left for a compiler to re-vectorise, so the
+three barriers went with the code they pinned and
+`tools/check_ct_markers.py` counts 84 in 25 files, where there were 87 in
+26. That is a claim about what three compilers emit, and the gate is what
+measures it (below).
+
+**Bit for bit.** The results are the scalar transforms', not congruent to
+them. `tests/c/test_dilithium_avx2_equiv.c` (new) gives each transform a
+zeta table of the test's own for each of 2,048 trials, coefficients over all
+of int32 and then within (-q, q), runs of both int32 extremes of every
+length from 1 to 128 and each of the 256 unit polynomials, and the product
+operands over all of int32, within 9q, 81 pairs of edge values at each of
+the eight lane positions and calls that write over an operand; the table is
+the last 1,024 bytes of a heap block, so a read past `zetas[255]` is a heap
+overflow under AddressSanitizer. It passes on the kernel this replaces
+too, which is what says the two agree outside the library's inputs.
+`tests/c/test_dilithium_ntt_equiv.c` and the FIPS 204 KATs hold them on the
+library's. The C suite is 192 tests on this host, 192 passing.
+
+**Measured.** Retired instructions, the A/B lane's method, in an Ubuntu
+26.04 root (gcc 15.2.0-16ubuntu1, valgrind 3.26.0, Release static library
+with LTO, driver `-O2 -march=x86-64-v3`, `AMA_DISPATCH_NO_AUTOTUNE=1`),
+where `1ba67e9` measured the runner's own counts of `1ba67e9` (A/B job
+145969859859) on all 18 operations in the same session:
+
+| Operation | `1ba67e9` | this tree | |
+|---|---:|---:|---:|
+| `dilithium_keygen` | 872,000 | 750,712 | -13.9% |
+| `dilithium_sign` | 5,595,711 | 3,019,623 | -46.0% |
+| `dilithium_verify` | 909,486 | 719,118 | -20.9% |
+| one forward transform | 12,248 | 2,574 | -79.0% |
+| one inverse transform | 14,080 | 3,062 | -78.3% |
+| one pointwise product | 756 | 529 | -30.0% |
+
+The fifteen other operations measured their counts of `1ba67e9` exactly.
+The three kernel rows are a loop around the kernel alone, difference
+method, and include the loop's own few instructions.
+`benchmarks/instruction-count-acknowledgements.json` and
+`benchmarks/instruction-baseline.json` carry the three operations; they are
+the runner's compiler and not yet the runner, and the A/B job on this
+commit is the confirmation.
+
+Wall-clock, one host and not the canonical one: an Intel Xeon (family 6,
+model 173) KVM guest with 4 CPUs, gcc 13.3.0, Release with LTO (`-O3`),
+`benchmarks/benchmark_c_raw.c`, `AMA_DISPATCH_NO_AUTOTUNE=1`, three
+interleaved runs of `1ba67e9` and of this tree (2026-12-06T05:52Z to
+05:58Z), median of the three medians:
+
+| Row | `1ba67e9` | this tree | |
+|---|---:|---:|---:|
+| ML-DSA-65 NTT (dispatch) | 0.824 us | 0.246 us | 3.35x |
+| ML-DSA-65 invNTT (dispatch) | 0.829 us | 0.268 us | 3.09x |
+| ML-DSA-65 Sign | 202.1 us | 123.6 us | 1.64x |
+| ML-DSA-65 Verify | 52.9 us | 43.7 us | 1.21x |
+| ML-DSA-65 KeyGen | 67.3 us | 60.6 us | 1.11x |
+
+The scalar transform rows, ML-KEM key generation and SHA3-256 measured
+within 4% of themselves across the two trees.
+
+The wall-clock floors of `benchmarks/baseline.json` are not raised on one
+host's figures; they now sit that much further below the tree, and the
+instruction-count gate at 2% is what holds this path. The canonical-host
+figures (`benchmarks/canonical-host.json`) are of the 5.0.0 tree and are
+not re-measured: no host this pass had is that one.
+
+**What the instruments say of it.** On this tree, x86-64: the
+secret-operand gate (`tools/check_ct_operand.py`) and the taint gate, for
+`ml-dsa-sign` and `api-surface`, on test archives built by gcc 13.3, by
+clang 18.1 and by clang with every select forced to a branch
+(`AMA_CT_ADVERSARIAL_CODEGEN`): twelve of twelve passed, no unlisted
+instruction and no branch or address on a secret. CI's compiler was read
+and not run: gcc 15.2 in an Ubuntu 26.04 root, the file compiled with the
+library's flags, emits for the three kernels VPMULDQ, VPSRLQ, VPSLLQ,
+VPSUBQ, VPSUBD, VPADDD, VPMULLD, VPBLENDD, VPERMD, VPERM2I128, VPSHUFD, the
+four VPUNPCK forms, VPBROADCASTD, VPXOR and integer moves, each on Intel's
+list as `tools/ct_operand/allowlists.json` carries it, and no CDQE. The
+strict-warning lanes'
+configuration (`-Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wconversion
+-Wsign-conversion`, unoptimised) on both compilers: no warning, 186 of 186
+tests, and `test_stack_scrub` there with all 130 entry points clearing
+their stack and leaving the vector and mask registers the same on both
+inputs, which is where a kernel that spills its vectors to a frame would
+show. clang with AddressSanitizer and UBSan: 61 of 61 of the ML-DSA, KAT
+and scrub tests. clang with MemorySanitizer, the lane's flags: 58 of 58.
+The kernel calls no libc copy routine at any optimisation level (gcc and
+clang, `-O0` and `-O3`, by the objects' undefined symbols): a first version
+returned its four-vector zeta structure by value, which clang compiles to a
+call of `memcpy` when it does not optimise, and the structure is filled
+through a pointer for that reason.
+
+**Mutation (section 6.2).** 48 mutations of the kernel, one at a time, each
+rebuilt and run: every lane and blend of both products, each zeta's index,
+order and sign in each of the eight layers of both transforms, each
+shuffle and its inverse, the scaling constant and a quarter left unscaled,
+a lane left out of the product. 47 fail `test_dilithium_avx2_equiv`,
+`test_dilithium_ntt_equiv` and `test_kat` alike, so on those the new file's
+rows are PINs held three times over (section 6.3): its four transform rows
+fail under each of the 42 that touch a transform and its three product
+rows under each of the 5 that touch the product. The 48th is held by the
+new file alone: a product that stores one operand into the result before
+it reads the other is wrong only when the result is written over that
+other, and it fails the row of calls that write over an operand while
+`test_dilithium_ntt_equiv` and every KAT pass. No mutation tried needed
+the coefficients outside (-q, q) to be seen; those rows are what says the
+rewrite and the kernel it replaces agree there, and by mutation they are
+redundant with the reduced ones.
+
+**What CI measured on `1ba67e9`, which the entry below left to it.** The
+`argon2id-verify` step that had failed passed, and with it `Scalar AES-GCM
+instruction-count invariance` (job 145969005257) and `Constant-Time Gate`;
+`aead-verify-invariance` and both secret-operand jobs, the AArch64 one
+with the control under AArch64 Valgrind, passed; `Security Checks` ran
+both Callgrind controls with both compilers installed. The cost that entry
+left open: the 24 count steps took 504 s where they had taken 83 s, and
+the job 674 s where it had taken 190 s. It is not the slowest job of its
+workflow (the x86-64 secret-operand gate took 956 s on the same commit),
+so nothing waits on it, and the sweeps are left serial: each one's floor
+and drift readings mean what they mean because its runs are in order. The
+A/B lane measured all 18 operations of that commit as recorded.
+
+**A figure that had stopped following its gate (Low; and the gate that was
+missing, section 10).** `CONSTANT_TIME_VERIFICATION.md` said
+`tools/check_ct_markers.py` "pins the 54 declassification points and 85
+optimizer barriers per file" while the tool pinned 87, and would have said
+85 against today's 84: two changes had each moved the pin and its summary
+line, and nothing read the sentence. `tools/check_documented_counts.py`
+reads it now, a family of its own (`ct_markers`) against the pins
+themselves, and the document says 84. Nine tests in
+`tests/test_documented_counts_gate.py`; nine mutations of the family, each
+failing a named one. One survived the first eight tests on its merits: the
+two totals written out in place of the sums, which every test passed
+because every test compared against today's totals. The ninth test moves
+the pins under the function and fails it. Two verdicts of the first run
+were not evidence and were taken again: a mutation that removes a line
+moves the tree's line count, which fails the whole-tree test whatever the
+mutation is.
+
+**Corrections (section 6.6).** The 2026-12-05 entry's carried item said the
+AVX2 transform "still does its last three layers in scalar code through a
+staging array"; it does neither now, and the item is closed.
+`docs/constant-time-testing.md`'s CDQE row described a cure in code that no
+longer exists and says so. The first draft of the kernel's own comment
+said "twelve instructions a vector where one operand is a zeta"; it is
+eleven, and twelve for the general product.
+
+**Not measured, and what would.** The gates under any compiler but the
+three named: CI's gcc 15.2 and the wheel image's gcc compile this file too,
+and this commit's secret-operand lanes are their measurement. cl.exe and
+Apple clang compile it for the Windows and macOS wheels, and the standing
+limits of AGENTS.md section 11 apply to it unchanged: no taint instrument
+runs on either library, and nothing reads the registers a cl.exe library
+leaves.
+Wall-clock on a hosted runner: the benchmark job's figures for this commit
+are the first. An AVX-512 form of the transforms: VPMULDQ on 512-bit lanes
+would halve the vector count again and is not written.
+
+### What CI found in the translation-bound change: a verdict the length of the runner's environment decided — 2026-12-06
+
+**How it was found.** CI on `3a7bd9a`, the commit of the entry below: of
+132 checks, 124 had succeeded, two that run on a schedule only were
+skipped, four jobs of the macOS test matrix were still running when this
+was written, and two had failed, one cause and its roll-up: `Scalar AES-GCM instruction-count invariance` at
+its `argon2id-verify` step (job 145941029524) and `Constant-Time Gate` over
+it. It was not a finding about the library, and not about that commit,
+which changed neither the library nor the driver.
+
+What the entry below left to that run was measured and held.
+`secret-operand-check-arm64` passed every step under the bound of 12 with
+chasing off: the instrument's tests (the probe and its mutant under the
+arm64 front end among them), the gcc step, the clang step that had stopped
+in Valgrind's back end, the adversarial build and both wheel-image steps.
+The four `arm-qemu` jobs installed their packages and passed.
+
+**1. The count gate measured one alignment of the stack and reported it as
+the property (High: a gate whose verdict the runner's environment
+decided).** The accepting class took 2,601 D1 misses and the other seven
+2,605, with instructions and data references equal, reproduced in reverse
+order. The driver verified `tag_good` for one class and `tag_bad` for the
+others, two adjacent 32-byte stack arrays; each derivation walks 8 KiB and
+evicts them, so every verify misses on the tag once for each 64-byte line
+it touches, and which bytes of a frame share a line is decided by where the
+stack starts, which is below the process's environment strings. On one
+host, with 0, 16, 32 and 48 bytes added to the environment, the gate as it
+was gave PASS, FAIL by 24, FAIL by 24, PASS on a gcc 13.3 archive and PASS,
+FAIL by 21, FAIL by 21, PASS on a clang 18.1 one. The same source had
+passed on `f2275a3` at whatever alignment that job drew.
+
+The gate now takes its whole sweep at four starts of the stack (0, 16, 32
+and 48 bytes added to one environment variable, which is the four positions
+a frame can take in a line at a 16-byte stack alignment), and a breach at
+any of them is the verdict; the report prints the worst cross-class delta
+at each, and a pass says how many it is a pass at. With the old driver put
+back, the gate as it is now fails at +16 whatever environment it is started
+in. The twenty steps of that job after the failing one (fourteen more
+count steps, both taint steps, the divide check and the kernel-scoping
+check among them) did not run on `3a7bd9a`; they ran on `f2275a3` and run
+on this commit.
+
+**2. Four drivers gave their classes different addresses (Medium: a
+confound in the instrument).** `argon2id-verify`, and three that showed
+nothing at any of the four alignments on either archive: `aead-verify`
+(two tags, the pointer merged from them by mask: no branch, two addresses),
+`agent-binding` (two bindings) and `kyber-decaps` (one staging buffer,
+copied from one of two static arrays chosen by class). Each now has one
+object for both classes, changed in place by arithmetic on the class byte.
+
+**3. One driver's own code branched on its class when clang compiled it
+(Medium: a confound in the instrument; found replaying this change, not by
+CI).** Every CI step compiles the drivers with `cc`, which is gcc. Run with
+`--cc clang`, `secp256k1-scalarmult` failed on the gcc archive and on the
+clang one alike, "I refs by 1, D refs by 1", on this commit's gate and on
+`3a7bd9a`'s, with a remedy that names the ladder in
+`src/c/ama_secp256k1.c`. The ladder was not it. The driver staged one of
+two scalars into its buffer with a select written as arithmetic,
+`(k_high[i] & mask) | (k_low[i] & ~mask)`, under a comment that called it
+branchless; clang 18.1 at `-O2` vectorises that loop and branches on the
+mask for its second half, in `main`. It is the class of the 2026-12-05
+entries, in the instrument instead of the library. The driver now copies
+one constant and has `ama_consttime_copy` lay the other over it: a call
+the driver's compiler cannot see through, to a routine the
+`consttime-copy` target and the secret-operand gate hold on its own. No
+other count driver selects in its own code.
+
+All twenty-five targets are equal at all four starts with the gcc archive
+under gcc-compiled drivers, with the clang archive under clang-compiled
+ones, and with the gcc archive under clang-compiled ones.
+
+**4. The benchmark runner's build check read the build directory's name as
+configure arguments (High: a gate a path could answer; review of
+`3a7bd9a`).** `--require-build-option` refuses to measure a library whose
+recorded configure line lacks an option. The line ends "(from <tree>)",
+and the check split the whole value into words and looked for the option
+anywhere among them: with `AMA_ENABLE_NATIVE_ARCH=ON` in the cache and a
+build directory named `probe -DAMA_ENABLE_NATIVE_ARCH=OFF extra`, the OFF
+requirement was met by the directory. No tree CI builds is named so. The
+check now reads the words after `cmake` one at a time and stops at the
+first that is not a `-D` argument, so the path is not parsed at all, and a
+value without a compiler, without `cmake` or without arguments where they
+belong records nothing (`TestARunCanRequireTheBuildItsBaselineDescribes`,
+eleven new rows, one of them through the function that writes the line).
+Six mutations of the reader, each failing a row; two of the six passed at
+first, because a guard was redundant for every row then written (the "not
+recorded" prefix; a quote left open after an argument that had been read),
+and each got the row that needs it.
+
+**Tests.** `TestTheVerdictDoesNotDependOnWhereTheStackStarts` in
+`tests/test_ghash_constant_time_gate.py`: the padding reaches the driver at
+each offset with the number of environment entries unchanged; every class
+is measured at every offset; a delta at one offset only is exit 1 and names
+the offset and the ones that were clean; a sweep that could not be taken is
+exit 2; the offset does not outlive the run. One test runs Callgrind on a
+control with no library in it (two stack buffers forty bytes apart, read
+after 128 KiB of other traffic): seen at one start at least with its
+instruction and data-reference counts equal at all, equal everywhere when
+it reads one buffer, and the four starts four different places in a line.
+It runs in `security-checks` and in `secret-operand-check-arm64`, where a
+skip is a failure. A structural test holds the two shapes a class-chosen
+address has had (a conditional between two objects; a pointer merged by
+mask) and is RANGE: a third shape would have to be seen by the sweep.
+`TestADriverDoesNotSelectItsOwnSecret`: the `secp256k1-scalarmult` driver's
+text, compiled by gcc and by clang as the gate compiles it and linked to a
+stub of its two library calls built at `-O0`, counts the same instructions
+and data references for all eight classes under Callgrind. It is a PIN
+where the compiler makes the branch (clang 18.1 on x86-64, measured) and
+SMOKE where it does not (gcc 13.3); where `AMA_CI_REQUIRE_MEMCHECK` is set
+it fails if either compiler is missing, and both jobs that set it now
+install clang by name. A second RANGE test holds the masked-select shape
+out of every count driver's text.
+
+**Mutation (each fails a named test).** No padding; half the padding; the
+variable absent at offset 0; one offset swept; four offsets of one
+alignment; a breach at a later offset not the verdict; a sweep that could
+not run skipped; the offset left set; the count of starts not reported;
+each of the four drivers put back. Thirteen of thirteen. For item 3: the
+masked select put back (both of its tests fail); the same select with the
+complement spelled as an exclusive-or, which the RANGE test does not see
+(the Callgrind test fails); `security-checks` installing valgrind alone;
+a compiler the host lacks, with the flag set. Four of four. Comparing one
+class instead of eight passes the select, which is what the eight are for.
+
+**Corrections (section 6.6).** The entry below says the lane's run on
+`3a7bd9a` "is that measurement" for the bound and the tool under AArch64
+Valgrind; it was taken and is reported above. The `kyber-decaps` driver's
+comment said an unstaged driver "FAILS this gate"; it fails at the
+alignments where its two buffers split a line differently, and three
+drivers stayed unstaged and green. The gate's note on its pinned cache
+geometry said the pinning "makes the miss counts reproducible anywhere the
+tool runs"; they also move with the length of the environment and of the
+driver's path. The `argon2id-verify` driver's comment gave its
+instruction count as 1,415,002; CI measured 1,405,805 on `3a7bd9a`, and
+the comment no longer carries a figure that the next compiler moves. The
+`secp256k1-scalarmult` driver's comment called its masked select
+"branchless"; that was true of the compiler CI uses and of no other that
+was measured. The docstring of the build check said an option "is met only
+by a whole `-DNAME=VALUE` argument of that line"; it was met by a whole
+word of the value, and the value is more than the line.
+
+**Cost.** Four sweeps where there was one. The job's 24 count steps took
+83 s of its 190 s on `f2275a3` (job 145903748554); what they take now is
+this commit's run to say.
+
+**Not measured, and what would.** The cache set a line falls in depends on
+the stack's position modulo 4,096 against the heap's and the image's; four
+of those 256 positions are measured. Static and heap addresses do not move
+with the environment, so a class-chosen address there is measured at the
+one layout the link gives. Nothing here was run under AArch64 Valgrind:
+the control in `secret-operand-check-arm64` and `aead-verify-invariance`
+on this commit are that measurement. No CI step compiles a count driver
+with clang: the stub test holds one driver's own code under both, and the
+other twenty-four were run that way here, once, on x86-64. Whether clang
+on AArch64 made the old select a branch was not measured.
+
 ### What CI found in the vector change: a block Valgrind cannot translate on AArch64, an instrument shown code that did not run, a retry that left out the mirror that was answering — 2026-12-06
 
 **How it was found.** CI on `f2275a3`, the commit of the entry below: of
 133 checks, 124 succeeded, two that run on a schedule only were skipped
-and seven failed. The seven are two causes and their roll-ups: the clang step of `secret-operand-check-arm64` and `Constant-Time
-Gate` over it; four `arm-qemu` jobs and `ARM QEMU Gate` over them. Neither
-was a finding about the library. Both were defects in this tree, and
-reading them found three more.
+and seven failed. The seven are two causes and their roll-ups: the clang
+step of `secret-operand-check-arm64` and `Constant-Time Gate` over it; four
+`arm-qemu` jobs and `ARM QEMU Gate` over them. Neither was a finding about
+the library. Both were defects in this tree, and reading them found three
+more.
 
 **1. Memcheck could not translate the rewritten ML-DSA transform as clang
 builds it (High: a gate that could not decide).** Job 145903748599. The

@@ -694,6 +694,114 @@ class TestEntryPointCounts:
         assert any("native entry points" in p for p in problems), problems
 
 
+class TestConstantTimeMarkerCounts:
+    """The declassification-point and barrier totals must track the gate that pins them.
+
+    CONSTANT_TIME_VERIFICATION.md says ``tools/check_ct_markers.py`` "pins the
+    54 declassification points and 85 optimizer barriers per file" and went on
+    saying 85 while the tool pinned 87, then 84: each change to the pin moved
+    the tool's own summary line and nothing made the sentence follow.  The
+    same shape as the entry-point figures above.
+    """
+
+    @staticmethod
+    def _document(tmp_path: Path, text: str) -> Path:
+        repo = tmp_path / "repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "docs" / "CT.md").write_text(text, encoding="utf-8")
+        return repo
+
+    def test_the_counts_are_the_marker_gates_own(self, tool: ModuleType) -> None:
+        from tools import check_ct_markers as markers
+
+        assert tool.count_ct_markers() == (
+            sum(len(sites) for sites in markers.DECLASSIFY_SITES.values()),
+            sum(markers.BARRIER_SITES.values()),
+        )
+
+    def test_the_counts_follow_the_pins(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Read from the pins each time, not a copy of what they summed to once."""
+        from tools import check_ct_markers as markers
+
+        points, barriers = tool.count_ct_markers()
+        monkeypatch.setitem(markers.BARRIER_SITES, "src/c/not_a_source.c", 5)
+        monkeypatch.setitem(markers.DECLASSIFY_SITES, "src/c/not_a_source.c", ("a", "b"))
+        assert tool.count_ct_markers() == (points + 2, barriers + 5)
+
+    def test_the_right_pair_passes(self, tool: ModuleType, tmp_path: Path) -> None:
+        points, barriers = tool.count_ct_markers()
+        repo = self._document(
+            tmp_path,
+            f"The gate pins the {points} declassification points and {barriers} "
+            "optimizer barriers per file.\n",
+        )
+        assert tool.check_ct_marker_counts(repo) == []
+
+    def test_a_wrong_barrier_count_is_reported(self, tool: ModuleType, tmp_path: Path) -> None:
+        points, barriers = tool.count_ct_markers()
+        repo = self._document(
+            tmp_path,
+            f"pins the {points} declassification points and {barriers + 1} optimizer barriers\n",
+        )
+        problems = tool.check_ct_marker_counts(repo)
+        assert len(problems) == 1 and "optimizer barriers" in problems[0], problems
+        assert f"pins {barriers}" in problems[0], problems
+
+    def test_a_wrong_point_count_is_reported(self, tool: ModuleType, tmp_path: Path) -> None:
+        points, barriers = tool.count_ct_markers()
+        repo = self._document(
+            tmp_path,
+            f"pins the {points - 1} declassification points and {barriers} optimizer barriers\n",
+        )
+        problems = tool.check_ct_marker_counts(repo)
+        assert len(problems) == 1 and "declassification points" in problems[0], problems
+
+    def test_a_claim_wrapped_across_lines_is_checked(
+        self, tool: ModuleType, tmp_path: Path
+    ) -> None:
+        """The live sentence breaks between the barrier figure and its noun."""
+        points, barriers = tool.count_ct_markers()
+        repo = self._document(
+            tmp_path,
+            f"- the tool pins the {points} declassification points and {barriers + 3}\n"
+            "  optimizer barriers per file\n",
+        )
+        assert len(tool.check_ct_marker_counts(repo)) == 1
+
+    def test_the_other_spelling_is_checked(self, tool: ModuleType, tmp_path: Path) -> None:
+        points, barriers = tool.count_ct_markers()
+        repo = self._document(
+            tmp_path,
+            f"{points} declassification points and {barriers + 1} optimiser barriers\n",
+        )
+        assert len(tool.check_ct_marker_counts(repo)) == 1
+
+    def test_the_live_sentence_is_one_of_the_claims_read(self, tool: ModuleType) -> None:
+        """The document this family was written for still carries the claim."""
+        text = (REPO_ROOT / "CONSTANT_TIME_VERIFICATION.md").read_text(encoding="utf-8")
+        assert len(tool._CT_MARKERS_RE.findall(text)) == 1
+
+    def test_the_audit_runs_the_family(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A check ``audit`` does not call is a check the gate does not make."""
+        points, barriers = tool.count_ct_markers()
+        monkeypatch.setattr(tool, "count_ct_markers", lambda: (points, barriers + 1))
+        problems = tool.check_ct_marker_counts(REPO_ROOT)
+        assert any("CONSTANT_TIME_VERIFICATION.md" in p for p in problems), problems
+        calls: list[Path] = []
+
+        def recorded(repo: Path) -> list[str]:
+            calls.append(repo)
+            return ["marker"]
+
+        monkeypatch.setattr(tool, "check_ct_marker_counts", recorded)
+        audited, _families = tool.audit(REPO_ROOT)
+        assert calls == [REPO_ROOT] and "marker" in audited
+
+
 class TestCSuiteCounts:
     """`N C test suites (M translation units)` must track tests/c.
 

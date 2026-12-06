@@ -1617,11 +1617,18 @@ jobs:
       # AMA_CI_REQUIRE_MEMCHECK turns a skip into a failure (INVARIANT-47):
       # this job installs Valgrind, so a tool test that does not run here is
       # a broken lane.  The module's x86-64 tests name their instruction set
-      # (requires_host_isa) and stay skipped.
+      # (requires_host_isa) and stay skipped.  The count gate's module is
+      # here for its two Callgrind tests: that the four stack offsets that
+      # gate measures at are four places in a cache line on this
+      # architecture too, and that the secp256k1-scalarmult driver's own
+      # code counts the same for every class whether gcc or clang (both
+      # installed above) compiled it.
       - name: The instrument's own tests, on the architecture they are written for
         env:
           AMA_CI_REQUIRE_MEMCHECK: "1"
-        run: python -m pytest tests/test_ct_operand_gate.py -m requires_memcheck -q
+        run: |
+          python -m pytest tests/test_ct_operand_gate.py \
+            tests/test_ghash_constant_time_gate.py -m requires_memcheck -q
 
       # Valgrind executes no SVE, and this runner's CPU has none for the
       # dispatcher to select, so the gate below never reaches an SVE2 kernel.

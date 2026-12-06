@@ -196,7 +196,6 @@ BARRIER_SITES: dict[str, int] = {
     "src/c/avx2/ama_aes_gcm_vaes_avx2.c": 2,
     "src/c/avx2/ama_argon2_avx2.c": 2,
     "src/c/avx2/ama_chacha20poly1305_avx2.c": 2,
-    "src/c/avx2/ama_dilithium_avx2.c": 3,
     "src/c/avx2/ama_kyber_avx2.c": 2,
     "src/c/avx2/ama_sha3_avx2.c": 8,
     "src/c/avx512/ama_sha3_x4_avx512.c": 8,

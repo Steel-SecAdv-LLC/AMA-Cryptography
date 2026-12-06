@@ -229,7 +229,7 @@ and the Python suite pass on the repaired tree.
 
 ### Declassification points and barriers that cannot silently fail
 
-- `tools/check_ct_markers.py` pins the 54 declassification points and 85
+- `tools/check_ct_markers.py` pins the 54 declassification points and 84
   optimizer barriers per file, fails any write to a declassified object later
   in its block (the parameter's own `const` decides whether a call writes),
   and requires the argument comment the header asks for.  A point moved

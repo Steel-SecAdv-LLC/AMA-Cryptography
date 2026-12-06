@@ -66,7 +66,7 @@ the SHA3-256 KAT, and `hybrid_combiner`'s test-only HKDF reference).
 | `src/c/dispatch/` | Runtime backend selection |
 | `include/` | Public C ABI; every exported symbol is declared here |
 | `ama_cryptography/` | Python package: crypto_api, key_management, posture, monitoring |
-| `tests/c/`, `tests/` | 112 C test suites, 304 Python test modules |
+| `tests/c/`, `tests/` | 113 C test suites, 304 Python test modules |
 | `tools/check_*.py` | Gate scripts that enforce the invariants |
 
 Design constraints governing all changes:
@@ -630,6 +630,22 @@ every conditional forced to a branch, for which no option was found. Until
 one is measured, a mask that passes here is to be read as passing under the
 compilers named, and a compiler bump in a lane or in the wheel image is a
 change to what this invariant rests on: the lane is re-run, not assumed.
+
+The count gate's stack alignments, carried forward and unassigned
+(CHANGELOG, 2026-12-06; `docs/constant-time-testing.md`, "Where a driver's
+stack starts"). `tools/check_ghash_constant_time.py` takes its cache-miss
+counts at four starts of the driver's stack, the four positions a frame can
+take in a 64-byte line, because until that date one target's verdict moved
+with the length of the runner's environment. What nothing measures: the
+cache set a line falls in, which is the stack's position modulo 4,096
+against the heap's and the image's (four of 256 positions are sampled), and
+a class-chosen static or heap address at any layout but the one the link
+gives. A miss delta that needs one of those is seen only where it happens
+to be measured. Nor does any CI step compile a count driver with a
+compiler other than gcc: one driver whose own choice between two scalars
+clang compiled to a branch on the class was found by hand (same entry),
+that driver is held under both compilers since, and the others were run
+under clang once.
 
 ---
 
