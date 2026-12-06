@@ -4149,11 +4149,13 @@ class TestBuildTargetsNameSomethingTheTreeBuilds:
         assert report.build_targets_checked == 3
 
     def test_the_workflows_name_targets_and_every_one_is_declared(self) -> None:
-        """Non-vacuity: measured 2026-12-05, the workflows name 52 targets
-        (18 written out, 34 through the two fuzzing matrices)."""
+        """Non-vacuity: measured 2026-12-05, the workflows name 48 targets
+        (14 written out, 34 through the two fuzzing matrices).  It was 52
+        while the MinGW lane named four test targets; that lane builds the
+        whole tree now, which names none."""
         report = wf.sweep(REPO_ROOT / ".github" / "workflows")
         assert report.ok, messages(report)
-        assert report.build_targets_checked >= 52
+        assert report.build_targets_checked >= 48
 
     def test_every_declaration_in_this_tree_can_be_read(self) -> None:
         """An unreadable declaration is a target the check would refuse."""

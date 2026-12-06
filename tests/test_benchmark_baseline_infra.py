@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 # One import style throughout: the module object.  This file also patches
 # attributes on the module (monkeypatch through the "benchmarks.benchmark_runner"
@@ -1464,6 +1466,73 @@ class TestARunCanRequireTheBuildItsBaselineDescribes:
         configures = re.findall(r"^\s+cmake -B (\S+)", job, re.M)
         assert configures == ["build-harness"], configures
         assert "pip install -e" in job, "the measured library is the one pip builds"
+
+
+class TestTheHarnessTreeRunsTheReturnAddressTest:
+    """``test_pac_ret_epilogue`` pins a correction only gcc up to 14.2 needs.
+
+    The lanes that run ``ctest`` for AArch64 cross-compile with ubuntu-26.04's
+    gcc 15.2, which emits one authentication and so runs the test's build and
+    refusal rows as SMOKE (measured 2026-12-05).  The hosted AArch64 runner's
+    own gcc is 13.3, and the benchmark job's harness tree is the one tree CI
+    configures with it.  These rows hold the test to that tree: each failed
+    when the thing it names was taken out of the workflow (CHANGELOG,
+    2026-12-05), so each is a PIN of the wiring.  That the image's gcc still
+    has the defect is not something a file can say; the lane's log does.
+    ``ctest`` exits 0 when its pattern matches nothing (measured, cmake
+    4.5.1: 0 without ``--no-tests=error``, 8 with it), which is why the
+    option is part of what is held.
+    """
+
+    @staticmethod
+    def _job() -> dict[str, Any]:
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        job = workflow["jobs"]["benchmark-regression"]
+        assert isinstance(job, dict)
+        return job
+
+    def _harness_commands(self) -> list[list[str]]:
+        steps = [
+            step["run"]
+            for step in self._job()["steps"]
+            if "cmake -B build-harness" in (step.get("run") or "")
+        ]
+        assert len(steps) == 1, f"{len(steps)} steps configure build-harness"
+        joined = steps[0].replace("\\\n", " ")
+        return [shlex.split(line) for line in joined.splitlines() if line.strip()]
+
+    def test_the_harness_step_runs_the_test_and_fails_if_it_is_not_there(self) -> None:
+        commands = self._harness_commands()
+        runs = [command for command in commands if command[0] == "ctest"]
+        assert runs == [
+            [
+                "ctest",
+                *("--test-dir", "build-harness"),
+                *("-R", "^test_pac_ret_epilogue$"),
+                "--no-tests=error",
+                "--verbose",
+            ]
+        ], runs
+
+    def test_the_harness_tree_registers_tests(self) -> None:
+        """Without ``AMA_BUILD_TESTS`` the tree has no test of that name, and
+        ``--no-tests=error`` is what would say so."""
+        configure = self._harness_commands()[0]
+        assert configure[:3] == ["cmake", "-B", "build-harness"], configure
+        assert "-DAMA_BUILD_TESTS=ON" in configure
+        assert "-DAMA_ENABLE_NATIVE_ARCH=ON" in configure
+        registered = (REPO_ROOT / "tests" / "c" / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert "add_test(NAME test_pac_ret_epilogue\n" in registered
+
+    def test_the_aarch64_leg_is_the_image_whose_compiler_has_the_defect(self) -> None:
+        """ubuntu-24.04-arm ships gcc 13.3.  A move of this leg to another
+        image is a change to what the test's PIN rests on, and is made here
+        too, with the new image's compiler measured."""
+        legs = self._job()["strategy"]["matrix"]["include"]
+        arm = [leg["os"] for leg in legs if leg["runner_cpu_class"] == "aarch64"]
+        assert arm == ["ubuntu-24.04-arm"], arm
 
 
 class TestBothRecordsCarryProvenance:

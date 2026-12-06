@@ -95,33 +95,60 @@ AMA_SIMD_CLEAR_REGS void        ama_keccak_f1600_neon(uint64_t state[25]);
 /* ============================================================================
  * Kyber (ML-KEM)
  *
- * ntt / invntt are dispatch-facing.  There is no NEON kyber_poly_add /
- * kyber_poly_sub: the dispatch table's kyber_poly_* slots are wired for SVE2
- * only (see src/c/dispatch/ama_dispatch.c), and the NEON tier reaches the
- * same arithmetic through the compiler's auto-vectorisation of the scalar
- * int16 loops in src/c/ama_kyber.c.  The unwired NEON helpers that used to
- * sit here were removed as unexercised dead code (audit Low); so was the
- * kyber poly_pointwise, scalar code under a NEON name for a slot
- * (dispatch_table.kyber_pointwise) that is NULL on every tier.
+ * Every kernel here is dispatch-facing.  The whole-polynomial loops and the
+ * base multiplication are kernels on this tier because the portable source
+ * is compiled without the SIMD register file (-mgeneral-regs-only), so no
+ * vectoriser makes NEON of its scalar loops any more; src/c/neon/
+ * ama_kyber_neon.c has what that cost before they were written.  (Until
+ * 2026-12-05 this comment said the NEON tier reached that arithmetic
+ * "through the compiler's auto-vectorisation of the scalar int16 loops",
+ * which the option had made untrue.)
  * ============================================================================ */
 AMA_SIMD_CLEAR_REGS void ama_kyber_ntt_neon(int16_t poly[256], const int16_t zetas[128]);
 AMA_SIMD_CLEAR_REGS void ama_kyber_invntt_neon(int16_t poly[256], const int16_t zetas[128]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_pointwise_neon(int16_t r[256], const int16_t a[256],
+                                                       const int16_t b[256],
+                                                       const int16_t zetas[128]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_add_neon(int16_t r[256], const int16_t a[256],
+                                                 const int16_t b[256]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_sub_neon(int16_t r[256], const int16_t a[256],
+                                                 const int16_t b[256]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_reduce_neon(int16_t poly[256]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_tomont_neon(int16_t poly[256]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_poly_normalize_neon(int16_t out[256], const int16_t in[256]);
+AMA_SIMD_CLEAR_REGS void ama_kyber_cbd2_neon(int16_t poly[256], const uint8_t buf[128]);
 
 /* ============================================================================
  * Dilithium (ML-DSA)
  *
- * ntt / invntt / poly_pointwise are dispatch-facing.  The unwired poly_add,
- * poly_sub and power2round helpers that used to sit here were removed: dead
- * code (no caller/test), and the power2round one was additionally incorrect —
- * it failed the FIPS 204 reconstruction and did not match the production
- * scalar dil_power2round (audit Low).  A future dispatch-graph extension must
- * add a correct, tested slot rather than resurrect them.
+ * Every kernel here is dispatch-facing.  The whole-polynomial loops are
+ * kernels on this tier for the reason the ML-KEM ones are (above).  The
+ * poly_add, poly_sub and power2round helpers that once sat here unwired
+ * were removed as dead code, the power2round one being incorrect as well
+ * (it failed the FIPS 204 reconstruction); what replaces them was written
+ * against the scalar forms and FIPS 204's definitions and is held to both
+ * (tests/c/test_ml_dsa_rounding.c, tests/c/test_dilithium_neon_equiv.c).
  * ============================================================================ */
 AMA_SIMD_CLEAR_REGS void ama_dilithium_ntt_neon(int32_t poly[256], const int32_t zetas[256]);
 AMA_SIMD_CLEAR_REGS void ama_dilithium_invntt_neon(int32_t poly[256], const int32_t zetas[256]);
 AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_pointwise_neon(int32_t r[256],
                                        const int32_t a[256],
                                        const int32_t b[256]);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_add_neon(int32_t c[256], const int32_t a[256],
+                                                     const int32_t b[256]);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_sub_neon(int32_t c[256], const int32_t a[256],
+                                                     const int32_t b[256]);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_reduce_neon(int32_t a[256]);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_caddq_neon(int32_t a[256]);
+AMA_SIMD_CLEAR_REGS int ama_dilithium_poly_chknorm_neon(const int32_t a[256], int32_t bound);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_power2round_neon(int32_t a1[256], int32_t a0[256],
+                                                             const int32_t a[256]);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_decompose_neon(int32_t a1[256], int32_t a0[256],
+                                                           const int32_t a[256],
+                                                           int32_t gamma2);
+AMA_SIMD_CLEAR_REGS void ama_dilithium_poly_use_hint_neon(int32_t w[256], const int32_t v[256],
+                                                          const uint8_t flags[256],
+                                                          int32_t gamma2);
 
 /* ============================================================================
  * AES-256-GCM — ARMv8 Crypto Extensions kernel

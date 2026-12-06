@@ -1105,7 +1105,12 @@ def test_the_exit_clear_runs_on_three_cpus_and_as_the_windows_form() -> None:
         "Stack-scrub tests on the Windows x64 build (MinGW, run under Wine)",
         workflow=BUILD_TEST_WORKFLOW,
     )
-    assert "test_stack_scrub test_regs_wipe -j4" in mingw
+    # The whole tree, which holds the four targets run below, and no warning
+    # in it; then the suite.  Each of the three lines was removed from the
+    # step in turn and this failed (PIN, 2026-12-05).
+    assert 'cmake --build build-mingw-tests -j4 2>&1 | tee "$RUNNER_TEMP/mingw-build.txt"' in mingw
+    assert "if grep -n 'warning:' \"$RUNNER_TEMP/mingw-build.txt\"; then" in mingw
+    assert "ctest --test-dir build-mingw-tests --output-on-failure" in mingw
     assert '"$wine" build-mingw-tests/bin/test_regs_wipe.exe' in mingw
     assert "set -euo pipefail" in mingw, "without pipefail the exit status is tee's"
     assert (

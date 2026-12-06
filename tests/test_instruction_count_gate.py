@@ -935,3 +935,105 @@ def test_the_reference_is_built_and_compared_on_every_run() -> None:
     for s in (step, build, compare):
         assert "if" not in s, f"step {s.get('name')!r} is conditional: {s.get('if')!r}"
     assert (build.get("env") or {}).get("BASE") == f"${{{{ steps.{step_id}.outputs.sha }}}}"
+
+
+# --------------------------------------------------------------------------
+# Two architectures
+#
+# The lane measured x86-64 only until 2026-12-05.  A build option that takes
+# the SIMD register file away from the portable source on AArch64 had by then
+# cost ML-KEM 15 to 17% more instructions there, and ML-DSA signing 8.6%, for
+# four weeks, with every lane green: nothing counted instructions on that
+# architecture, and the wall-clock floors for it sat up to 50% under what the
+# runner measures.  The lane is a matrix now, and these rows hold the AArch64
+# leg in it.
+# --------------------------------------------------------------------------
+
+ACK_AARCH64_PATH = REPO_ROOT / "benchmarks" / "instruction-count-acknowledgements-aarch64.json"
+
+
+def _ab_job() -> dict[str, Any]:
+    workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    job = workflow["jobs"][AB_JOB]
+    assert isinstance(job, dict)
+    return job
+
+
+def _ab_legs() -> dict[str, dict[str, str]]:
+    legs = _ab_job()["strategy"]["matrix"]["include"]
+    assert isinstance(legs, list)
+    return {str(leg["arch"]): {str(k): str(v) for k, v in leg.items()} for leg in legs}
+
+
+def test_the_ab_lane_measures_aarch64_as_well_as_x86_64() -> None:
+    """Both legs exist, each on a runner of its own architecture.
+
+    The AArch64 leg is native: callgrind counts what the CPU's own instruction
+    set executes, and the hosted AArch64 label is where dudect.yml already
+    runs it.  ``fail-fast`` is off so that one architecture's result is not
+    cancelled by the other's.
+    """
+    job = _ab_job()
+    legs = _ab_legs()
+    assert sorted(legs) == ["aarch64", "x86-64"], sorted(legs)
+    assert job["runs-on"] == "${{ matrix.os }}", job["runs-on"]
+    assert legs["aarch64"]["os"] == "ubuntu-24.04-arm"
+    assert legs["x86-64"]["os"] == "ubuntu-26.04"
+    assert job["strategy"].get("fail-fast") is False, "one leg's failure would cancel the other"
+    assert "if" not in job, f"the job is conditional: {job.get('if')!r}"
+
+
+def test_each_leg_is_compared_under_its_own_acknowledgements() -> None:
+    """A count moves on one architecture and not the other, so neither file serves both.
+
+    The comparison reads the file its leg names, and the uploaded measurements
+    carry the leg's name: two legs uploading under one artifact name fail the
+    second upload.
+    """
+    legs = _ab_legs()
+    files = {arch: REPO_ROOT / leg["acknowledgements"] for arch, leg in legs.items()}
+    assert files["x86-64"] == ACK_PATH
+    assert files["aarch64"] == ACK_AARCH64_PATH
+    for arch, path in files.items():
+        assert path.is_file(), f"the {arch} leg names {path}, which does not exist"
+
+    names = {str(s.get("name")): s for s in _ab_steps()}
+    compare = str(names["Compare head against the reference"]["run"])
+    assert '--acknowledgements "${{ matrix.acknowledgements }}"' in compare, compare
+    assert compare.count("--acknowledgements") == 1, compare
+    upload = names["Upload measurements"]
+    assert "${{ matrix.arch }}" in str(upload["with"]["name"]), upload["with"]
+
+
+def test_the_shipped_aarch64_acknowledgements_are_well_formed(gate: ModuleType) -> None:
+    """The gate's own loader accepts the file, and every entry is a measurement."""
+    document = json.loads(ACK_AARCH64_PATH.read_text(encoding="utf-8"))
+    entries = gate.load_acknowledgements(ACK_AARCH64_PATH)
+    assert entries, "an empty acknowledgements file gates nothing"
+    assert len(str(document.get("merge_base", ""))) == 40, "no merge-base is recorded"
+    assert "gcc" in str(document.get("measured_on", "")), "no toolchain is recorded"
+    for operation, entry in entries.items():
+        assert entry["from"] > 0 and entry["to"] > 0, operation
+        delta = (entry["to"] - entry["from"]) / entry["from"] * 100.0
+        assert (
+            abs(delta) > document["tolerance_percent"]
+        ), f"{operation} is acknowledged at {delta:+.2f}%, inside the tolerance"
+        assert abs(delta - entry["delta_percent"]) < 0.01, f"{operation}: delta_percent is wrong"
+        assert len(entry["reason"]) >= 40, f"{operation} gives no real reason"
+        assert entry.get("commits"), f"{operation} names no commit"
+
+
+def test_the_shipped_aarch64_acknowledgements_do_not_fail_the_next_pull_request(
+    gate: ModuleType, tmp_path: Path
+) -> None:
+    """The file as the first A/B run after the merge reads it: every entry landed."""
+    shipped = json.loads(ACK_AARCH64_PATH.read_text(encoding="utf-8"))["acknowledgements"]
+    after_merge = {name: int(entry["to"]) for name, entry in shipped.items()}
+    result = _run(
+        gate,
+        _measured(tmp_path / "reference", dict(after_merge), fingerprint=OTHER_FINGERPRINT),
+        _measured(tmp_path / "head", dict(after_merge), fingerprint=OTHER_FINGERPRINT),
+        "--acknowledgements",
+        str(ACK_AARCH64_PATH),
+    )
+    assert result == 0

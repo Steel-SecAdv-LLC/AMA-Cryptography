@@ -29,6 +29,508 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The vector code a build option took away on AArch64: fifteen kernels, a Keccak default that was the slower kernel, the transforms rewritten, and a lane that counts instructions there — 2026-12-05
+
+**How it was found.** Not by a red check. CI on `2748418`, the commit of the
+entry below, finished with nothing failed: 130 of 132 checks succeeded and
+the two that run on a schedule only were skipped (run 47558030059). What
+follows came from reading what the AArch64 benchmark job printed instead of
+what it concluded. Its figures on the hosted Neoverse-N2, as the median of
+the eight runs of this branch found on that CPU, against the one run found
+of the tree this branch started from (job 128330161289): `kyber_keygen`
+6,267 to 5,619 ops/s (-10.3%), `kyber_encapsulate` 20,979 to 18,809
+(-10.3%), `dilithium_keygen` 2,163 to 2,012 (-7.0%), `dilithium_sign` 3,545
+to 3,308 (-6.7%), `full_package_create` 1,884 to 1,743 (-7.5%),
+`hkdf_derive` 208,869 to 198,489 (-5.0%). Every one of those runs passed.
+None of it reached `main`: the cause is in this branch, and is four weeks
+old.
+
+**1. A build option took the compiler's vector code with it (High: a
+regression of a tenth of ML-KEM's throughput on one architecture that no
+gate could see; rank 4, and nothing of rank 1 to 3 was wrong).** On
+2026-11-08 this branch began compiling the portable C with
+`-mgeneral-regs-only` on AArch64, because gcc moved secret words between
+the general and SIMD register files with `FMOV`, which Arm's DIT list does
+not name (INVARIANT-12). The option does what it says: no SIMD register,
+so no auto-vectorised loop either. Until then gcc had made NEON of the
+whole-polynomial loops of `ama_kyber.c` and `ama_dilithium.c`, and the
+dispatch table left their slots NULL on the NEON tier with comments saying
+the compiler did the work. After it, they ran one coefficient a step.
+Counted exactly (gcc 13.3, the Release build `setup.py` makes, one
+instruction per translated block under qemu-aarch64 8.2.2 as a Neoverse-N2,
+`main` against `2748418`): ML-KEM-1024 key generation 879,368 to 1,027,637
+instructions (+16.9%), encapsulation +14.7%, decapsulation +15.0%; ML-DSA-65
+signing 4,499,306 to 4,884,348 (+8.6%), key generation +4.9%, verification
++4.4%. By function, in a key generation: the base multiplication 39,252 to
+119,200, `poly_tobytes` 2,912 to 33,232, CBD 4,072 to 11,688; in a
+signature: `dil_poly_add` 37,152 to 188,664, the reductions 25,816 to
+124,750, Decompose 26,140 to 104,476, the norm check 19,058 to 56,366.
+
+*Why nothing said so (section 10: the gate's defect as well).* The
+instruction-count lane, which holds exactly this class at 2%, measured
+x86-64 only. The wall-clock floors for AArch64 were measured in August on
+the N2 and never re-based: on `b2b5001`, the commit that added the option,
+that CPU measured `kyber_keygen` 53.1% above its floor (job 128658559911),
+so a tenth could go missing under it, and did. The floor-drift
+acknowledgements for `ama_kyber.c` and `include/ama_dispatch.h` recorded
+that run as "passed every floor on both runner classes"; that sentence was
+true and was the whole of the evidence. They are corrected in place.
+
+*What is changed.* The option stays; the arithmetic is written out. Fifteen
+NEON kernels, each in instructions the DIT list names and each cleared at
+exit like every other kernel (`AMA_SIMD_CLEAR_REGS`): for ML-KEM the
+polynomial add, subtract and Barrett reduction, conversion to the
+Montgomery domain, normalisation to [0, q-1], the base multiplication and
+the eta = 2 sampler; for ML-DSA add, subtract, reduce, the conditional add
+of q, the infinity-norm check, Power2Round, Decompose and UseHint. Ten
+slots are appended to the dispatch table for the ones that had none
+(append-only; the existing layout is unchanged), and `ama_kyber.c` and
+`ama_dilithium.c` call through a slot where it is non-NULL and keep their
+scalar statements where it is not. On x86-64 every new slot is NULL: four
+of the ML-DSA loops and the ML-KEM normalisation keep their SSE2 forms and
+are compiled without the slot, and the rest cost one load and one
+not-taken branch a polynomial (the recorded x86-64 counts move by at most
+0.02%; below).
+
+`tests/c/test_kyber_neon_equiv.c` and `tests/c/test_dilithium_neon_equiv.c`
+hold each kernel to the scalar statements and, where FIPS 203 or 204
+defines the function, to the definition: every int16 value at each of the
+eight lane positions for the ML-KEM reductions; every coefficient value in
+[-2q, 2q] for the ML-DSA reduction; every octet value at every position for
+CBD2; one coefficient at the bound, at every position, for eleven bounds,
+for the norm check. Each also requires its slot to hold the kernel, so a
+kernel that is correct and not wired fails. `tests/c/test_ml_dsa_rounding.c`
+runs the four rounding functions over every input in [-(q-1), q-1] through
+whatever the build dispatches to, which is these kernels on AArch64.
+Thirty-eight mutations, on AArch64 under QEMU (gcc 13.3), every one caught:
+
+| Mutation (12 ML-KEM, 18 ML-DSA, 8 wiring) | Tests failing |
+|---|---|
+| ML-KEM add/subtract exchanged (2) | the equivalence test, `test_kyber_poly_equiv`, `test_kat`, one of `test_kyber_cpa`/ACVP |
+| ML-KEM reduce skips the last vector | the equivalence test, `test_kyber_poly_equiv` |
+| to-Montgomery constant off by one | the equivalence test, `test_kat`, `test_kyber_cpa` |
+| normalise without its last add of q | the equivalence test, `test_kyber_compress`, `test_kat`, ACVP, `test_kyber_cpa` |
+| normalise without its first add of q | the equivalence test, `test_kyber_compress` |
+| base multiplication: zeta signs, a wrong product, zetas one group early (3) | the equivalence test, `test_kat`, ACVP (and `test_kyber_cpa` for two) |
+| CBD2: pairs swapped, wrong bit pairing, halves swapped (3) | the equivalence test, `test_kyber_cbd2_equiv`, `test_kat`, ACVP |
+| ML-DSA add/subtract exchanged (2) | the equivalence test, `test_kat` |
+| ML-DSA reduce rounds at 2^21; skips the last vector (2) | the equivalence test |
+| conditional add of q is a no-op | the equivalence test, `test_ml_dsa_rounding` |
+| norm check: accepts the bound, folds two lanes of four (2), no absolute value, skips the last vector (5) | the equivalence test |
+| Power2Round low part not centred | the equivalence test, `test_ml_dsa_rounding`, `test_kat` |
+| Decompose: wrong multiplier, low part not centred (2) | the equivalence test, `test_ml_dsa_rounding`, `test_kat` |
+| Decompose without the clamp of 44 | the equivalence test, `test_ml_dsa_rounding` |
+| UseHint: flag pairs or halves swapped (2) | the equivalence test, `test_ml_dsa_rounding`, `test_kat` |
+| UseHint without the wrap of 44; steps at r0 = 0 (2) | the equivalence test, `test_ml_dsa_rounding` |
+| a kernel not wired (6) | the equivalence test's slot row (and `test_kyber_cbd2_equiv` for CBD2) |
+| ML-DSA add wired to the subtract kernel | the equivalence test's slot row, `test_kat` |
+| the three ML-KEM loops not wired | the equivalence test's slot row |
+
+Thirteen of the thirty arithmetic mutations fail no known-answer test: the
+published vectors do not reach a reduction's last vector, a norm at the
+bound, or the narrow gamma2. Those rows are PINs held by the equivalence
+tests alone.
+
+**2. The default Keccak on AArch64 was the slower kernel (Medium: the wrong
+kernel in every process that turns the auto-tune off; found while
+attributing the first).** The dispatcher installed `ama_keccak_f1600_neon`
+on every AArch64 host and left the start-up auto-tune to take it out. The
+auto-tune did, on every host CI has a reading from: its own verdict lines
+put the kernel 2.39 times slower than the portable permutation on a
+Neoverse-N2 and 3.10 and 3.20 times slower on a Neoverse-V3 (jobs
+128658559911, 145792650611, 145495866875). The kernel computes theta's
+column parities in vectors and everything else in general registers, so
+each round moves five words out of the SIMD file and five back: 7,868
+instructions a permutation against 3,585. With `AMA_DISPATCH_NO_AUTOTUNE=1`
+-- the documented way to avoid the start-up cost, and how the
+secret-operand gate, dudect and the instruction counts run -- the slower
+kernel was what every SHA-3, SHAKE, HMAC, HKDF, ML-KEM and ML-DSA call
+used, and a default that depends on a timing heuristic hid it from every
+gate that disables the heuristic.
+
+The single-state slot now holds the scalar baseline by default on every
+host. The NEON kernel is unwired, not removed:
+`AMA_DISPATCH_ONLY=sha3-neon` installs it, and the KAT and stack sweeps of
+INVARIANT-45 run under that pin as before. The file's header called it
+"NEON-optimized" and promised a 2-way permutation that was never in it;
+both are corrected (section 6.6), as are `README.md`, `ARCHITECTURE.md`,
+`ENHANCED_FEATURES.md` and `wiki/Performance-Benchmarks.md` where they named
+it as what AArch64 runs or what the auto-tune times, and the defence-layer
+dashboard's SHA3-256 caption, which read "AVX2/NEON accelerated" for a hash
+no vector kernel computes on either architecture (`assets/defense_layers.png`
+is regenerated, alone: it draws no measurement, and the performance
+dashboard and the manifest's record of what that one rendered are as they
+were).
+`ama_dispatch_info_t` still reports `sha3 = NEON` there: the struct records
+detected tiers, which the header says in capitals and the instruction-count
+gate relies on, and "a kernel the tier admits and the default does not
+wire" is now the fifth divergence that header lists.
+
+`tests/c/test_dispatch_keccak_default.c`, five rows. With the old default
+restored, the rows that fail are "no kernel but the baseline held the slot
+when the auto-tune began" and "with the auto-tune off and no pin the slot is
+the baseline" (PINs); the two rows that read the slot after the auto-tune
+has run pass, because it had already reverted the kernel, which is how the
+default went unnoticed, and are SMOKE under that mutation. With the pin
+made to answer UNSUPPORTED, and with it honoured but installing the
+baseline, the pin row fails (PIN).
+
+**3. The transforms.** With the loops and the permutation out of the way
+the profile of an ML-DSA signature was two functions: the inverse and
+forward NTT, 3.7 of 8.9 million instructions. Both kernels did one layer a
+pass, loaded and stored every vector at every layer, did the layers whose
+butterflies sit inside one vector in scalar code through a staging array,
+and multiplied in nine instructions. Rewritten, for both schemes:
+
+- *Two layers a pass.* Layers `len` and `len/2` touch the same four
+  vectors, so they are loaded once and stored once.
+- *The last layers inside the vector.* The pairs' two sides are separated
+  by `TRN`/`UZP` on 64- and 32-bit lanes, multiplied as whole vectors, and
+  interleaved back; no scalar code, no staging array.
+- *A Montgomery product by a constant in four instructions.* With `zq = z *
+  qinv` computed once a zeta: `t = b * zq`, `hi = SQDMULH(b, z)`, `u =
+  SQDMULH(t, q)`, `r = SHSUB(hi, u)`. The two doubling high halves share
+  their low word (`b * z` and `t * q` agree modulo 2^16, or 2^32), so the
+  halved difference is the exact Montgomery quotient, bit for bit what the
+  scalar `montgomery_reduce` returns. The one input on which a doubling
+  high half saturates is both operands equal to the most negative value,
+  which a zeta never is.
+- *ML-KEM's first inverse layer in 32 bits.* The scalar code subtracts in
+  `int` and reduces the 32-bit product; a 16-bit lane wraps the difference
+  first. That layer widens (`SSUBL`), and the later ones, whose inputs are
+  bounded by q + q/2, stay in 16.
+
+The ML-DSA pointwise product became the same five-instruction form
+(`ama_dilithium_poly_pointwise_neon`, nine before), exact on every pair but
+-2^31 times -2^31.
+
+Per call (gcc 13.3, the lane's build, qemu-aarch64 8.2.2 `-cpu
+neoverse-n1`): ML-KEM forward 8,265 to 1,374 instructions, inverse 9,743 to
+2,025; ML-DSA forward 14,235 to 2,767, inverse 16,731 to 3,309; the
+pointwise products of one signature 340,688 to 255,914.
+
+The equivalence tests gained the transforms and the product. The reference
+is the scalar loop, statement for statement, in the test; the zeta table is
+random for each of 2,048 trials, so a zeta read from the wrong place is a
+wrong answer and not a coincidence of the real table's symmetries; the
+coefficients range over all of int16 (int32 for ML-DSA, and |a| < q), with
+runs of the two extreme values of every length to 128. Forty-six mutations
+of the transforms (24 ML-KEM, 22 ML-DSA: each layer's zeta order, sides and
+signs, the reductions, the final scaling, the constant product) and five of
+the pointwise product, all caught. Two ML-KEM mutations fail the new rows
+and nothing else in the suite: the first inverse layer's difference taken
+in 16 bits, and that layer's sum left unreduced; no published vector
+carries a coefficient that far. Two more fail only the two equivalence
+tests. For ML-DSA the rows are PINs held redundantly (section 6.3) with
+`test_dilithium_ntt_equiv` and the known answers. Two further mutations of
+the product survive because they are not mutations: rounding the high half
+of `a * b`, and halving the two high halves separately, return the same
+value on every input, by the shared-low-word argument above. Rounding the
+high half of `t * q` does not, and is caught.
+
+*Constant time (INVARIANT-12), read from the objects.* Every instruction of
+both NEON objects against Arm's DIT list, by the gate's own listing, for gcc
+13.3 and 15.2: the only mnemonics off the list are `MOVI`/`MVNI`
+(immediates, and the exit's register clear) and, in the two ML-KEM
+transforms, `FMOV` from a general register into a vector one (clang 18.1
+writes the same classes, with the `FMOV` in the ML-DSA transforms as well).
+Those move zetas, loaded from the public table; the secret-operand gate's
+AArch64 lane is what holds that no secret reaches one, and its run on this
+commit is the measurement. *Dead stack (INVARIANT-6).* The compiler spills
+vectors into the transforms' frames (fourteen in ML-KEM's forward
+transform), so the kernels are not "nothing left to erase"; the spills are
+dead stack below a scrubbed entry point and are cleared by its wipe, which
+`tests/c/test_stack_scrub.c` measures under the `kyber-ntt-neon` and
+`dilithium-ntt-neon` pins.
+
+**4. The auto-tune cache key (Medium: a cached verdict about a kernel the
+library no longer contains).** `AMA_DISPATCH_CACHE_FILE` replays the
+auto-tune's verdicts in later processes, keyed by the detected levels. This
+change replaces four kernels a verdict is about and moves no level, so a
+file written before it would have been honoured: a transform once found
+slower than scalar code would have stayed reverted, with a kernel six times
+shorter in its place. The key's version is `v3`; every older file misses
+and is measured again once. `tests/c/test_dispatch_cache_file.c` plants the
+previous version's file for the host it runs on (the file a child process
+has just written, its key rewritten, with a line no library writes) and
+requires it replaced, after a control that plants the same line under the
+current key and requires the file left alone. Three mutations
+(x86-64, gcc 13.3): the key written as `v2` again fails the new row; a
+loader that compares keys from the first bar on, which honours the old
+file, fails it; a save on a hit as well as on a miss fails the control.
+
+**5. The Barrett step outside the range anything had fed it (Low: undefined
+behaviour by the compiler's reading of an intrinsic, on inputs no
+known-answer test reaches).** The equivalence tests now feed
+`ama_kyber_poly_reduce_neon` the whole `int16_t` range, which the scalar
+form is defined on. Below -29,961 the quotient is -10 and the low product
+`t*q` wraps; the kernel then took `a - t*q` with `vsubq_s16`, which
+`arm_neon.h` writes as a subtraction of signed vector types, and gcc 15.2's
+`-fsanitize=undefined` aborted on it in both tests the first time the
+AArch64 UBSan lane's commands were run on this tree under QEMU. The
+instruction is the same `SUB` and its result was the right residue; the
+earlier audit fixed the same class for the multiply and left the subtract.
+The step is now one multiply-subtract on unsigned lanes (`vmlsq_u16`), and
+gcc 13.3 emits the same number of instructions for every function of the
+object, with the same mnemonics. With `vsubq_s16` back, both tests abort in
+that lane (PIN there, SMOKE in a build without the sanitizer). Every other
+test of that run passed, the KATs and the pinned sweeps among them, so
+nothing they drive reaches the range; whether some input to the library
+does was not established, and with the step defined it no longer needs to
+be.
+
+**6. The lane.** `instruction-count-regression` is a matrix of two legs,
+x86-64 and AArch64, each native (callgrind runs on the hosted AArch64
+runners; `dudect.yml` uses it there), each with its own acknowledgements
+file, `fail-fast` off. Four rows in `tests/test_instruction_count_gate.py`
+hold the leg, its runner, its file and the artifact name; eleven mutations
+of the workflow and of the file, all caught by one of the first three. The
+fourth row, that the shipped file does not fail the first run after the
+merge, fails with an entry inside the tolerance and with one the loader
+refuses, and so does the third: that property is held twice.
+
+`benchmarks/instruction-count-acknowledgements-aarch64.json` is new, and
+its values are predictions: no run of that leg existed when it was written.
+They are this tree and the merge-base built by the lane's own commands with
+aarch64-linux-gnu-gcc 13.3.0 and counted from qemu-aarch64 8.2.2's trace at
+one instruction per translated block (`-cpu neoverse-n1`, auto-tune off, N
+= 2 minus N = 1). The leg's first run is the test of them, and an entry
+that is more than 2% from what the runner measures fails it by design.
+
+| Operation | merge-base | this tree | |
+|---|---|---|---|
+| `sha3_256` (1,024 octets) | 63,710 | 30,030 | -52.9% |
+| `sha3_512` | 118,997 | 54,985 | -53.8% |
+| `hmac_sha3_256` | 88,039 | 41,817 | -52.5% |
+| `hkdf_derive` | 65,189 | 32,540 | -50.1% |
+| `kyber_keygen` | 863,164 | 427,567 | -50.5% |
+| `kyber_encapsulate` | 920,491 | 452,805 | -50.8% |
+| `kyber_decapsulate` | 1,088,171 | 534,385 | -50.9% |
+| `dilithium_keygen` | 1,985,484 | 1,048,183 | -47.2% |
+| `dilithium_sign` | 8,853,857 | 3,683,877 | -58.4% |
+| `dilithium_verify` | 2,004,601 | 993,328 | -50.4% |
+| `sha512` | 26,010 | 24,958 | -4.0% |
+| `ed25519_keygen` | 173,098 | 162,391 | -6.2% |
+| `ed25519_sign` | 397,167 | 371,948 | -6.3% |
+| `aes_256_gcm_encrypt` | 6,991 | 6,441 | -7.9% |
+| `chacha20poly1305_encrypt` | 15,970 | 17,091 | +7.0% |
+| `secp256k1_ecdsa_sign` | 766,887 | 796,262 | +3.8% |
+| `ed25519_verify` | 325,887 | 327,739 | +0.6% (no entry) |
+| `x25519_scalarmult` | 377,216 | 376,957 | -0.1% (no entry) |
+
+*What the table is and is not.* It is the configuration the lane measures:
+auto-tune off, where the merge-base runs the NEON Keccak. A process that
+leaves the auto-tune on had the portable permutation after its first call
+already, so the Keccak half of those reductions is not a gain there.
+Measured, each tree replaying a cache with the verdicts the hosted CPUs give
+the merge-base (the Keccak slot reverted, the four transforms kept): ML-KEM
+falls 13.7%, 17.5% and 19.5% (key generation 495,465 to 427,573,
+encapsulation 548,536 to 452,806, decapsulation 664,163 to 534,493) and
+ML-DSA 10.6%, 45.3% and 18.4% (1,172,726 to 1,048,185; 6,735,489 to
+3,683,883; 1,217,655 to 993,236), which is the kernels and the transforms.
+The four SHA-3 rows rise there, by 1.8% to 6.0% (`sha3_256` 29,112 to
+29,926, `hkdf_derive` 30,591 to 32,436): the permutation is the same code in
+both trees, and a per-function profile of the two puts the difference in
+INVARIANT-6 work this branch added before this change -- 38 instructions a
+permutation clearing its 25 lanes, and the exit's frame wipe (329 of
+`sha3_256`'s 814, 1,329 of `hkdf_derive`'s 1,845, `memset` included). Those
+are the price of the clears and are left in place. The two rows that rise
+are costs of invariants, attributed in the file and left in place:
+ChaCha20's keystream XOR is eight octets at a time in general registers
+where the merge-base's was sixteen in a vector (+423), and the secp256k1
+fixed-base table select is scalar (+18,340); each is `-mgeneral-regs-only`
+keeping a secret out of an unlisted move, plus the stack and register clears
+of INVARIANT-6. The instrument has a step of its own, about 106
+instructions, and where it comes from was narrowed and not found. A
+statically linked driver is exact: twelve runs each at N = 1 and N = 2, one
+total each, the same at fourteen environment sizes, and at six load
+addresses when linked position-independent. A dynamically linked,
+position-independent one, which is what the lane builds, gave two totals 106
+apart for the same command (three runs of eight), so a difference of two
+runs carries that step: `aes_256_gcm_encrypt` read 6,335, 6,441 and 6,547 in
+five readings. The table above is one session's readings of static drivers;
+read again after the cache key and the Barrett step changed, eight rows of
+this tree sit one step from it (`sha3_256` 29,926, `sha512` 25,070) and the
+rest within 42 instructions; that earlier session's step was not reproduced.
+The step is 0.35% of `sha3_256`, under 0.1% of the ML-KEM and ML-DSA rows
+and 1.6% of `aes_256_gcm_encrypt`, the one entry it could carry past the
+gate's 2%. The lane divides it by ten (callgrind at N = 10 and 20) and
+Valgrind places a client at fixed addresses, which is why the x86-64 leg
+reproduces to the instruction; whether the AArch64 leg does is that leg's
+first run.
+
+*Start-up.* The auto-tune times the four transforms and nothing else on
+this tier now. Its cost with the cache cold, by the same trace:
+961,140,572 instructions, against the lane's ceiling of 3,000,000,000.
+
+**7. The Windows build a GNU compiler makes (Medium: a build whose
+warnings nothing read, and a test tree that had never finished
+building).** Found by replaying the MinGW lane before this push and reading
+what the compiler printed. The lane built four test targets and ran them;
+its log on `2748418` (job 145792947430, green) holds 59 warning lines at 18
+places in the library, and the same build of every target stopped on
+`tests/c/test_dispatch_cache_file.c`, which was guarded on `_MSC_VER` while
+the cache it tests is compiled out on `_WIN32`: `O_NOFOLLOW` and a
+two-argument `mkdir()` are not in that C library, so `cmake --build` of a
+MinGW test tree had never completed, on `main` or here. What they were, and
+what each is now:
+
+- *A function pointer through an object pointer.* `AMA_CALL_ONCE` passed
+  the initialiser to `InitOnceExecuteOnce` by a cast ISO C does not define,
+  at every call site, and `ama_dispatch.c` kept a second copy of the
+  primitive with the same cast. There is one primitive
+  (`src/c/internal/ama_once.h`), and the address crosses in a union held in
+  a register. *The first form of this fix was a defect, caught before it
+  was pushed:* it passed the address of a local, which made every function
+  a call site is inlined into a stack-protector frame,
+  `ama_secure_stack_wipe()` among them, and `tests/c/test_stack_wipe_coverage.c` failed under Wine
+  with eight bytes of that frame unwritten (PIN: the test, by that
+  failure). With the union the function disassembles as it did before the
+  change, and `test_concurrent_init` passes there.
+- *Code Windows does not call.* Two auto-tune predicates, three stubs of
+  the cache's file functions and four saved slot values were compiled on
+  Windows, where nothing uses them. The predicates and the values are
+  inside the region the auto-tune is built in; the stubs are gone.
+- *ELF visibility on PE.* `__attribute__((visibility("hidden")))` is not a
+  PE notion and the compiler said so wherever it met one; the two macros
+  and eight definitions that write it are guarded on `!_WIN32`. The symbols were never exported
+  there: the DLL's export table is the generated `.def`, and the lane reads
+  it back (104 of 104).
+- *An MSVC pragma.* `#pragma comment(lib, "bcrypt.lib")` is for cl.exe and
+  clang-cl and is guarded on `_MSC_VER`; a GNU build is given `bcrypt` by
+  the build files, as before.
+- *The tests.* `test_dispatch_cache_file.c` is guarded on `_WIN32` and
+  skips there with the other cache test; `test_first_call_residue.c`
+  includes the register-file header only where it runs. GCC on that target
+  checks a `printf` call against the Microsoft format as well as the
+  header's, and reports a `%zu` the function called accepts: every `%zu`
+  under mingw-w64 13's headers, every fortified `snprintf` under 11's. The
+  tests are compiled there without the built-in declarations of four
+  `printf` functions, so the header's is the one checked; three planted
+  format errors (a wrong type twice, a missing argument) are still
+  reported, on both header versions, with the option and without. That is
+  a compile option naming four functions on one target, not a disabled
+  diagnostic: `-Wformat=2` is unchanged.
+
+After it: the library, the DLL and every test, zero warnings, with gcc
+13-win32 on mingw-w64 11 (Ubuntu 24.04) and on mingw-w64 13 (Ubuntu 26.04,
+the runner's image); and the C suite under Wine for the first time, 181
+tests, none failed in each of three runs with Wine 10.0 in that image
+(sixty skip: forty-eight are other instruction sets' kernels, twelve are
+POSIX-only probes, each printing which). The run before those, under Wine
+9.0, reported two failures, `test_field_bench` and `test_concurrent_init`,
+both the loader's (`c0000135`, `libwinpthread-1.dll` not on Wine's path in
+this session's set-up); with the directory named both pass, and the lane
+names it.
+
+*The gate (section 10: a class nothing read needs something that reads
+it).* The lane now builds the whole tree in both MinGW configurations,
+fails on any line with `warning:`, and runs `ctest` under Wine after its
+four checked runs. Both steps were replayed as written on a copy of the
+tree in an Ubuntu 26.04 root and passed; with the pragma's guard removed
+the test step failed on the three warnings it printed, and with one
+visibility guard removed both steps failed (PIN, each).
+`tests/test_stack_scrub_surface.py` holds the three lines of the step
+(each removed in turn: the test fails). The workflows name 48 build
+targets now and not 52, the lane's four being built with the tree, and the
+non-vacuity floor in `tests/test_workflow_command_checks.py` says 48. *Not measured:* cl.exe compiles the
+once-primitive, the guards and the pragma too, and nothing here can run
+it; the Windows jobs of this commit are that measurement.
+
+**What `2748418`'s run measured that the entries below listed as not
+measured.** The unnamed CPU. The benchmark job drew it (job 145792650611):
+a Neoverse-V3, for which gcc 13.3's driver resolved `-march=native` to
+`-march=armv8-a+crc+lse+rcpc+rdma+dotprod+fp16fml+rng+sb+sve2-sm4+sve2-aes+sve2-sha3+sve2-bitperm+i8mm+bf16+flagm+pauth`
+-- the default architecture and the kernel's extension list, as the entry
+two below inferred. `cmake/ama_pac_ret.cmake` read the pair (`TWICE`),
+built without `+pauth`, read `ONCE`, and the two stack tests that had died
+of SIGILL there passed all 130 entry points, and the benchmark its twenty
+rows, 9.6% to 101.0% above the floors. *Corrections, section 6.6:* the
+entry below ends "what the driver answers on the unnamed CPU is still not
+measured", and the entry two below gives the flags as "an inference from
+two logs, not a reading"; both were true when written and are answered by
+that job. `tests/c/pac_ret_epilogue.cmake` now carries the answer verbatim
+and holds the classifier and the removal to it.
+
+*Where that test is a PIN in CI.* Its build and refusal rows fail only under
+a compiler that has the defect, and its header said CI's AArch64 gcc is
+13.3. That is the hosted runner's native compiler; the lanes that run
+`ctest` for AArch64 cross-compile on ubuntu-26.04 with gcc 15.2, which has
+not (measured), so every compiler row was SMOKE in every lane. The one tree
+CI configures with gcc 13.3 for AArch64 is the benchmark job's harness tree,
+and that job now runs the test from it, with `--no-tests=error`. The
+compiler's kind comes from CMake (`AMA_PAC_RET_COMPILER_ID`), not from a
+version banner, and a run that is not told stops. Seven mutations of the
+workflow step (the line removed; `--no-tests=error` removed; the anchors
+removed; tests off in the harness tree; the tree not native; the test
+registered under another name; the leg moved to the image without the
+defect) each fail a row of
+`tests/test_benchmark_baseline_infra.py::TestTheHarnessTreeRunsTheReturnAddressTest`;
+three of the test itself (the removal misses the end of an option: four
+rows; removes nothing: nine; the tree does not say which compiler: the run
+stops).
+
+**Measured before this push.** *x86-64* (gcc 13.3, clang 18.1): `ctest` 191
+of 191; the two strict-warning lanes' builds without a warning and 185 of
+185 each, the stack and register harness passing in both; `pytest tests/`
+11,853 passed and 33 skipped; black, ruff, `mypy --strict`, the header
+gate and the derived-docs fixpoint clean. *AArch64 under QEMU:* gcc 13.3 with LTO, 190
+tests, none failed, the KAT and stack sweeps under `sha3-neon`,
+`kyber-ntt-neon` and `dilithium-ntt-neon` among them; gcc 15.2 in an Ubuntu
+26.04 root, the three lanes of `arm-qemu.yml` by their own commands (plain;
+SVE2 at 128 and 256 bits with its wiring rows; UBSan), 184 tests each, none
+failed and no warning once the Barrett step was cured, and the
+secret-division gate clean on both libraries; clang 18.1, the 114 kernel,
+dispatch, known-answer and residue tests, none failed. *Strict warnings:*
+every C file this change touches compiles under AGENTS.md's set (`-std=c11`
+with `-Wall`, `-Wextra`, `-Wpedantic`, `-Wshadow`, `-Wconversion`,
+`-Wsign-conversion` and `-Werror`) with gcc 13.3 and clang 18.1 for both
+architectures and gcc 15.2 for AArch64, the SVE2 files included.
+
+*After section 7's edits, which were made last.* They are preprocessor
+branches a POSIX build does not take, and that was measured, not read: the
+instruction-count driver linked from the tree is byte-identical to the one
+linked before them, on x86-64 (gcc 15.2, `-march=x86-64-v3`) and on AArch64
+(gcc 13.3), and each file whose only change is one of them compiles to the
+object code `2748418` gives, on both. Run again on the final tree all the
+same: the x86-64 suite and both strict lanes (191 of 191; 185 of 185 twice,
+no warning); the strict per-file compiles, with the edited files and every
+file that includes an edited header added; the gcc 13.3 AArch64 suite (190
+of 190); and, in each of the three gcc 15.2 trees, a rebuild without a
+warning and the 35 dispatch, once-primitive and kernel-equivalence tests.
+The whole gcc 15.2 suites and the x86-64 A/B were not run again, and the
+identical drivers are why. In the clang 18.1 AArch64 tree 88 tests were
+selected this time and four failed, the four older residue probes, each on
+its control. That was this session's toolchain file: it left the project's
+`-z now` check empty, the test executables bound lazily, and the resolver's
+trampoline wrote over the control's sentinel at the scanner's first
+`memcmp`. The three of them built from `2748418` fail the same way, and
+all four pass with `LD_BIND_NOW=1`. No lane links that way, and the probe
+failed closed, which is what its control is for.
+
+*The x86-64 leg's A/B*, replayed in an Ubuntu 26.04 root (gcc 15.2, driver
+`-march=x86-64-v3`): the gate printed `OK: 18 operation(s) within +/-2.0% of
+baseline` under the acknowledgements already in the tree. Four rows moved,
+each under 0.03% (`dilithium_keygen` 872,101 to 872,000, `dilithium_sign`
+5,594,335 to 5,595,711, `dilithium_verify` 909,614 to 909,486,
+`kyber_keygen` 499,767 to 499,848: the loops reached through slots that are
+NULL there), and `benchmarks/instruction-baseline.json` records them.
+
+**Not measured, and what would.** The AArch64 leg on a runner: every value
+in the new file, and the start-up step. Wall-clock on either hosted CPU:
+the benchmark job's figures for this commit are the first. The
+secret-operand gate and dudect on the new kernels: both need AArch64
+Valgrind, which this session could not run; their lanes on this commit are
+the measurement. Apple clang and cl.exe builds of the kernels: cl.exe
+compiles none of them (AArch64 Windows wheels are not built), and the macOS
+arm64 lane compiles and runs them without a count. Carried, unassigned
+(AGENTS.md section 11): the AArch64 wall-clock floors, which now sit
+further below the tree than before and still need several draws of each CPU
+to re-base; and the AVX2 ML-DSA transform, which still does its last three
+layers in scalar code through a staging array, the shape this entry removed
+from the NEON one (x86-64 `dilithium_sign` 5,595,711 instructions against
+3,683,877 here).
+
 ### A build target that did not exist: what CI found in `94408c6`, and the gate that now reads it — 2026-12-05
 
 **How it was found.** CI on `94408c6`, the commit of the entry below. Two
@@ -173,6 +675,8 @@ they were changed.**
 the entry below did not fire, as designed: the driver's answer is an Armv9
 CPU name and the probe read one authentication. What the driver answers on
 the unnamed CPU is still not measured; that entry's "Not measured" stands.
+(Measured since: job 145792650611 drew that CPU. The entry above, "The
+vector code a build option took away on AArch64", has its answer.)
 
 ### What CI found in the carry change: a return address authenticated twice on a CPU gcc does not name, and a benchmark that did not measure the library its lane built — 2026-12-05
 
@@ -343,6 +847,8 @@ red ones were this entry's benchmark job and the roll-up that reports it.
 **Not measured.** What gcc's driver answers on the runner's unnamed CPU: no
 AArch64-hosted gcc could be run here, so the flags in the reproduction are
 GCC's documented fallback and an inference from two logs, not a reading.
+(Read since, from job 145792650611, and as inferred: the entry two above,
+"The vector code a build option took away on AArch64".)
 The cure does not rest on the inference -- it reads the assembly, and
 refuses what it cannot correct -- and the lane's next draw of that CPU
 prints the answer. The benchmark figures on that CPU, as floors: job

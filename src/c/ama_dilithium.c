@@ -381,11 +381,11 @@ static inline __m128i dil_mul16_x4(__m128i a, int32_t c) {
  * (Copilot review #326): these symbols are internal contract surface
  * between this TU and `src/c/dispatch/ama_dispatch.c` only and must
  * not expand the libama_cryptography.so user-observable ABI. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_ntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]);
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_invntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]);
@@ -430,14 +430,14 @@ static void dil_invntt_scalar(int32_t a[DIL_N], const int32_t zetas_tab[DIL_N]) 
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_ntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]) {
     dil_ntt_scalar(poly, zetas_tab);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_invntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]) {
@@ -534,6 +534,22 @@ static void dil_invntt_cached(int32_t a[DIL_N], const ama_dispatch_table_t *dt) 
  * POLYNOMIAL OPERATIONS
  * ============================================================================ */
 
+/* Cached dispatch table pointer, set once per top-level API call */
+static _Thread_local const ama_dispatch_table_t *dil_cached_dt = NULL;
+
+/* The table the whole-polynomial loops below consult.
+ *
+ * Each of them has a dispatch slot that is NULL on every tier but NEON.
+ * On x86-64 the compiler vectorises the plain loops and the rounding ones
+ * are written out in SSE2 here (AMA_DIL_ROUNDING_SSE2).  On AArch64 this
+ * file is compiled without the SIMD register file (-mgeneral-regs-only,
+ * CMakeLists.txt), so nothing in it can be a vector loop, and the loops
+ * are kernels in src/c/neon/ama_dilithium_neon.c: ML-DSA-65 signing ran
+ * 8.6% more instructions before they existed (CHANGELOG, 2026-12-05). */
+static inline const ama_dispatch_table_t *dil_dt(void) {
+    return dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table();
+}
+
 /**
  * Pointwise multiplication in NTT domain with Montgomery reduction.
  * Accepts a cached dispatch table pointer to avoid repeated ama_get_dispatch_table() calls.
@@ -559,6 +575,11 @@ static void dil_poly_pointwise_montgomery_cached(dil_poly *c, const dil_poly *a,
  */
 static void dil_poly_add(dil_poly *c, const dil_poly *a, const dil_poly *b) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_add) {
+        dt->dilithium_poly_add(c->coeffs, a->coeffs, b->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         c->coeffs[i] = a->coeffs[i] + b->coeffs[i];
     }
@@ -569,6 +590,11 @@ static void dil_poly_add(dil_poly *c, const dil_poly *a, const dil_poly *b) {
  */
 static void dil_poly_sub(dil_poly *c, const dil_poly *a, const dil_poly *b) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_sub) {
+        dt->dilithium_poly_sub(c->coeffs, a->coeffs, b->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         c->coeffs[i] = a->coeffs[i] - b->coeffs[i];
     }
@@ -579,6 +605,11 @@ static void dil_poly_sub(dil_poly *c, const dil_poly *a, const dil_poly *b) {
  */
 static void dil_poly_reduce(dil_poly *a) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_reduce) {
+        dt->dilithium_poly_reduce(a->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         a->coeffs[i] = dil_reduce32(a->coeffs[i]);
     }
@@ -589,6 +620,13 @@ static void dil_poly_reduce(dil_poly *a) {
  */
 static void dil_poly_caddq(dil_poly *a) {
     unsigned int i;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_caddq) {
+        dt->dilithium_poly_caddq(a->coeffs);
+        return;
+    }
+#endif
 #if defined(AMA_DIL_ROUNDING_SSE2)
     for (i = 0; i < DIL_N; i += 4) {
         __m128i *const at = (__m128i *)&a->coeffs[i];
@@ -601,19 +639,15 @@ static void dil_poly_caddq(dil_poly *a) {
 #endif
 }
 
-/* Cached dispatch table pointer, set once per top-level API call */
-static _Thread_local const ama_dispatch_table_t *dil_cached_dt = NULL;
-
 static void dil_ntt(int32_t a[DIL_N]) {
-    dil_ntt_cached(a, dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_ntt_cached(a, dil_dt());
 }
 static void dil_invntt(int32_t a[DIL_N]) {
-    dil_invntt_cached(a, dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_invntt_cached(a, dil_dt());
 }
 static void dil_poly_pointwise_montgomery(dil_poly *c, const dil_poly *a,
                                            const dil_poly *b) {
-    dil_poly_pointwise_montgomery_cached(c, a, b,
-        dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_poly_pointwise_montgomery_cached(c, a, b, dil_dt());
 }
 
 /**
@@ -641,6 +675,14 @@ static int dil_poly_chknorm(const dil_poly *a, int32_t B) {
 
     if (B > (DIL_Q - 1) / 8) {
         return 1;   /* B is a public parameter, not a coefficient. */
+    }
+    {
+        /* The NEON kernel scans every coefficient too, and folds the same
+         * sign bits: see the comment below. */
+        const ama_dispatch_table_t *dt = dil_dt();
+        if (dt->dilithium_poly_chknorm) {
+            return dt->dilithium_poly_chknorm(a->coeffs, B);
+        }
     }
 
     /* Every coefficient is scanned.  The reference implementation returns at
@@ -732,6 +774,13 @@ static int32_t dil_decompose(int32_t *a0, int32_t a, const dil_params *P) {
  */
 static void dil_poly_power2round(dil_poly *a1, dil_poly *a0, const dil_poly *a) {
     unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_power2round) {
+        dt->dilithium_poly_power2round(a1->coeffs, a0->coeffs, a->coeffs);
+        return;
+    }
+#endif
 #if defined(AMA_DIL_ROUNDING_SSE2)
     for (j = 0; j < DIL_N; j += 4) {
         const __m128i f =
@@ -790,6 +839,13 @@ static inline __m128i dil_decompose_x4(__m128i a, __m128i *lo, int wide) {
 static void dil_poly_decompose(dil_poly *a1, dil_poly *a0, const dil_poly *a,
                                const dil_params *P) {
     unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_decompose) {
+        dt->dilithium_poly_decompose(a1->coeffs, a0->coeffs, a->coeffs, P->gamma2);
+        return;
+    }
+#endif
 #if defined(AMA_DIL_ROUNDING_SSE2)
     const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
 
@@ -902,6 +958,13 @@ static int32_t dil_use_hint(int32_t a, unsigned int hint, const dil_params *P) {
 static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flags[DIL_N],
                               const dil_params *P) {
     unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_use_hint) {
+        dt->dilithium_poly_use_hint(w->coeffs, v->coeffs, flags, P->gamma2);
+        return;
+    }
+#endif
 #if defined(AMA_DIL_ROUNDING_SSE2)
     const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
     const __m128i zero = _mm_setzero_si128();
@@ -940,7 +1003,8 @@ static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flag
 #ifdef AMA_TESTING_MODE
 /* The polynomial-level conditional add of q (operation 0), Power2Round (1),
  * Decompose (2) and UseHint (3), as key generation, signing and verification
- * run them -- SSE2 where the build has it -- on one polynomial of the
+ * run them -- SSE2 where the build has it, the NEON kernels where the
+ * dispatcher wired them -- on one polynomial of the
  * caller's coefficients.  `high` receives the result (the high part, for the
  * two that split) and `low` the low part of Power2Round and Decompose;
  * `hints` is read by UseHint only and `ps` by Decompose and UseHint only.

@@ -27,7 +27,8 @@
 #     where the compilers put them;
 #   - the driver's -### output, for a CPU it does not name, one it does, and
 #     a driver that names no option;
-#   - the removal of +pauth, and of nothing else.
+#   - the removal of +pauth, and of nothing else, including from the option
+#     a runner's driver gave (MEASURED_UNNAMED: CI job 145792650611).
 #
 # On Linux AArch64 (native or cross), with the compiler the tree was
 # configured with:
@@ -37,6 +38,8 @@
 #     -march=armv8-a+pauth is read and reported, and is what decides whether
 #     this compiler has the defect.
 #   - THE CORRECTION.  The flags of the unnamed CPU, less pauth, read ONCE.
+#   - THE RUNNER'S ANSWER (gcc only).  The option measured on the runner
+#     reads as the stand-in does, and less pauth reads ONCE.
 #   - THE BUILD.  The tree is configured with AMA_ENABLE_NATIVE_ARCH=ON
 #     through the stand-in driver.  The flags a source file is then compiled
 #     with (compile_commands.json, not a status line) must sign the probe's
@@ -55,11 +58,22 @@
 # 2026-12-05), and every one failed a row under gcc.
 #
 # THE BUILD and THE REFUSAL are PINs on a compiler with the defect (gcc 12.4,
-# 13.3 and 14.2 have it; CI's AArch64 gcc is 13.3): without the correction
-# the build does not configure, without the refusal it does, and without
-# both the probe authenticates twice.  On a compiler without the defect
-# (clang 18.1) the same rows are SMOKE: there is nothing to correct and
-# nothing to refuse, and the rows say which they ran as.
+# 13.3 and 14.2 have it): without the correction the build does not
+# configure, without the refusal it does, and without both the probe
+# authenticates twice.  On a compiler without the defect (gcc 15.2, clang
+# 18.1 and 21.1, each measured) the same rows are SMOKE: there is nothing to
+# correct and nothing to refuse, and the rows say which they ran as.
+#
+# Where they run as PINs in CI (corrected per AGENTS.md section 6.6 on
+# 2026-12-05: this paragraph said "CI's AArch64 gcc is 13.3", which is the
+# hosted AArch64 runner's native compiler and no ctest lane's).  The lanes
+# that run ctest for AArch64 cross-compile on ubuntu-26.04 with gcc 15.2, so
+# there every compiler row is SMOKE.  The one tree CI configures with gcc
+# 13.3 for AArch64 is the benchmark job's harness tree, on ubuntu-24.04-arm,
+# and that job now runs this test from it: PIN there for as long as that
+# image's gcc has the defect, on whichever CPU the runner draws, because the
+# stand-in driver answers for the CPU.  The log line beginning "note: this
+# compiler authenticates" says which it was.
 #
 # Of the text rows, eleven are PINs of the reading on either compiler: the
 # two gcc pairs and the comment-and-blank-line row (directives kept), the
@@ -198,6 +212,16 @@ expect_without("in the first of two options" "-march=armv8-a+pauth -mcpu=generic
 expect_without("absent" "-mcpu=neoverse-n2+crc+norng" "-mcpu=neoverse-n2+crc+norng")
 expect_without("another extension whose name begins the same" "-march=armv9.5-a+pauth-lr+crc" "-march=armv9.5-a+pauth-lr+crc")
 
+# What a runner's driver answered, verbatim: gcc 13.3 on a Neoverse-V3, the
+# CPU that compiler has no name for (CI job 145792650611, 2026-12-05, the
+# line "the driver resolves -march=native to ...").  Every option above was
+# written before any run had printed one; this one is a reading.
+set(MEASURED_UNNAMED
+    "-march=armv8-a+crc+lse+rcpc+rdma+dotprod+fp16fml+rng+sb+sve2-sm4+sve2-aes+sve2-sha3+sve2-bitperm+i8mm+bf16+flagm+pauth")
+expect_without("the answer a Neoverse-V3 runner's gcc 13.3 gave"
+    "${MEASURED_UNNAMED}"
+    "-march=armv8-a+crc+lse+rcpc+rdma+dotprod+fp16fml+rng+sb+sve2-sm4+sve2-aes+sve2-sha3+sve2-bitperm+i8mm+bf16+flagm")
+
 # ---------------------------------------------------------------------------
 # The compiler, and the build.
 # ---------------------------------------------------------------------------
@@ -245,6 +269,38 @@ else()
         set(ok FALSE)
     endif()
     check(ok "the correction: ${corrected} reads ${after} (expected ONCE) ${after_LOG}")
+
+    # The runner's own answer through the same two readings.  It is what
+    # gcc's driver writes, and a compiler that is not gcc owes the spelling
+    # nothing (clang 18.1 refuses it as an unsupported -march argument; clang
+    # resolves the host inside its driver and is never handed this), so these
+    # two rows are gcc's.  Which compiler this is comes from the tree that
+    # registered the test (CMAKE_C_COMPILER_ID), and a run that was not told
+    # stops: an empty answer would otherwise pass for "not gcc".  No version
+    # is read.
+    if(NOT AMA_PAC_RET_COMPILER_ID)
+        message(FATAL_ERROR "AMA_PAC_RET_COMPILER is set and AMA_PAC_RET_COMPILER_ID is not")
+    endif()
+    if(NOT AMA_PAC_RET_COMPILER_ID STREQUAL "GNU")
+        message(STATUS "note: the runner's answer is gcc's spelling; it is not given to ${AMA_PAC_RET_COMPILER_ID}")
+    else()
+        ama_pac_ret_classify_flags(measured "${AMA_PAC_RET_COMPILER}" "${SIGNED} ${MEASURED_UNNAMED}")
+        if(measured STREQUAL defect)
+            set(ok TRUE)
+        else()
+            set(ok FALSE)
+        endif()
+        check(ok "the runner's answer reads ${measured}, as ${UNNAMED} does (${defect}) ${measured_LOG}")
+
+        ama_native_arch_without_pauth(measured_corrected "${MEASURED_UNNAMED}")
+        ama_pac_ret_classify_flags(measured_after "${AMA_PAC_RET_COMPILER}" "${SIGNED} ${measured_corrected}")
+        if(measured_after STREQUAL "ONCE" AND NOT measured_corrected STREQUAL MEASURED_UNNAMED)
+            set(ok TRUE)
+        else()
+            set(ok FALSE)
+        endif()
+        check(ok "the runner's answer, corrected, reads ${measured_after} (expected ONCE) ${measured_after_LOG}")
+    endif()
 
     # The stand-in driver: what -march=native is on a CPU the compiler has
     # no name for.  Everything else goes to the compiler as it came.

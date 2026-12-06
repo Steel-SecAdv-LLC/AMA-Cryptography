@@ -30,9 +30,10 @@
  *   - `ama_kyber_poly_sub_sve2`
  *   - `ama_kyber_poly_reduce_sve2`
  *
- * There is no `ama_kyber_poly_pointwise_sve2`: the dispatcher's
- * kyber_pointwise slot is NULL on every tier, and the scalar basemul that
- * used to sit here under an SVE2 name had no caller and no test.
+ * There is no `ama_kyber_poly_pointwise_sve2`: the scalar basemul that
+ * used to sit here under an SVE2 name had no caller and no test.  On an
+ * SVE2 host the dispatcher's kyber_pointwise slot keeps the NEON kernel
+ * (since 2026-12-05; before that it was NULL on every tier).
  *
  * The three poly helpers were promoted from compiled-but-unwired in
  * the PR that landed `kyber_poly_{add,sub,reduce}` dispatch slots:
@@ -47,9 +48,12 @@
  *      1024 random poly inputs in [-q+1, q-1]).
  *   5. Microbenchmarks in `benchmarks/benchmark_c_raw.c` —
  *      modern GCC/Clang already auto-vectorise short int16 add/sub
- *      loops at -O3 on AVX2/NEON targets, so on those tiers the
- *      dispatch slot is intentionally left NULL and the inline
- *      scalar wins via the autovectorizer.  On SVE2 the predicated
+ *      loops at -O3 on x86-64, so there the dispatch slot is left
+ *      NULL and the inline scalar wins via the autovectorizer.  (This
+ *      said "AVX2/NEON targets" until 2026-12-05.  On AArch64 the
+ *      portable source is compiled -mgeneral-regs-only, nothing
+ *      vectorises its loops, and the tier below this one is the NEON
+ *      kernels of src/c/neon/ama_kyber_neon.c.)  On SVE2 the predicated
  *      VL-agnostic loop avoids the auto-vectoriser's fixed-width
  *      epilogue and the auto-tune lockstep revert (see
  *      `src/c/dispatch/ama_dispatch.c`) demotes the helpers if the

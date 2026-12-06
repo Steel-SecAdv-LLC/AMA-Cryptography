@@ -83,9 +83,13 @@
 
 #include "residue_frame.h"
 
-/* Only what puts the vector registers in their initial state. */
+/* Only what puts the vector registers in their initial state, and only
+ * where this test runs: anywhere else nothing below calls regfile_set_up(),
+ * and a MinGW build carried it as an unused function. */
+#if defined(__linux__)
 #define REGFILE_RESET_ONLY 1
 #include "residue_regfile.h"
+#endif
 
 #if defined(__linux__) && defined(RESIDUE_STACK_POINTER) && defined(RESIDUE_REGFILE) \
     && !defined(RESIDUE_FRAME_VIA_CALLS)
