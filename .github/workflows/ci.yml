@@ -1480,8 +1480,13 @@ jobs:
       # "Uninitialised value was created by a stack allocation" at main.
       # Without valgrind the gate still compiles, links and runs each example,
       # but this class of defect goes back to being invisible.
+      #
+      # clang is installed by name, not counted on from the runner image: one
+      # of the requires_memcheck tests below compiles a count driver with gcc
+      # and with clang, and under AMA_CI_REQUIRE_MEMCHECK it fails if either
+      # is missing (tests/test_ghash_constant_time_gate.py).
       run: |
-        .github/scripts/apt-install.sh valgrind
+        .github/scripts/apt-install.sh valgrind clang
 
     - name: "Documented examples must run, compile and link"
       # A copy-pasteable example is API surface: a reader cannot verify one
@@ -1533,9 +1538,17 @@ jobs:
       # that build and run the ctoperand Valgrind tool (the instrument behind
       # dudect.yml's secret-operand-check) skipped on every pytest lane, so
       # the tests that pin what the tool reports never ran in CI.
+      #
+      # tests/test_ghash_constant_time_gate.py is here for its two tests that
+      # run Callgrind.  A driver that reads one of two stack buffers by class
+      # must be seen at one of the four stack offsets the count gate measures
+      # at, and the same driver reading one buffer must be equal at all four.
+      # And the secp256k1-scalarmult driver's own code must count the same for
+      # every class whether gcc or clang compiled it.
       run: |
         python -m pytest tests/test_documentation_integrity_gates.py \
-          tests/test_ct_operand_gate.py -m requires_memcheck -q
+          tests/test_ct_operand_gate.py tests/test_ghash_constant_time_gate.py \
+          -m requires_memcheck -q
 
     - name: "Security-relevant constructions must match the code that implements them"
       # For an integrator, a cryptographic document IS the specification. When

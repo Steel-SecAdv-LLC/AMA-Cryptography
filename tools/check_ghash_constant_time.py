@@ -100,7 +100,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence, Union
 
 #: Fallback limit for a target with no entry in :data:`THRESHOLDS`.  Zero,
 #: because that is what a deterministic instrument measures on code with no
@@ -577,7 +577,11 @@ _REMEDY = {
         "whose predicate is a bit of the scalar; see\n"
         "src/c/internal/ama_ct_barrier.h. If only the cache-miss columns\n"
         "moved, check that the driver stages its scalar into one aligned\n"
-        "buffer rather than pointing at one of two constants."
+        "buffer rather than pointing at one of two constants. If I refs moved\n"
+        "by one and D refs by one the other way, look at the driver's own\n"
+        "main before the library: a select written there as arithmetic was\n"
+        "compiled to a branch by clang 18.1, which is why the driver now\n"
+        "leaves the selecting to ama_consttime_copy."
     ),
     "consttime-lookup": (
         "ama_consttime_lookup in src/c/ama_consttime.c must scan the whole\n"
@@ -1047,28 +1051,31 @@ void ama_test_force_aes_gcm_scalar(void);
  * iteration count below, that regression is a ~ITERS-instruction
  * cross-class delta, two orders of magnitude above the threshold.
  *
- * The driver itself must be class-symmetric: the tag pointer is
- * selected with mask arithmetic, and the per-call return codes are
+ * The driver itself must be class-symmetric, in what it executes and
+ * in WHERE its data is: one tag buffer serves both verdicts, its first
+ * byte XORed with the class bit, and the per-call return codes are
  * folded into an accumulator (compared against the class's expected
  * code, itself derived by mask arithmetic) so verifying correctness
- * adds no class-dependent branch inside the measured loops.
+ * adds no class-dependent branch inside the measured loops.  Until
+ * 2026-12-06 there were two tag buffers and a pointer chosen between
+ * them by mask: no branch, and still two addresses (_STACK_OFFSETS).
  *
  * 500 iterations: a one-instruction-per-call regression amplifies to a
  * 500-instruction cross-class delta, far above the measured same-class
- * floor, while keeping the 10-run check inside the ARM job's budget under
- * valgrind.  The amplification is no longer what carries the sensitivity —
+ * floor, while keeping the check (ten runs at each of four starts of the
+ * stack) inside the ARM job's budget under valgrind.  The amplification is
+ * no longer what carries the sensitivity —
  * this target's limit is 0, so a single retired instruction of cross-class
  * difference fails it — but it still separates a real per-call divergence
  * from anything that could enter the count once, outside the loops. */
 enum { ITERS = 500 };
 
 int main(int argc, char **argv) {
-    uint8_t key[32], nonce[12], aad[32], tag_good[16], tag_bad[16];
+    uint8_t key[32], nonce[12], aad[32], tag[16];
     unsigned cls = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
-    uintptr_t bit = (uintptr_t)(cls & 1u);
-    uintptr_t sel = (uintptr_t)0 - bit;
+    unsigned bit = cls & 1u;
     /* AMA_SUCCESS == 0, so expected = VERIFY_FAILED iff bit is set. */
-    unsigned expected = (unsigned)AMA_ERROR_VERIFY_FAILED & (unsigned)(0 - (int)bit);
+    unsigned expected = (unsigned)AMA_ERROR_VERIFY_FAILED & (0u - bit);
     unsigned acc = 0;
 
     for (unsigned i = 0; i < sizeof key; i++)
@@ -1080,34 +1087,24 @@ int main(int argc, char **argv) {
 
     /* --- ChaCha20-Poly1305 --- */
     if (ama_chacha20poly1305_encrypt(key, nonce, NULL, 0,
-                                     aad, sizeof aad, NULL, tag_good) != AMA_SUCCESS)
+                                     aad, sizeof aad, NULL, tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] ^= 0x01;
-    {
-        const uint8_t *tag_use = (const uint8_t *)(
-            ((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));
-        for (int i = 0; i < ITERS; i++) {
-            ama_error_t rc = ama_chacha20poly1305_decrypt(
-                key, nonce, NULL, 0, aad, sizeof aad, tag_use, NULL);
-            acc |= (unsigned)rc ^ expected;
-        }
+    tag[0] = (uint8_t)(tag[0] ^ bit);
+    for (int i = 0; i < ITERS; i++) {
+        ama_error_t rc = ama_chacha20poly1305_decrypt(
+            key, nonce, NULL, 0, aad, sizeof aad, tag, NULL);
+        acc |= (unsigned)rc ^ expected;
     }
 
     /* --- AES-256-GCM (scalar path forced above) --- */
     if (ama_aes256_gcm_encrypt(key, nonce, NULL, 0,
-                               aad, sizeof aad, NULL, tag_good) != AMA_SUCCESS)
+                               aad, sizeof aad, NULL, tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] ^= 0x01;
-    {
-        const uint8_t *tag_use = (const uint8_t *)(
-            ((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));
-        for (int i = 0; i < ITERS; i++) {
-            ama_error_t rc = ama_aes256_gcm_decrypt(
-                key, nonce, NULL, 0, aad, sizeof aad, tag_use, NULL);
-            acc |= (unsigned)rc ^ expected;
-        }
+    tag[0] = (uint8_t)(tag[0] ^ bit);
+    for (int i = 0; i < ITERS; i++) {
+        ama_error_t rc = ama_aes256_gcm_decrypt(
+            key, nonce, NULL, 0, aad, sizeof aad, tag, NULL);
+        acc |= (unsigned)rc ^ expected;
     }
 
     /* One check, after all measured loops: a wrong return code on any
@@ -1268,9 +1265,12 @@ _AGENT_BINDING_DRIVER = r"""
  * Both classes must reach the same code path length for the count to be
  * comparable, so the driver checks the return value only against a sink and
  * never branches on it — a driver for a constant-time check has to be
- * constant-time too. */
+ * constant-time too.  And both must reach the same ADDRESSES for the miss
+ * counts to be comparable, so there is one binding, spoiled in place for the
+ * rejecting classes (until 2026-12-06 there were two and a pointer chosen
+ * between them; _STACK_OFFSETS). */
 int main(int argc, char **argv) {
-    ama_agent_binding_t good, bad;
+    ama_agent_binding_t binding;
     uint8_t instance_id[AMA_AGENT_INSTANCE_ID_BYTES];
     uint8_t profile[AMA_ETHICAL_PROFILE_BYTES];
     uint8_t authority_key[32];
@@ -1285,26 +1285,26 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < (unsigned)sizeof authority_key; i++)
         authority_key[i] = (uint8_t)(0x11u + i * 31u);
 
-    if (ama_agent_binding_init(&good, AMA_AGENT_LIFETIME_PERSISTENT,
+    if (ama_agent_binding_init(&binding, AMA_AGENT_LIFETIME_PERSISTENT,
                                (uint8_t)(AMA_AGENT_CAP_DATA_SIGN |
                                          AMA_AGENT_CAP_PERSISTENCE |
                                          AMA_AGENT_CAP_SELF_REPLICATE),
                                instance_id, profile) != AMA_SUCCESS) return 1;
-    if (ama_agent_binding_authorize(&good, authority_key,
+    if (ama_agent_binding_authorize(&binding, authority_key,
                                     sizeof authority_key) != AMA_SUCCESS) return 1;
 
-    memcpy(&bad, &good, sizeof bad);
-    bad.authorization[0] = (uint8_t)(bad.authorization[0] ^ 0x01u);
-
     /* Class 'A' is the accepting binding; every other class is the rejecting
-     * one.  The selection is a branchless pointer choice made ONCE, outside
-     * the measured loop, so the driver contributes no per-class instructions
-     * of its own. */
-    const ama_agent_binding_t *b = (fill == 0x41u) ? &good : &bad;
+     * one: the same object, its first authorization byte XORed with 1.  The
+     * flip is arithmetic on the class byte, done ONCE, outside the measured
+     * loop, so the driver contributes no per-class instructions of its own
+     * and no per-class address. */
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
+    binding.authorization[0] = (uint8_t)(binding.authorization[0] ^ flip);
 
     static volatile unsigned sink;
     for (int i = 0; i < 2000; i++) {
-        ama_error_t rc = ama_agent_binding_check(b, authority_key,
+        ama_error_t rc = ama_agent_binding_check(&binding, authority_key,
                                                  sizeof authority_key);
         sink = sink ^ (unsigned)rc;
     }
@@ -1336,30 +1336,39 @@ _ARGON2ID_VERIFY_DRIVER = r"""
  *
  * Minimal Argon2 cost (t = 1, m = 8 KiB, p = 1), as the wall-clock lane uses:
  * the property is the compare-and-return after the derivation, which the cost
- * parameters do not change.  The whole driver retires 1,415,002 instructions
- * (gcc 13, the setup derivation and four verifies), and four calls amplify a
- * one-instruction divergence to four.  The return value goes to a sink and is
- * never branched on. */
+ * parameters do not change.  The whole driver retires about 1.4 million
+ * instructions (the setup derivation and four verifies), and four calls
+ * amplify a one-instruction divergence to four.  The return value goes to a
+ * sink and is never branched on.
+ *
+ * ONE TAG BUFFER, AND THAT IS LOAD-BEARING.  Until 2026-12-06 the accepting
+ * class was handed `tag_good` and the others `tag_bad`, two adjacent 32-byte
+ * arrays.  Each derivation walks 8 KiB and evicts them, so every verify
+ * misses on the tag again, and how many lines a tag spans depends on where
+ * the stack starts: the two classes then differed by 24 D1 misses at two of
+ * the four alignments a frame can take in a cache line and by none at the
+ * other two, with the instruction and data-reference counts identical.  CI
+ * took the measurement at whichever alignment the runner's environment
+ * gave it (_STACK_OFFSETS).  The classes now share one address. */
 int main(int argc, char **argv) {
     static const uint8_t password[16] = "dudect-arg2pass";
     static const uint8_t salt[16] = "dudect-arg2salt!";
-    uint8_t tag_good[32], tag_bad[32];
+    uint8_t tag[32];
     unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
 
     if (ama_argon2id_legacy(password, sizeof password, salt, sizeof salt,
-                            1, 8, 1, tag_good, sizeof tag_good) != AMA_SUCCESS)
+                            1, 8, 1, tag, sizeof tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] = (uint8_t)(tag_bad[0] ^ 0x01u);
-
-    /* Selected ONCE, outside the measured loop. */
-    const uint8_t *tag = (fill == 0x41u) ? tag_good : tag_bad;
+    /* Arithmetic on the class byte, ONCE, outside the measured loop. */
+    tag[0] = (uint8_t)(tag[0] ^ flip);
 
     static volatile unsigned sink;
     for (int i = 0; i < 4; i++) {
         ama_error_t rc = ama_argon2id_legacy_verify(password, sizeof password,
                                                     salt, sizeof salt, 1, 8, 1,
-                                                    tag, sizeof tag_good);
+                                                    tag, sizeof tag);
         sink = sink ^ (unsigned)rc;
     }
     return 0;
@@ -1421,13 +1430,20 @@ _KYBER_DECAPS_DRIVER = r"""
  * buffer first collapses it to zero.  This is the same defect
  * tools/check_dudect_class_staging.py enforces against in the wall-clock
  * harnesses; a driver for a constant-time check has to be constant-time
- * too — and since the miss metrics landed, an unstaged driver FAILS this
- * gate rather than merely misleading its reader. */
+ * too — and since the miss metrics landed, an unstaged driver can FAIL this
+ * gate rather than merely misleading its reader.
+ *
+ * (Corrected 2026-12-06.  That sentence said such a driver "FAILS this
+ * gate".  It fails where the two buffers split a cache line differently and
+ * passes where they do not, and the gate measured one alignment of the
+ * stack: three other drivers stayed unstaged and passed.  It measures four
+ * now (_STACK_OFFSETS).  This driver also read its staged copy FROM one of
+ * two static arrays, chosen by class; the copy is now made from the one
+ * ciphertext and spoiled in place by a mask.) */
 int main(int argc, char **argv) {
     static uint8_t pk[AMA_KYBER_1024_PUBLIC_KEY_BYTES];
     static uint8_t sk[AMA_KYBER_1024_SECRET_KEY_BYTES];
     static uint8_t ct[AMA_KYBER_1024_CIPHERTEXT_BYTES];
-    static uint8_t ct_bad[AMA_KYBER_1024_CIPHERTEXT_BYTES];
     static _Alignas(64) uint8_t stage[AMA_KYBER_1024_CIPHERTEXT_BYTES];
     uint8_t ss[AMA_KYBER_1024_SHARED_SECRET_BYTES];
     uint8_t d[32], z[32];
@@ -1443,11 +1459,13 @@ int main(int argc, char **argv) {
     if (ama_kyber_keypair_from_seed(d, z, pk, sk) != AMA_SUCCESS) return 1;
     if (ama_kyber_encapsulate(pk, sizeof pk, ct, &ct_len, ss, sizeof ss) != AMA_SUCCESS) return 1;
 
-    memcpy(ct_bad, ct, sizeof ct_bad);
-    ct_bad[0] = (uint8_t)(ct_bad[0] ^ 0xFFu);
-
-    /* Select ONCE, outside the measured loop, and stage into one buffer. */
-    memcpy(stage, (fill == 0x41u) ? ct : ct_bad, sizeof stage);
+    /* One staged ciphertext for both verdicts: its first byte is XORed with
+     * 0xFF for the rejecting classes and with 0 for the accepting one,
+     * ONCE, outside the measured loop. */
+    unsigned differs = fill ^ 0x41u;
+    unsigned spoil = 0xFFu & (0u - ((differs | (0u - differs)) >> 31));
+    memcpy(stage, ct, sizeof stage);
+    stage[0] = (uint8_t)(stage[0] ^ spoil);
 
     static volatile unsigned sink;
     for (int i = 0; i < 60; i++) {
@@ -1929,22 +1947,38 @@ int main(int argc, char **argv) {
     };
     unsigned cls = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
 
-    /* STAGE the scalar into one aligned buffer with a branchless select.
+    /* STAGE the scalar into one aligned buffer, and let the LIBRARY do the
+     * selecting.
      *
      * `const uint8_t *k = (cls & 1u) ? k_high : k_low;` measured a real,
      * class-correlated delta: I refs and D refs were byte-identical across all
      * eight classes (16,020,312 / 3,835,717), and the D1/LL miss counts split
      * exactly along the odd/even classes at 1,661 vs 1,660.  That is not the
      * library — it is this driver handing the ladder a different ADDRESS per
-     * class, so the two constants sit in different cache lines.  Selecting the
-     * bytes into a single aligned destination is the same staging
-     * `dudect_stage_select` performs in tests/c/test_dudect.c, and for the same
-     * reason: the measurement must vary the secret, not where the secret
-     * lives. */
+     * class, so the two constants sit in different cache lines.
+     *
+     * The first remedy was a select written here as arithmetic,
+     * `k[i] = (k_high[i] & mask) | (k_low[i] & ~mask)`, and this comment
+     * called it branchless.  It is, when gcc compiles the driver, which is
+     * what CI does.  clang 18.1 at -O2 vectorises the loop and then BRANCHES
+     * on the mask for its second half (a `jae` on the carry `neg` left): one
+     * instruction more and one data reference fewer for an odd class, in
+     * `main`.  With `--cc clang` this target therefore FAILED, on the gcc
+     * archive and on the clang one, "I refs by 1, D refs by 1", with a remedy
+     * that sends the reader to the ladder in src/c/ama_secp256k1.c — which
+     * was never at fault (measured 2026-12-06; docs/constant-time-testing.md,
+     * "Where a driver's stack starts").  A mask written as arithmetic is a
+     * select to the optimiser, in a driver as in the library.
+     *
+     * So the driver no longer selects.  It copies one constant and has
+     * ama_consttime_copy lay the other over it or not: a call into the
+     * library, which the driver's compiler cannot see through, to a routine
+     * the `consttime-copy` target and the secret-operand gate hold on its
+     * own.  tests/test_ghash_constant_time_gate.py compiles this text with
+     * every compiler the host has and counts it against a stub. */
     _Alignas(64) uint8_t k[32];
-    const uint8_t mask = (uint8_t)-(uint8_t)(cls & 1u);
-    for (unsigned i = 0; i < sizeof k; i++)
-        k[i] = (uint8_t)((k_high[i] & mask) | (k_low[i] & (uint8_t)~mask));
+    memcpy(k, k_low, sizeof k);
+    ama_consttime_copy((int)(cls & 1u), k, k_high, sizeof k);
 
     uint8_t out_x[32], out_y[32];
     static volatile uint8_t sink;
@@ -3352,6 +3386,7 @@ def _driver_env() -> dict[str, str]:
     """
     env = dict(os.environ)
     env["AMA_DISPATCH_NO_AUTOTUNE"] = "1"
+    env[_STACK_PAD_VARIABLE] = "x" * _STACK_OFFSET
     if _DISPATCH_ONLY is not None:
         env["AMA_DISPATCH_ONLY"] = _DISPATCH_ONLY
     if _ASSUME_ADX:
@@ -3676,11 +3711,60 @@ _COUNT_METRICS = ("I refs", "D refs")
 #: configuration out of CPUID, which makes every miss figure a property of the
 #: runner rather than of the code — and a number quoted as evidence that only
 #: reproduces on one CPU model is not evidence.  Pinning a plain 32 KiB 8-way
-#: L1 / 8 MiB 16-way LL makes the miss counts reproducible anywhere the tool
-#: runs.  The verdict never depended on the geometry (a delta between two
-#: classes on one host is a delta whatever the cache), but the published
-#: numbers do, and those are what a reader checks.
+#: L1 / 8 MiB 16-way LL takes the CPU out of the miss counts.  The verdict
+#: never depended on the geometry (a delta between two classes on one host is
+#: a delta whatever the cache), but the published numbers do, and those are
+#: what a reader checks.
+#:
+#: (Corrected 2026-12-06.  This said the pinning "makes the miss counts
+#: reproducible anywhere the tool runs".  It does not: they also move with
+#: where the driver's stack starts, which is the length of the environment
+#: and of the driver's path, and until that date the VERDICT moved with it
+#: for one target.  See _STACK_OFFSETS.)
 _CACHE_GEOMETRY = ("--I1=32768,8,64", "--D1=32768,8,64", "--LL=8388608,16,64")
+
+
+#: Where the driver's stack starts, SWEPT.  The geometry above is pinned so
+#: that a miss count is a property of the code and not of the runner's CPU.
+#: One thing was still the runner's: a process's stack begins below its
+#: environment and argument strings, so how many bytes of environment a job
+#: happens to have decides which bytes of the driver's frame share a 64-byte
+#: cache line.  A driver that hands its two classes two different stack
+#: buffers then has a miss count that depends on the class at some alignments
+#: and not at others, with the instruction and data-reference counts equal.
+#:
+#: Measured 2026-12-06.  ``argon2id-verify`` compared ``tag_good`` for one
+#: class and ``tag_bad`` for the others, two adjacent 32-byte arrays.  It
+#: passed on ``f2275a3`` and failed on ``3a7bd9a`` (dudect.yml ``Scalar
+#: AES-GCM instruction-count invariance``, job 145941029524: 2,601 D1 misses
+#: against 2,605, reproduced in reverse order), a commit that changed neither
+#: the library nor the driver.  On one host and one gcc 13.3 archive, 0, 16,
+#: 32 and 48 bytes of added environment gave PASS, FAIL by 24, FAIL by 24,
+#: PASS.  The other twenty-four targets were equal at all four, on that
+#: archive and on a clang 18.1 one, among them two more drivers of the same
+#: two-buffer shape (``aead-verify``, ``agent-binding``) and one that chose
+#: the source of its staging copy by class (``kyber-decaps``): confounded,
+#: and not visibly so.  All four now give both classes one object, changed in
+#: place by a mask.
+#:
+#: So every class is measured at each of these starts, and one breach at any
+#: of them is the verdict.  Sixteen bytes is the stack's alignment on x86-64
+#: and on AArch64, so the four values are the four positions a frame can take
+#: within a 64-byte line: whatever the runner's environment is, the same four
+#: alignments are measured, and the verdict no longer depends on it.  What
+#: this does not cover is the cache SET a line falls in, which is the stack's
+#: position modulo 4,096 against the heap's and the image's: that is sampled
+#: at four points of 256, not swept.
+_STACK_OFFSETS = (0, 16, 32, 48)
+
+#: The environment variable whose value is the padding.  It is set at every
+#: offset, empty at 0, so the environment has the same number of entries each
+#: time and only the length of one of them moves.
+_STACK_PAD_VARIABLE = "AMA_CT_STACK_PAD"
+
+#: The offset the next driver run starts at; main() walks _STACK_OFFSETS and
+#: _driver_env() reads it, as it reads the dispatch pin.
+_STACK_OFFSET = 0
 
 
 def _limit_for(metric: str, count_threshold: int) -> int:
@@ -3947,6 +4031,135 @@ def build_driver(
     return driver, ""
 
 
+class _Sweep(NamedTuple):
+    """One pass over every key class, at one start of the stack."""
+
+    measured: dict[str, dict[str, int]]
+    floors: dict[str, int]
+    drift: dict[str, int]
+    worst: dict[str, int]
+    breached: list[str]
+    confirm: Optional[dict[str, dict[str, int]]]
+    confirm_breached: list[str]
+
+
+def _sweep(driver: Path, workdir: Path, target: str, threshold: int) -> Union[_Sweep, int]:
+    """Measure every key class once at the current :data:`_STACK_OFFSET`.
+
+    Returns the measurements, or the exit status of a run that could not
+    produce them, having said why.  A breach is not decided here: the caller
+    reports it, with the offset it was taken at.
+    """
+    # Noise floor first: the same key twice.  If the environment cannot
+    # even reproduce itself to within the threshold, no verdict about a
+    # smaller effect would mean anything.
+    floor_a = _measure(driver, KEY_CLASSES[0], workdir)
+    floor_b = _measure(driver, KEY_CLASSES[0], workdir)
+    if floor_a is None or floor_b is None:
+        print(
+            "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no measurement.",
+            file=sys.stderr,
+        )
+        return 2
+    # The profile of the measurement just taken: what ran, not what was wired.
+    profile = workdir / "callgrind.out"
+    refusal = _kernels_refusal(target, executed_functions(profile) if profile.is_file() else None)
+    if refusal is not None:
+        print(f"CONSTANT-TIME CHECK INCONCLUSIVE — {refusal}", file=sys.stderr)
+        return 2
+    floors = {name: abs(floor_a[name] - floor_b[name]) for name in _METRICS}
+    for name, value in floors.items():
+        limit = threshold if name in _COUNT_METRICS else MISS_THRESHOLD
+        if value > limit:
+            print(
+                f"CONSTANT-TIME CHECK INCONCLUSIVE — the same key twice "
+                f"differed by {value} in {name!r}, above the {limit} "
+                f"threshold. The measurement cannot resolve the effect it "
+                f"is looking for.",
+                file=sys.stderr,
+            )
+            return 2
+
+    measured: dict[str, dict[str, int]] = {KEY_CLASSES[0]: floor_a}
+    for key_class in KEY_CLASSES[1:]:
+        one = _measure(driver, key_class, workdir)
+        if one is None:
+            print(
+                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
+                f"no measurement for key class {key_class!r}.",
+                file=sys.stderr,
+            )
+            return 2
+        measured[key_class] = one
+
+    # Close the floor at the END of the sweep as well as the start.
+    #
+    # The floor above establishes that the instrument could reproduce
+    # itself at the moment the sweep began.  It says nothing about the
+    # moment it ended, and the sweep is one process per class in strict
+    # order — so any one-time cost that falls away after the first few
+    # processes (a cache directory created on first use, a page-cache warm
+    # up, an ASLR layout that changes the simulated cache sets) lands
+    # entirely on the classes measured first and reads as a cross-class
+    # delta.  That is not hypothetical: on this tree, with every threshold
+    # at 0, a run of `--target aead-verify` reported 456 I refs of
+    # "key-dependent measurement" whose split followed the ORDER of
+    # measurement (the first three high, the last six low) and not the
+    # accept/reject split the driver actually varies — 1 false FAIL in 6
+    # runs, on a tree whose driver, compiled standalone and run 24 times,
+    # showed zero variance.
+    #
+    # Re-measuring class 0 last turns that from an invisible bias into a
+    # visible number: `drift` is the same-class difference across the whole
+    # sweep, printed in the report next to `floor`.
+    floor_c = _measure(driver, KEY_CLASSES[0], workdir)
+    if floor_c is None:
+        print(
+            "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no "
+            "closing floor measurement.",
+            file=sys.stderr,
+        )
+        return 2
+    drift = {name: abs(floor_c[name] - floor_a[name]) for name in _METRICS}
+
+    # Decide provisionally, then CONFIRM before failing.
+    #
+    # A real leak is deterministic under callgrind: the same driver, the
+    # same inputs and the same simulated cache produce the same counts, so
+    # it reproduces in any order.  An artefact of measurement order does
+    # not.  Only a breach pays for the second sweep, so a green run costs
+    # exactly what it did before.
+    baseline_1 = measured[KEY_CLASSES[0]]
+    worst_1 = {
+        name: max(abs(values[name] - baseline_1[name]) for values in measured.values())
+        for name in _METRICS
+    }
+    breached_1 = [name for name in _METRICS if worst_1[name] > _limit_for(name, threshold)]
+
+    confirm: Optional[dict[str, dict[str, int]]] = None
+    breached_2: list[str] = []
+    if breached_1:
+        confirm = {}
+        for key_class in reversed(KEY_CLASSES):
+            one = _measure(driver, key_class, workdir)
+            if one is None:
+                print(
+                    "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
+                    f"no confirmation measurement for key class {key_class!r}.",
+                    file=sys.stderr,
+                )
+                return 2
+            confirm[key_class] = one
+        baseline_2 = confirm[KEY_CLASSES[0]]
+        worst_2 = {
+            name: max(abs(values[name] - baseline_2[name]) for values in confirm.values())
+            for name in _METRICS
+        }
+        breached_2 = [name for name in _METRICS if worst_2[name] > _limit_for(name, threshold)]
+
+    return _Sweep(measured, floors, drift, worst_1, breached_1, confirm, breached_2)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -4195,116 +4408,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 0
 
-        # Noise floor first: the same key twice.  If the environment cannot
-        # even reproduce itself to within the threshold, no verdict about a
-        # smaller effect would mean anything.
-        floor_a = _measure(driver, KEY_CLASSES[0], workdir)
-        floor_b = _measure(driver, KEY_CLASSES[0], workdir)
-        if floor_a is None or floor_b is None:
-            print(
-                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no measurement.",
-                file=sys.stderr,
-            )
-            return 2
-        # The profile of the measurement just taken: what ran, not what was wired.
-        profile = workdir / "callgrind.out"
-        refusal = _kernels_refusal(
-            args.target, executed_functions(profile) if profile.is_file() else None
-        )
-        if refusal is not None:
-            print(f"CONSTANT-TIME CHECK INCONCLUSIVE — {refusal}", file=sys.stderr)
-            return 2
-        floors = {name: abs(floor_a[name] - floor_b[name]) for name in _METRICS}
-        for name, value in floors.items():
-            limit = args.threshold if name in _COUNT_METRICS else MISS_THRESHOLD
-            if value > limit:
-                print(
-                    f"CONSTANT-TIME CHECK INCONCLUSIVE — the same key twice "
-                    f"differed by {value} in {name!r}, above the {limit} "
-                    f"threshold. The measurement cannot resolve the effect it "
-                    f"is looking for.",
-                    file=sys.stderr,
-                )
-                return 2
+        # The same sweep at each start of the stack (_STACK_OFFSETS).  It stops
+        # at the first breach: that sweep is the finding, and the offsets after
+        # it would only say whether it has company.
+        global _STACK_OFFSET
+        sweeps: dict[int, _Sweep] = {}
+        try:
+            for offset in _STACK_OFFSETS:
+                _STACK_OFFSET = offset
+                outcome = _sweep(driver, workdir, args.target, args.threshold)
+                if isinstance(outcome, int):
+                    if offset:
+                        print(
+                            f"  (that was the sweep with the stack started {offset} "
+                            "bytes lower)",
+                            file=sys.stderr,
+                        )
+                    return outcome
+                sweeps[offset] = outcome
+                if outcome.breached:
+                    break
+        finally:
+            _STACK_OFFSET = 0
 
-        measured: dict[str, dict[str, int]] = {KEY_CLASSES[0]: floor_a}
-        for key_class in KEY_CLASSES[1:]:
-            one = _measure(driver, key_class, workdir)
-            if one is None:
-                print(
-                    "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
-                    f"no measurement for key class {key_class!r}.",
-                    file=sys.stderr,
-                )
-                return 2
-            measured[key_class] = one
-
-        # Close the floor at the END of the sweep as well as the start.
-        #
-        # The floor above establishes that the instrument could reproduce
-        # itself at the moment the sweep began.  It says nothing about the
-        # moment it ended, and the sweep is one process per class in strict
-        # order — so any one-time cost that falls away after the first few
-        # processes (a cache directory created on first use, a page-cache warm
-        # up, an ASLR layout that changes the simulated cache sets) lands
-        # entirely on the classes measured first and reads as a cross-class
-        # delta.  That is not hypothetical: on this tree, with every threshold
-        # at 0, a run of `--target aead-verify` reported 456 I refs of
-        # "key-dependent measurement" whose split followed the ORDER of
-        # measurement (the first three high, the last six low) and not the
-        # accept/reject split the driver actually varies — 1 false FAIL in 6
-        # runs, on a tree whose driver, compiled standalone and run 24 times,
-        # showed zero variance.
-        #
-        # Re-measuring class 0 last turns that from an invisible bias into a
-        # visible number: `drift` is the same-class difference across the whole
-        # sweep, printed in the report next to `floor`.
-        floor_c = _measure(driver, KEY_CLASSES[0], workdir)
-        if floor_c is None:
-            print(
-                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no "
-                "closing floor measurement.",
-                file=sys.stderr,
-            )
-            return 2
-        drift = {name: abs(floor_c[name] - floor_a[name]) for name in _METRICS}
-
-        # Decide provisionally, then CONFIRM before failing.
-        #
-        # A real leak is deterministic under callgrind: the same driver, the
-        # same inputs and the same simulated cache produce the same counts, so
-        # it reproduces in any order.  An artefact of measurement order does
-        # not.  Only a breach pays for the second sweep, so a green run costs
-        # exactly what it did before.
-        baseline_1 = measured[KEY_CLASSES[0]]
-        worst_1 = {
-            name: max(abs(values[name] - baseline_1[name]) for values in measured.values())
-            for name in _METRICS
-        }
-        breached_1 = [name for name in _METRICS if worst_1[name] > _limit_for(name, args.threshold)]
-
-        confirm: Optional[dict[str, dict[str, int]]] = None
-        breached_2: list[str] = []
-        if breached_1:
-            confirm = {}
-            for key_class in reversed(KEY_CLASSES):
-                one = _measure(driver, key_class, workdir)
-                if one is None:
-                    print(
-                        "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
-                        f"no confirmation measurement for key class {key_class!r}.",
-                        file=sys.stderr,
-                    )
-                    return 2
-                confirm[key_class] = one
-            baseline_2 = confirm[KEY_CLASSES[0]]
-            worst_2 = {
-                name: max(abs(values[name] - baseline_2[name]) for values in confirm.values())
-                for name in _METRICS
-            }
-            breached_2 = [
-                name for name in _METRICS if worst_2[name] > _limit_for(name, args.threshold)
-            ]
+    last = max(sweeps)
+    at = last if sweeps[last].breached else _STACK_OFFSETS[0]
+    table = sweeps[at]
+    measured, floors, drift = table.measured, table.floors, table.drift
+    worst_1, breached_1 = table.worst, table.breached
+    confirm, breached_2 = table.confirm, table.confirm_breached
+    clean_before = [offset for offset in sweeps if offset < at]
 
     print(f"[{args.target}] deterministic measurements by key class:")
     for line in wiring:
@@ -4314,6 +4447,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not wiring:
         print("  wiring: no dispatch table involved (scalar-only implementation)")
     print("  cache geometry: " + " ".join(flag.lstrip("-") for flag in _CACHE_GEOMETRY))
+    if at:
+        print(
+            f"  stack: this table is the sweep started {at} bytes lower; at "
+            + ", ".join(f"+{offset}" for offset in clean_before)
+            + " the classes measured equal"
+        )
     header = "  key    " + "".join(f"{name:>16s}" for name in _METRICS)
     print(header)
     for key_class, values in measured.items():
@@ -4325,6 +4464,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("  drift  " + "".join(f"{drift[name]:>16,d}" for name in _METRICS))
     print("  worst  " + "".join(f"{worst[name]:>16,d}" for name in _METRICS))
     print("  limit  " + "".join(f"{_limit_for(name, args.threshold):>16,d}" for name in _METRICS))
+    print(
+        "  worst cross-class delta with the stack started this many bytes lower "
+        "(_STACK_OFFSETS):"
+    )
+    for offset, sweep in sweeps.items():
+        print(f"  +{offset:<6d}" + "".join(f"{sweep.worst[name]:>16,d}" for name in _METRICS))
 
     if confirm is not None:
         print("\n  confirmation sweep (classes measured in reverse order):")
@@ -4343,7 +4488,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # a clean tree is no longer told it has a leak.
         print(
             f"\n{args.target.upper()} CONSTANT-TIME CHECK INCONCLUSIVE — the two "
-            f"sweeps disagree.\n"
+            f"sweeps disagree" + (f" (stack started {at} bytes lower)" if at else "") + ".\n"
             f"  forward sweep breached: {', '.join(breached_1) or 'nothing'}\n"
             f"  reverse sweep breached: {', '.join(breached_2) or 'nothing'}\n"
             f"  same-class drift across the sweep: "
@@ -4370,6 +4515,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if "I refs" not in breached
                 else ""
             )
+            + (
+                f"It was taken with the stack started {at} bytes lower; at "
+                + ", ".join(f"+{offset}" for offset in clean_before)
+                + " the same classes measured equal.\n"
+                "A delta that comes and goes with the stack's alignment is two "
+                "classes reaching data at different ADDRESSES:\n"
+                "an index or a pointer derived from the secret in the library, "
+                "or a driver that hands its classes different buffers.\n"
+                if at
+                else ""
+            )
             + _REMEDY[args.target],
             file=sys.stderr,
         )
@@ -4377,7 +4533,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"\n{args.target.upper()} CONSTANT-TIME CHECK PASSED — instruction count, "
-        "data references and cache misses are all key-independent."
+        "data references and cache misses are all key-independent, at each of "
+        f"{len(sweeps)} starts of the stack."
     )
     return 0
 

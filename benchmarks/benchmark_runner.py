@@ -1822,13 +1822,44 @@ def unmet_build_options(configuration: str, required: "Sequence[str]") -> "list[
     A configuration that is not recorded meets nothing: "could not establish
     how this was built" is not "built as required".
     """
-    if configuration.startswith(BUILD_CONFIGURATION_NOT_RECORDED):
-        return list(required)
-    try:
-        recorded = set(shlex.split(configuration))
-    except ValueError:
+    recorded = _configure_arguments(configuration)
+    if recorded is None:
         return list(required)
     return [option for option in required if f"-D{option}" not in recorded]
+
+
+def _configure_arguments(configuration: str) -> "Optional[set[str]]":
+    """The ``-D`` arguments of a recorded configure line, or None if it has none.
+
+    :func:`_describe_cmake_tree` writes ``<compiler>; cmake <arguments> (from
+    <tree>)``, each argument quoted for a shell and the tree's path as it is.
+    Only the run of ``-D`` words that follows ``cmake`` is the configure
+    line.  This used to split the whole value and look anywhere in it, so the
+    path was read as arguments too: with ``AMA_ENABLE_NATIVE_ARCH=ON`` in the
+    cache and a build directory named ``probe -DAMA_ENABLE_NATIVE_ARCH=OFF
+    extra``, the OFF requirement was met by the directory's name (review of
+    3a7bd9a).  The words are read one at a time and the reading stops at
+    the first that is not an argument, so nothing in the path is parsed at
+    all.  A value this cannot take apart, or one with no arguments where
+    they belong, records nothing.
+    """
+    if configuration.startswith(BUILD_CONFIGURATION_NOT_RECORDED):
+        return None
+    compiler, separator, line = configuration.partition("; cmake ")
+    if not separator or not compiler.strip():
+        return None
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    arguments: set[str] = set()
+    try:
+        for word in lexer:
+            if not word.startswith("-D"):
+                break
+            arguments.add(word)
+    except ValueError:
+        return None
+    return arguments or None
 
 
 #: The dispatcher's own initialisation report, captured in the MEASURING

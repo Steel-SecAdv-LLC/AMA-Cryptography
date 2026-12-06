@@ -1360,12 +1360,77 @@ class TestARunCanRequireTheBuildItsBaselineDescribes:
         assert br.unmet_build_options(self.RECORDED, ["CMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"]) == []
 
     @pytest.mark.parametrize(
+        "where",
+        [
+            "build/probe -DAMA_ENABLE_NATIVE_ARCH=OFF extra",
+            "-DAMA_ENABLE_NATIVE_ARCH=OFF",
+            "x) cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from y",
+            "it's -DAMA_ENABLE_NATIVE_ARCH=OFF",  # and an unbalanced quote after the arguments
+        ],
+    )
+    def test_the_build_directory_is_not_read_as_arguments(self, where: str) -> None:
+        """PIN (review of 3a7bd9a): the line ends with the tree's path, and a
+        path is not a configure argument whatever it spells."""
+        host_tuned = self.RECORDED.replace("NATIVE_ARCH=OFF", "NATIVE_ARCH=ON").replace(
+            "build/python-cmake", where
+        )
+        assert where in host_tuned
+        assert br.unmet_build_options(host_tuned, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+        assert br.unmet_build_options(host_tuned, ["AMA_ENABLE_NATIVE_ARCH=ON"]) == []
+
+    def test_a_tree_named_like_an_option_is_described_and_still_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """The same, through the function that writes the line: a tree
+        outside the checkout is named by its directory, spaces and all."""
+        tree = tmp_path / "probe -DAMA_ENABLE_NATIVE_ARCH=OFF extra"
+        tree.mkdir()
+        entries = {
+            "CMAKE_BUILD_TYPE": ("STRING", "Release"),
+            "CMAKE_C_FLAGS": ("STRING", ""),
+            "CMAKE_C_FLAGS_RELEASE": ("STRING", "-O3 -DNDEBUG"),
+            "AMA_ENABLE_NATIVE_ARCH": ("BOOL", "ON"),
+        }
+        configuration = br._describe_cmake_tree(tree, entries, "GNU 13.3.0")
+        assert "-DAMA_ENABLE_NATIVE_ARCH=OFF extra" in configuration
+        assert br.unmet_build_options(configuration, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+        assert (
+            br.unmet_build_options(
+                configuration, ["AMA_ENABLE_NATIVE_ARCH=ON", "CMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"]
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            "cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # no compiler before it
+            "; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # nor here
+            "GNU 13.3.0; -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # no cmake
+            "GNU 13.3.0; cmake (from build -DAMA_ENABLE_NATIVE_ARCH=OFF)",  # no arguments
+        ],
+    )
+    def test_a_line_without_its_shape_records_nothing(self, configuration: str) -> None:
+        assert br.unmet_build_options(configuration, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+
+    @pytest.mark.parametrize(
         "configuration",
         [
             br.BUILD_CONFIGURATION_NOT_RECORDED + ": no native library was loaded",
             # The sentence names the option; it is still not a record of it.
             br.BUILD_CONFIGURATION_NOT_RECORDED + ": -DAMA_ENABLE_NATIVE_ARCH=OFF",
             "GNU 13.3.0; cmake '-DCMAKE_C_FLAGS=-O3 -DAMA_ENABLE_NATIVE_ARCH=OFF",  # unbalanced
+            # Unbalanced after an argument that was read: a damaged line, not a shorter one.
+            "GNU 13.3.0; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF '-DCMAKE_C_FLAGS=-O3",
+            # The sentence, with a configure line inside it.
+            br.BUILD_CONFIGURATION_NOT_RECORDED
+            + ": GNU 13.3.0; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",
         ],
     )
     def test_a_configuration_that_is_not_recorded_meets_nothing(self, configuration: str) -> None:

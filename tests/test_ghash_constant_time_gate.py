@@ -1710,3 +1710,420 @@ class TestMemcheckCanTranslateWhatItMeasures:
         said = capsys.readouterr().err
         assert "did not run to completion" in said
         assert "Valgrind stopping" not in said
+
+
+#: A driver with no library in it, for the instrument alone.  Its two classes
+#: read 32 bytes four times, each read after 128 KiB of other traffic has
+#: emptied the simulated first-level cache, so every read misses once for
+#: each 64-byte line the 32 bytes touch.  Built plain, class 'A' reads
+#: ``good`` and every other class reads ``bad``, forty bytes further up the
+#: same frame: the shape ``argon2id-verify`` had.  Built with ``ONE_BUFFER``
+#: both classes read ``good`` and the rejecting ones find one byte of it
+#: changed: the shape it has now.  ``lead`` and ``trail`` keep the two
+#: buffers 256 bytes from anything else the frame holds, so nothing but the
+#: reads touches their lines.  A third argument prints where ``good`` is.
+_ADDRESS_CONTROL = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t arena[1 << 17];
+static volatile unsigned sink;
+
+__attribute__((noinline)) static void churn(void) {
+    for (size_t i = 0; i < sizeof arena; i += 64)
+        arena[i] = (uint8_t)(arena[i] + 1u);
+}
+
+__attribute__((noinline)) static unsigned read32(const volatile uint8_t *p) {
+    unsigned a = 0;
+    for (int i = 0; i < 32; i++)
+        a += p[i];
+    return a;
+}
+
+int main(int argc, char **argv) {
+    struct {
+        uint8_t lead[256];
+        uint8_t good[32];
+        uint8_t gap[8];
+        uint8_t bad[32];
+        uint8_t trail[256];
+    } frame;
+    unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
+
+    memset(&frame, 0x5a, sizeof frame);
+    if (argc > 2) {
+        printf("%lu\n", (unsigned long)((uintptr_t)frame.good % 64u));
+        return 0;
+    }
+#ifdef ONE_BUFFER
+    frame.good[0] = (uint8_t)(frame.good[0] ^ flip);
+    const uint8_t *tag = frame.good;
+#else
+    frame.bad[0] = (uint8_t)(frame.bad[0] ^ 1u);
+    uintptr_t sel = (uintptr_t)0 - (uintptr_t)flip;
+    const uint8_t *tag =
+        (const uint8_t *)(((uintptr_t)frame.good & ~sel) | ((uintptr_t)frame.bad & sel));
+#endif
+    for (int i = 0; i < 4; i++) {
+        churn();
+        sink = sink ^ read32(tag);
+    }
+    return 0;
+}
+"""
+
+
+class TestTheVerdictDoesNotDependOnWhereTheStackStarts:
+    """The miss counts are taken at four starts of the stack, not at the one
+    the runner's environment happens to give.
+
+    ``argon2id-verify`` passed on ``f2275a3`` and failed on ``3a7bd9a``
+    (dudect.yml ``Scalar AES-GCM instruction-count invariance``, job
+    145941029524): D1 misses 2,601 for the accepting class and 2,605 for the
+    other seven, instructions and data references equal, reproduced in
+    reverse order.  Neither the library nor the driver had changed.  The
+    driver handed the accepting class one 32-byte stack array and the others
+    its neighbour, and a process's stack starts below its environment
+    strings: on one archive, 0, 16, 32 and 48 added bytes of environment gave
+    PASS, FAIL by 24, FAIL by 24, PASS.  The gate had been measuring one of
+    those four and reporting it as the property.
+
+    Two things hold it now.  The gate measures all four and any breach is
+    the verdict; and the four drivers that gave their classes different
+    objects give them one.  The tests below hold the first, with a control
+    that needs no library; the structural test holds the two shapes the
+    second has had, and says that is all it knows.
+    """
+
+    @staticmethod
+    def _stub_build(tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        return lib
+
+    def test_the_offsets_are_the_places_a_frame_can_sit_in_a_cache_line(
+        self, tool: ModuleType
+    ) -> None:
+        """RANGE.  Sixteen bytes is the stack's alignment, the line is 64."""
+        lines = {int(flag.rsplit(",", 1)[1]) for flag in tool._CACHE_GEOMETRY}
+        assert lines == {64}, lines
+        assert tool._STACK_OFFSETS[0] == 0, "the first sweep is the one with nothing added"
+        assert sorted(offset % 64 for offset in tool._STACK_OFFSETS) == [0, 16, 32, 48]
+        assert len(set(tool._STACK_OFFSETS)) == len(tool._STACK_OFFSETS)
+
+    def test_the_driver_is_started_that_many_bytes_lower(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """What ``_measure`` hands Valgrind carries the padding, at every
+        offset: empty at 0, so only one entry's length ever moves."""
+        seen: list[dict[str, str]] = []
+
+        def _capture(argv: list[str], **kwargs: object) -> SimpleNamespace:
+            env = kwargs["env"]
+            assert isinstance(env, dict)
+            seen.append(env)
+            return _fake_proc(0)
+
+        monkeypatch.setattr(tool.subprocess, "run", _capture)
+        monkeypatch.setenv(tool._STACK_PAD_VARIABLE, "left over from the caller")
+        for offset in tool._STACK_OFFSETS:
+            monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+            assert tool._measure(tmp_path / "driver", "A", tmp_path) is not None
+        assert [len(env[tool._STACK_PAD_VARIABLE]) for env in seen] == list(tool._STACK_OFFSETS)
+        assert len({len(env) for env in seen}) == 1, "the number of entries moved as well"
+
+    def test_every_class_is_measured_at_every_offset(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+        seen: list[tuple[int, str]] = []
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            seen.append((tool._STACK_OFFSET, key_class))
+            return _m(11_628_800)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-verify"])
+        assert rc == 0
+        for offset in tool._STACK_OFFSETS:
+            assert {k for o, k in seen if o == offset} == set(tool.KEY_CLASSES), offset
+        assert tool._STACK_OFFSET == 0, "the offset outlived the run that set it"
+
+    @pytest.mark.parametrize("where", [16, 32, 48])
+    def test_a_delta_at_one_offset_is_the_verdict(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        where: int,
+    ) -> None:
+        """The CI failure, as the gate must now see it wherever it lies: one
+        class four misses apart at one start of the stack and equal at the
+        others, with nothing else different."""
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            apart = tool._STACK_OFFSET == where and key_class == tool.KEY_CLASSES[0]
+            return _m(1_405_805, d_refs=543_305, d1=2_601 if apart else 2_605, lld=1_973)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(
+            ["--lib", str(lib), "--include", str(tmp_path), "--target", "argon2id-verify"]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1, captured.out + captured.err
+        assert "D1 misses by 4" in captured.err
+        assert f"stack started {where} bytes lower" in captured.err
+        before = ", ".join(f"+{o}" for o in tool._STACK_OFFSETS if o < where)
+        assert f"at {before} the same classes measured equal" in captured.err
+        assert tool._STACK_OFFSET == 0
+
+    def test_a_sweep_that_could_not_be_taken_is_not_a_pass(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Three clean sweeps do not answer for a fourth that did not run."""
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+        last = tool._STACK_OFFSETS[-1]
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            return None if tool._STACK_OFFSET == last else _m(11_628_800)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-verify"])
+        captured = capsys.readouterr()
+        assert rc == 2, captured.out + captured.err
+        assert "PASSED" not in captured.out
+        assert f"stack started {last} bytes lower" in captured.err
+        assert tool._STACK_OFFSET == 0
+
+    def test_a_pass_says_how_many_starts_it_is_a_pass_at(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        counts: dict[str, Optional[dict[str, int]]] = {k: _m(11_628_800) for k in tool.KEY_CLASSES}
+        assert _run_main(tool, monkeypatch, tmp_path, counts, target="aead-verify") == 0
+        out = capsys.readouterr().out
+        assert f"at each of {len(tool._STACK_OFFSETS)} starts of the stack" in out
+        for offset in tool._STACK_OFFSETS:
+            assert re.search(rf"^  \+{offset}\s+0\s+0\s+0\s+0$", out, re.MULTILINE), out
+
+    def test_no_count_driver_chooses_between_two_objects_by_class(self, tool: ModuleType) -> None:
+        """RANGE.  The two shapes a class-chosen address has had here: a
+        conditional between two named objects, and a pointer merged from two
+        by mask (which has no branch and is two addresses all the same).
+        A third shape would pass this; the sweep above is what would see it,
+        at the alignments where it shows."""
+        chosen = re.compile(r"\?\s*&?[A-Za-z_]\w*\s*:\s*&?[A-Za-z_]\w*\s*[;,)]")
+        merged = re.compile(r"\(uintptr_t\)\s*&?[A-Za-z_]\w*\s*&")
+        offenders = [
+            name
+            for name, source in tool._DRIVERS.items()
+            if chosen.search(_strip_c_comments(source)) or merged.search(_strip_c_comments(source))
+        ]
+        assert not offenders, offenders
+        assert chosen.search("const uint8_t *tag = (fill == 0x41u) ? tag_good : tag_bad;")
+        assert chosen.search("const ama_agent_binding_t *b = (fill == 0x41u) ? &good : &bad;")
+        assert chosen.search("memcpy(stage, (fill == 0x41u) ? ct : ct_bad, sizeof stage);")
+        assert merged.search("((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));")
+
+    @pytest.mark.requires_memcheck
+    def test_the_sweep_sees_two_buffers_and_clears_one(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The control, under the real instrument.  A driver that reads one
+        of two stack buffers by class is seen at one of the four starts at
+        least, with its instruction and data-reference counts equal at all of
+        them; the same driver reading one buffer is equal everywhere; and the
+        four starts are four different places in a line."""
+        import shutil
+        import subprocess
+
+        if shutil.which("valgrind") is None or shutil.which("cc") is None:
+            pytest.skip("valgrind or a C compiler is not installed")
+        source = tmp_path / "control.c"
+        source.write_text(_ADDRESS_CONTROL, encoding="utf-8")
+        built = {}
+        for name, define in (("two", []), ("one", ["-DONE_BUFFER"])):
+            built[name] = tmp_path / f"control-{name}"
+            subprocess.run(["cc", "-O2", *define, "-o", str(built[name]), str(source)], check=True)
+
+        def deltas(driver: Path) -> dict[int, dict[str, int]]:
+            found = {}
+            for offset in tool._STACK_OFFSETS:
+                monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+                accept = tool._measure(driver, tool.KEY_CLASSES[0], tmp_path)
+                reject = tool._measure(driver, tool.KEY_CLASSES[1], tmp_path)
+                assert accept is not None and reject is not None, offset
+                found[offset] = {name: abs(accept[name] - reject[name]) for name in accept}
+            return found
+
+        two = deltas(built["two"])
+        assert all(d["I refs"] == 0 and d["D refs"] == 0 for d in two.values()), two
+        assert any(d["D1 misses"] for d in two.values()), two
+        one = deltas(built["one"])
+        assert all(not any(d.values()) for d in one.values()), one
+
+        places = set()
+        for offset in tool._STACK_OFFSETS:
+            monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+            proc = subprocess.run(
+                ["valgrind", "-q", "--tool=none", str(built["two"]), "A", "where"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=tool._driver_env(),
+            )
+            places.add(int(proc.stdout.strip()))
+        assert len(places) == len(tool._STACK_OFFSETS), places
+
+
+# A stand-in for the two library calls the secp256k1-scalarmult count driver
+# makes, compiled at -O0, where neither compiler turns arithmetic into a
+# branch: what is left to count is the driver's own code.
+_SCALAR_STUB = r"""
+#include <stddef.h>
+#include <stdint.h>
+int ama_secp256k1_point_mul(const uint8_t k[32], const uint8_t x[32], const uint8_t y[32],
+                            uint8_t ox[32], uint8_t oy[32]) {
+    for (int i = 0; i < 32; i++) {
+        ox[i] = (uint8_t)(k[i] ^ x[i]);
+        oy[i] = (uint8_t)(k[i] ^ y[i]);
+    }
+    return 0;
+}
+void ama_consttime_copy(int condition, void *dst, const void *src, size_t len) {
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    uint8_t mask = (uint8_t)(0u - ((unsigned)condition & 1u));
+    for (size_t i = 0; i < len; i++)
+        d[i] = (uint8_t)(d[i] ^ ((d[i] ^ s[i]) & mask));
+}
+"""
+
+_DRIVER_COMPILERS = ("gcc", "clang")
+
+
+class TestADriverDoesNotSelectItsOwnSecret:
+    """The secp256k1-scalarmult driver chose between two scalars with a mask
+    it wrote as arithmetic.  gcc compiled that without a branch and clang 18.1
+    with one, in the driver's ``main``, so ``--cc clang`` failed a target
+    whose library was clean: I refs by 1, D refs by 1, on either archive.  The
+    driver now has ``ama_consttime_copy`` do the selecting."""
+
+    def test_no_count_driver_selects_with_a_mask_of_its_own(self, tool: ModuleType) -> None:
+        """RANGE: the shape that was compiled to a branch, ``(a & m) | (b &
+        ~m)`` in a driver's own text.  It says nothing of a select written
+        another way; the test below is the measurement."""
+        masked = re.compile(r"&\s*(?:\(\s*\w+\s*\)\s*)?~")
+        offenders = [
+            name
+            for name, source in tool._DRIVERS.items()
+            if masked.search(_strip_c_comments(source))
+        ]
+        assert not offenders, offenders
+        assert masked.search("k[i] = (uint8_t)((k_high[i] & mask) | (k_low[i] & (uint8_t)~mask));")
+        assert masked.search("out = (a & m) | (b & ~m);")
+
+    @pytest.mark.requires_memcheck
+    def test_the_scalar_driver_counts_the_same_under_each_compiler(
+        self, tool: ModuleType, tmp_path: Path
+    ) -> None:
+        """The driver's text, compiled by each of gcc and clang as the gate
+        compiles it and linked to the stub above, retires the same
+        instructions and makes the same data references for all eight
+        classes.  Measured 2026-12-06 on x86-64: with the masked select
+        restored this fails under clang 18.1 (245,901 against 245,900
+        instructions) and passes under gcc 13.3, so it is a PIN where the
+        compiler makes the branch and SMOKE where it does not."""
+        import os
+        import shutil
+        import subprocess
+
+        if shutil.which("valgrind") is None:
+            pytest.skip("valgrind is not installed")
+        present = [cc for cc in _DRIVER_COMPILERS if shutil.which(cc) is not None]
+        if os.environ.get("AMA_CI_REQUIRE_MEMCHECK", "").lower() in ("true", "1", "yes"):
+            assert present == list(_DRIVER_COMPILERS), present
+        if not present:
+            pytest.skip("neither gcc nor clang is installed")
+        for cc in present:
+            workdir = tmp_path / cc
+            workdir.mkdir()
+            (workdir / "stub.c").write_text(_SCALAR_STUB, encoding="utf-8")
+            subprocess.run(
+                [cc, "-O0", "-c", str(workdir / "stub.c"), "-o", str(workdir / "stub.o")],
+                check=True,
+            )
+            stub = workdir / "libstub.a"
+            subprocess.run(["ar", "rcs", str(stub), str(workdir / "stub.o")], check=True)
+            driver, why = tool.build_driver(
+                tool._DRIVERS["secp256k1-scalarmult"], stub, REPO_ROOT / "include", cc, workdir
+            )
+            assert driver is not None, why
+            counts = {}
+            for key_class in tool.KEY_CLASSES:
+                measured = tool._measure(driver, key_class, workdir)
+                assert measured is not None, (cc, key_class)
+                counts[key_class] = (measured["I refs"], measured["D refs"])
+            assert len(set(counts.values())) == 1, (cc, counts)
+
+    def test_both_compilers_are_installed_where_the_test_must_run(self) -> None:
+        """The test above asks for both compilers when AMA_CI_REQUIRE_MEMCHECK
+        is set, and each of the two jobs that set it installs clang by name
+        rather than counting on the runner image (INVARIANT-47)."""
+        ci = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        dudect = yaml.safe_load(DUDECT_WORKFLOW.read_text(encoding="utf-8"))
+        for steps in (
+            ci["jobs"]["security-checks"]["steps"],
+            dudect["jobs"]["secret-operand-check-arm64"]["steps"],
+        ):
+            installs = [
+                str(s.get("run", ""))
+                for s in steps
+                if ".github/scripts/apt-install.sh" in str(s.get("run", ""))
+            ]
+            named = [
+                line.split()
+                for run in installs
+                for line in run.splitlines()
+                if "apt-install.sh" in line
+            ]
+            assert any("clang" in words and "valgrind" in words for words in named), installs
+
+
+def test_the_address_control_runs_where_valgrind_is_provisioned() -> None:
+    """The control above skips without valgrind, and the two jobs that install
+    it and set AMA_CI_REQUIRE_MEMCHECK, one per architecture, both name this
+    module, so its skip there is a failure (INVARIANT-47)."""
+    ci = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    dudect = yaml.safe_load(DUDECT_WORKFLOW.read_text(encoding="utf-8"))
+    for steps in (
+        ci["jobs"]["security-checks"]["steps"],
+        dudect["jobs"]["secret-operand-check-arm64"]["steps"],
+    ):
+        step = next(s for s in steps if "-m requires_memcheck" in str(s.get("run", "")))
+        assert "tests/test_ghash_constant_time_gate.py" in step["run"], step["run"]
+        assert str((step.get("env") or {}).get("AMA_CI_REQUIRE_MEMCHECK")) == "1"
