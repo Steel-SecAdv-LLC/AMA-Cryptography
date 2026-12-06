@@ -603,6 +603,18 @@ AMA_API ama_error_t ama_base64_decode(uint8_t *out, size_t out_cap,
  * measured on).  This function is for a caller's own code that handled a
  * secret below the current frame.
  *
+ * Six leaf helpers clear nothing, because they make no call and every call
+ * of a helper that small would pay for a wipe: ama_consttime_memcmp,
+ * ama_consttime_copy, ama_consttime_swap, ama_consttime_lookup,
+ * ama_secure_memzero and ama_aes_sbox_consttime.  In an optimised build
+ * they store nothing of their input (tests/c/test_stack_scrub.c holds each
+ * to that).  In an unoptimised build a compiler keeps every argument in the
+ * function's own frame, three of them take their secret by value (the swap
+ * condition, the lookup index, the S-box input), and input-dependent bytes
+ * stay in that frame when those three return: one, three and three,
+ * measured 2026-11-10 and again 2026-12-06 with gcc 13.3 and no -O, where
+ * the other three left none.  Their rows are not judged in such a build.
+ *
  * STACK REQUIREMENT.  An entry point clears its family's depth whether or
  * not a given call wrote that far, so that depth is the stack the entry
  * point needs below it.  In an optimised build it runs from 1 KiB (Base64,

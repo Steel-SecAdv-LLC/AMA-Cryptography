@@ -1433,3 +1433,164 @@ def test_the_detection_object_exchanges_no_register(
     assert sum(1 for m in mnemonics if m and m[0] == "cpuid") >= 3, "no CPUID in the listing"
     exchanges = [" ".join(m) for m in mnemonics if m and m[0] == "xchg" and m[1:] != ["ax,ax"]]
     assert exchanges == [], f"{compiler} {define}: {exchanges}"
+
+
+# ---------------------------------------------------------------------------
+# A document that states the rule says where it stops.
+# ---------------------------------------------------------------------------
+
+#: Where a reader is told that the library clears its dead stack: the
+#: invariant, the public header's account at ``ama_secure_stack_wipe()``, and
+#: the wiki's security model.
+STATES_THE_RULE = (
+    REPO_ROOT / "INVARIANTS.md",
+    PUBLIC_HEADER,
+    REPO_ROOT / "wiki" / "Security-Model.md",
+)
+
+_UNOPTIMISED_RE = re.compile(r"\bunoptimi[sz]ed\b", re.IGNORECASE)
+
+
+def leaf_helpers() -> frozenset[str]:
+    """The exports every one of whose rows names depth 0.
+
+    These are the entry points the harness holds to "wrote nothing of its
+    input" in place of "cleared its family's depth", and the only rows it
+    leaves unjudged in an unoptimised library (``scrub_verdict``).
+    """
+    return frozenset(name for name, depths in harness_rows().items() if depths == {"0"})
+
+
+def _passages(text: str) -> list[str]:
+    """``text`` as passages: paragraphs, with each list item one of its own.
+
+    A C comment's ``*`` gutter is removed first, so a paragraph of the public
+    header's comment is a paragraph here.
+    """
+    plain = re.sub(r"^[ \t]*/?\*+/?[ \t]?", "", text, flags=re.MULTILINE)
+    return [
+        " ".join(item.split())
+        for block in re.split(r"\n[ \t]*\n", plain)
+        for item in re.split(r"\n(?=- )", block)
+    ]
+
+
+def limit_left_unsaid(text: str, leaves: frozenset[str]) -> list[str]:
+    """The leaf helpers no passage of ``text`` names beside the unoptimised build.
+
+    The passage that comes closest decides: the one that says "unoptimised"
+    (either spelling) and leaves the fewest helpers unnamed.  A helper is
+    named by its own name, or by ``ama_consttime_*`` for the four that share
+    the prefix.  With no such passage every helper is left unsaid.
+    """
+    best = sorted(leaves)
+    for passage in _passages(text):
+        if not _UNOPTIMISED_RE.search(passage):
+            continue
+        unnamed = sorted(
+            name
+            for name in leaves
+            if not re.search(rf"\b{re.escape(name)}\b", passage)
+            and not (name.startswith("ama_consttime_") and "ama_consttime_*" in passage)
+        )
+        if len(unnamed) < len(best):
+            best = unnamed
+    return best
+
+
+def test_the_leaf_helpers_are_the_rows_the_harness_leaves_unjudged() -> None:
+    """Depth 0 is what the unjudged branch keys on, and it has members."""
+    leaves = leaf_helpers()
+    assert {"ama_aes_sbox_consttime", "ama_consttime_swap", "ama_consttime_lookup"} <= leaves
+    harness = _c_without_comments(HARNESS.read_text(encoding="utf-8"))
+    assert harness.count("if (depth == 0 && !scrub_library_is_optimised) {") == 1
+    assert harness.count("g_unjudged++;") == 1
+
+
+@pytest.mark.parametrize("document", STATES_THE_RULE, ids=lambda path: str(path.name))
+def test_a_statement_of_the_rule_names_what_is_outside_it(document: Path) -> None:
+    """Each document names every leaf helper where it says "unoptimised".
+
+    "Every secret-handling entry point clears the stack it used" is true of
+    the scrubbed entry points.  The leaf helpers are not wrapped, and in an
+    unoptimised library three of them leave input-dependent bytes in their own
+    frames (re-measured 2026-12-06, gcc 13.3 with no ``-O``: one after the
+    swap, three after the lookup, three after the S-box).  ``INVARIANTS.md``
+    said so; the wiki and the public header stated the rule without it until
+    that date.  The set is read from the harness, so a helper that joins it
+    is a failure here until all three documents name it.
+    """
+    unsaid = limit_left_unsaid(document.read_text(encoding="utf-8"), leaf_helpers())
+    assert not unsaid, (
+        f"{document.relative_to(REPO_ROOT)} states the stack-clearing rule and no passage "
+        f"of it names these beside the unoptimised build: {unsaid}"
+    )
+
+
+_LEAVES = frozenset({"ama_consttime_swap", "ama_consttime_lookup", "ama_aes_sbox_consttime"})
+
+
+@pytest.mark.parametrize(
+    ("text", "unsaid"),
+    [
+        pytest.param(
+            "Unoptimised, ama_consttime_swap, ama_consttime_lookup and\n"
+            "ama_aes_sbox_consttime keep their arguments.",
+            [],
+            id="named in one paragraph",
+        ),
+        pytest.param(
+            "In an unoptimized build the helpers (`ama_consttime_*`,\n"
+            "`ama_aes_sbox_consttime`) keep their arguments.",
+            [],
+            id="the shared prefix and the other spelling",
+        ),
+        pytest.param(
+            " * In an unoptimised build ama_consttime_swap,\n"
+            " * ama_consttime_lookup and ama_aes_sbox_consttime keep theirs.\n"
+            " *\n"
+            " * Another paragraph.",
+            [],
+            id="a C comment's gutter is not text",
+        ),
+        pytest.param(
+            " * ama_consttime_swap, ama_consttime_lookup, ama_aes_sbox_consttime.\n"
+            " *\n"
+            " * An unoptimised build is slower.",
+            sorted(_LEAVES),
+            id="named in another paragraph of a C comment",
+        ),
+        pytest.param(
+            "In an unoptimised build the `ama_consttime_*` helpers keep theirs.",
+            ["ama_aes_sbox_consttime"],
+            id="the shared prefix names only its own",
+        ),
+        pytest.param(
+            "Unoptimised, ama_consttime_swap and ama_consttime_lookup keep theirs.",
+            ["ama_aes_sbox_consttime"],
+            id="one helper missing",
+        ),
+        pytest.param(
+            "ama_consttime_swap, ama_consttime_lookup, ama_aes_sbox_consttime.\n"
+            "\n"
+            "An unoptimised build is slower.",
+            sorted(_LEAVES),
+            id="named in another paragraph",
+        ),
+        pytest.param(
+            "- ama_consttime_swap, ama_consttime_lookup, ama_aes_sbox_consttime\n"
+            "- an unoptimised build is slower",
+            sorted(_LEAVES),
+            id="named in another list item",
+        ),
+        pytest.param(
+            "Unoptimised, ama_consttime_swapped and ama_consttime_lookup_all and\n"
+            "ama_aes_sbox_consttime keep theirs.",
+            ["ama_consttime_lookup", "ama_consttime_swap"],
+            id="a longer name is not the name",
+        ),
+        pytest.param("Every entry point clears its stack.", sorted(_LEAVES), id="not said at all"),
+    ],
+)
+def test_the_limit_is_read_passage_by_passage(text: str, unsaid: list[str]) -> None:
+    assert limit_left_unsaid(text, _LEAVES) == unsaid
