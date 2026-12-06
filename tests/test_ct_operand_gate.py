@@ -39,6 +39,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -2318,7 +2319,8 @@ def test_the_instrument_tests_run_where_valgrind_is_provisioned() -> None:
         "test_a_packed_conversion_of_a_secret_is_a_blocking_fp_site",
         "test_a_failed_exchange_keeps_the_taint_of_the_word_it_left",
         "test_a_failed_store_conditional_keeps_the_taint_of_the_word_it_left",
-        "test_a_guarded_write_does_not_charge_the_register_it_left_unchanged",
+        "test_the_tool_is_shown_no_instruction_that_did_not_run",
+        "test_the_tool_does_not_run_without_somewhere_to_report",
     } <= marked, marked
     for name in sorted(marked):
         found = decorators[name]
@@ -2401,11 +2403,13 @@ def _tool_present() -> bool:
     )
 
 
-def _run_probe(gate: ModuleType, isa: str, stage: Path, exe: Path, workdir: Path) -> Any:
+def _run_probe(
+    gate: ModuleType, isa: str, stage: Path, exe: Path, workdir: Path, extra: Sequence[str] = ()
+) -> Any:
     """The report of ``exe`` under the tool staged at ``stage``, with every
     site resolved to its symbol and static address."""
     workdir.mkdir(exist_ok=True)
-    text = gate.run_tool(stage, exe, {"PATH": "/usr/bin:/bin"}, workdir)
+    text = gate.run_tool(stage, exe, {"PATH": "/usr/bin:/bin"}, workdir, extra)
     assert text is not None
     report = gate.parse_report(text)
     allowed, _ = gate.load_allowlist(isa)
@@ -2439,44 +2443,42 @@ def _divides(gate: ModuleType, report: Any) -> set[str]:
 
 
 @pytest.mark.requires_memcheck
-def test_a_guarded_write_does_not_charge_the_register_it_left_unchanged(
+def test_the_tool_is_shown_no_instruction_that_did_not_run(
     gate: ModuleType, tmp_path: Path
 ) -> None:
-    """When two conditional branches go to one destination, VEX joins them
-    into one exit and lifts what lies between them under the first branch's
-    guard: a register write there becomes ``PUT(r) = ITE(guard, new,
-    GET(r))``.  The unchanged arm is not an operand of the instruction:
-    charging it reported glibc memset's ``mrs x5, dczid_el0`` -- a constant
-    -- because x5 still held a secret (CI, fbefa4c).  The probe is that
-    shape.  The IR must show the guarded write, or the test skips (and a lane
-    that promises Valgrind fails on the skip); the tool must not charge the
-    write; and the tool with the rule taken out must, or the probe could not
-    tell the two apart and holds nothing.
+    """When two conditional branches go to one destination, VEX's branch
+    chasing joins them into one exit and lifts what lies between them under
+    the first branch's guard: a register write there becomes ``PUT(r) =
+    ITE(guard, new, GET(r))``, evaluated whether or not the instruction runs
+    (``VEX/priv/guest_generic_bb_to_IR.c``, the ``&&`` idiom).  The tool's
+    shadow of an ITE is the OR of its operands, so the write was charged for
+    the register it left unchanged: CI reported glibc memset's ``mrs x5,
+    dczid_el0`` -- a constant -- because x5 still held a secret (fbefa4c).
 
-    Corrected 2026-11-10 (AGENTS.md section 6.6), three times.
+    The tool turns chasing off (``ct_post_clo_init``), and this holds that on
+    the probe, which is that shape: the IR it is shown for the write holds no
+    ITE, the write is not charged, and ``--vex-guest-chase=yes`` on its
+    command line changes neither.  PIN: built without the line that turns it
+    off, the tool is shown the ITE and charges the write.  If that mutant
+    were not shown one, this VEX would not lift the probe and the probe
+    would hold nothing; the test fails there and does not skip.
 
-    As first written this test could not fail, and no lane ran it to show
-    that: it matched sites by a symbol only :func:`classify` assigns, which
-    it never called, so every site's symbol was ``?``; and it compared, and
-    dumped the IR at, the address objdump prints, where a site carries the
-    address the instruction was loaded at.
-
-    With that corrected, its first run (CI, 6cc2d14) found no guarded write
-    to judge.  The probe was one branch around the ``mrs``, called by name.
-    A branch around an instruction is not what VEX guards: it reads at most
-    three instructions down each arm of a block's final conditional branch,
-    and joins them only if one arm ends in a second conditional branch that
-    shares a destination with the first
-    (``VEX/priv/guest_generic_bb_to_IR.c``, the ``&&`` idiom).  And it does
-    that for a block it has not already extended, which a block that
-    followed the call into the probe had been.
-
-    That file is not specific to a guest, and the claim this test carried in
-    its skip condition, that only the arm64 front end produces a guarded
-    write, was never measured.  Valgrind 3.22 on x86-64 lifts the probe's
-    ``mov $16, %ecx`` as ``t25 = ITE(t11,t15,t24)`` under the earlier
-    branch's guard, the tool leaves it uncharged, and the mutant charges it.
-    So the test runs on both, and the x86-64 lane holds the rule as well.
+    Corrected 2026-12-06 (AGENTS.md section 6.6).  Until then the tool kept
+    chasing and carried a rule for this one shape (``guarded_write_use``),
+    and this test held the rule.  The rule answered the report that prompted
+    it and not the cause: on x86-64 the P-256 driver was still reported 49
+    sites it has not got (3,451 with chasing, 3,402 without), and every
+    driver's report without chasing is a subset of its report with it
+    (``docs/constant-time-testing.md``, "What the translator may not add").
+    The same test was corrected three times on 2026-11-10: as first written
+    it could not fail (it matched sites by a symbol only :func:`classify`
+    assigns, which it never called, and dumped the IR at the address objdump
+    prints where a site carries the address the instruction was loaded at);
+    its first real run found no guarded write, because a single branch
+    around an instruction is not what VEX guards and a block that followed a
+    call by name had already been extended; and its claim that only the
+    arm64 front end produces a guarded write was never measured -- Valgrind
+    3.22 on x86-64 lifts the probe's ``mov $16, %ecx`` the same way.
     """
     isa = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
         platform.machine().lower()
@@ -2502,26 +2504,62 @@ def test_a_guarded_write_does_not_charge_the_register_it_left_unchanged(
         if ":" in line and all(part in line for part in _GUARDED_WRITE[isa])
     ]
     assert len(write) == 1, write
-    report = _run_probe(gate, isa, stage, exe, tmp_path / "run")
-    own = [s for s in report.sites if s.symbol.startswith("guarded+")]
-    assert own, "the secret was consumed nowhere in the probe function"
-    loaded_at = write[0] + (own[0].ip - own[0].svma)
-    ir = gate.explain_sites(stage, exe, {"PATH": "/usr/bin:/bin"}, tmp_path, [loaded_at])
-    if not any("ITE(" in line for line in ir):
-        pytest.skip("this VEX did not lift the write under a guard; there is nothing to judge")
-    charged = [s for s in report.sites if s.svma == write[0]]
-    assert not charged, "the write was charged for the register value it left unchanged"
+    env = {"PATH": "/usr/bin:/bin"}
+
+    def _seen(tool: Path, name: str, extra: Sequence[str] = ()) -> tuple[set[int], bool]:
+        """The static addresses ``tool`` charged in the probe function, and
+        whether the IR it was shown for the write holds an ITE."""
+        report = _run_probe(gate, isa, tool, exe, tmp_path / name, extra)
+        own = [s for s in report.sites if s.symbol.startswith("guarded+")]
+        assert own, "the secret was consumed nowhere in the probe function"
+        loaded_at = write[0] + (own[0].ip - own[0].svma)
+        text = gate.run_tool(
+            tool, exe, env, tmp_path / name, [*extra, f"--ct-dump-ir-at={loaded_at:#x}"]
+        )
+        assert text is not None
+        ir = (tmp_path / name / "ctoperand.log").read_text(encoding="utf-8")
+        assert "ctoperand-ir-begin" in ir, "the tool printed no IR for the write"
+        return {s.svma for s in own}, "ITE(" in ir
+
+    charged, lifted = _seen(stage, "run")
+    assert not lifted, "the tool was shown the write lifted under an earlier branch's guard"
+    assert write[0] not in charged, "the write of a constant was charged"
+    assert _seen(stage, "asked", ["--vex-guest-chase=yes"]) == (charged, False)
+
     mutant = _mutant_tool(
-        gate,
-        isa,
-        tmp_path / "mutant",
-        "use = guarded_write_use(&e, dst, data, use);",
-        "(void)guarded_write_use;",
+        gate, isa, tmp_path / "mutant", "    VG_(clo_vex_control).guest_chase = False;\n", ""
     )
-    blamed = _run_probe(gate, isa, mutant, exe, tmp_path / "mutant-run")
-    assert [
-        s for s in blamed.sites if s.svma == write[0]
-    ], "the tool without the rule does not charge the write either: the probe holds nothing"
+    blamed, lifted = _seen(mutant, "mutant-run")
+    assert lifted, "this VEX does not lift the probe's write even when chasing: it holds nothing"
+    assert write[0] in blamed, "a tool that chases does not charge the write either"
+    assert blamed > charged
+
+
+@pytest.mark.requires_memcheck
+def test_the_tool_does_not_run_without_somewhere_to_report(
+    gate: ModuleType, tmp_path: Path
+) -> None:
+    """``VG_(fmsg_bad_option)`` stops Valgrind only while it is still reading
+    the command line; from a tool's ``post_clo_init`` it prints and returns
+    (``coregrind/m_libcprint.c``).  Until 2026-12-06 the tool's check for
+    ``--ct-out`` was that call alone, and a run without the option went on,
+    wrote no report and exited with the client's status, 0.  PIN: without
+    the ``VG_(exit)(1)`` after it this run exits 0."""
+    isa = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower()
+    )
+    if isa is None or not _tool_present():
+        pytest.skip("valgrind or its tool headers are not installed")
+    stage = gate.build_tool(isa, tmp_path / "cache")
+    proc = subprocess.run(
+        ["valgrind", "--tool=ctoperand", "-q", "/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin", "VALGRIND_LIB": str(stage)},
+    )
+    assert "ctoperand requires --ct-out=<file>" in proc.stderr
+    assert proc.returncode == 1, proc.stderr
 
 
 _EXCHANGE_MAIN = r"""
@@ -2682,3 +2720,143 @@ def test_a_failed_store_conditional_keeps_the_taint_of_the_word_it_left(
     assert _divides(gate, _run_probe(gate, "aarch64", mutant, exe, tmp_path / "mutant-run")) == {
         "d_stored"
     }
+
+
+# ---------------------------------------------------------------------------
+# The tool's own run is bounded where Valgrind's back end needs it to be
+# ---------------------------------------------------------------------------
+
+
+class TestTheToolRunIsBoundedOnAArch64:
+    """``run_tool`` carries the superblock bound the Memcheck run carries.
+
+    Valgrind's AArch64 back end can address 82 vector spill slots a
+    superblock, and Memcheck needed more than that for one block of clang's
+    ML-DSA inverse transform (dudect.yml ``secret-operand-check-arm64``, job
+    145903748599 on ``f2275a3``).  This tool had not stopped there: it needed
+    52 of them at Valgrind's default length.  It is bounded by the same
+    figure, defined once, and these hold that; ``tests/
+    test_ghash_constant_time_gate.py`` holds the figure and the Memcheck run.
+
+    PINs of the command line, by section 6.4: each fails when the bound is
+    dropped from ``run_tool`` or given a second definition here.  That
+    Valgrind translates the library under it is what the AArch64 lane
+    measures; no test on an x86-64 host can.
+    """
+
+    _REPORT = "ctoperand 3\nsites 0\nend\n"
+
+    def _argv_of_one_run(
+        self, gate: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isa: str
+    ) -> list[str]:
+        seen: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen.append(list(argv))
+            (tmp_path / "ctoperand.report").write_text(self._REPORT, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(gate, "host_isa", lambda: isa)
+        monkeypatch.setattr(gate.subprocess, "run", _run)
+        text = gate.run_tool(tmp_path / "stage", tmp_path / "driver", {}, tmp_path)
+        assert text == self._REPORT
+        assert len(seen) == 1
+        return seen[0]
+
+    def test_the_aarch64_run_carries_the_one_bound(
+        self,
+        gate: ModuleType,
+        ghash: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        argv = self._argv_of_one_run(gate, monkeypatch, tmp_path, "aarch64")
+        (bound,) = ghash.valgrind_translation_args("aarch64")
+        assert bound.startswith("--vex-guest-max-insns=")
+        assert [a for a in argv if a.startswith("--vex-guest-max-insns")] == [bound]
+        # One definition: the figure is read where the Memcheck run reads it,
+        # so a copy of today's value written into run_tool does not follow it.
+        defined_in = gate._sibling("check_ghash_constant_time")
+        monkeypatch.setattr(defined_in, "_VALGRIND_AARCH64_GUEST_MAX_INSNS", 7)
+        moved = self._argv_of_one_run(gate, monkeypatch, tmp_path, "aarch64")
+        assert [a for a in moved if a.startswith("--vex-guest-max-insns")] == [
+            "--vex-guest-max-insns=7"
+        ]
+        # Before the client program: after it, an option is the driver's argv.
+        assert argv.index(bound) < argv.index(str(tmp_path / "driver"))
+        assert argv[-1] == str(tmp_path / "driver")
+
+    def test_the_x86_64_command_line_is_the_one_its_figures_were_measured_under(
+        self, gate: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        argv = self._argv_of_one_run(gate, monkeypatch, tmp_path, "x86_64")
+        assert argv == [
+            "valgrind",
+            "--tool=ctoperand",
+            "-q",
+            "--vex-iropt-level=0",
+            "--num-callers=12",
+            f"--log-file={tmp_path / 'ctoperand.log'}",
+            f"--ct-out={tmp_path / 'ctoperand.report'}",
+            str(tmp_path / "driver"),
+        ]
+
+    def test_the_two_command_lines_differ_by_the_bound_alone(
+        self, gate: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        arm = self._argv_of_one_run(gate, monkeypatch, tmp_path, "aarch64")
+        x86 = self._argv_of_one_run(gate, monkeypatch, tmp_path, "x86_64")
+        assert [a for a in arm if not a.startswith("--vex-guest-max-insns=")] == x86
+
+    @pytest.mark.parametrize(
+        ("log", "named"),
+        [
+            (
+                "vex: priv/host_arm64_defs.c:2829 (genSpill_ARM64): "
+                "Assertion `offsetB < 4096' failed.\n",
+                True,
+            ),
+            ("==1== Process terminating with default action of signal 11 (SIGSEGV)\n", False),
+        ],
+    )
+    def test_a_back_end_abort_is_named_and_another_failure_is_not(
+        self,
+        gate: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        log: str,
+        named: bool,
+    ) -> None:
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            (tmp_path / "ctoperand.log").write_text(log, encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        monkeypatch.setattr(gate.subprocess, "run", _run)
+        assert gate.run_tool(tmp_path / "stage", tmp_path / "driver", {}, tmp_path) is None
+        said = capsys.readouterr().err
+        assert "ctoperand run exited 1" in said
+        assert ("Valgrind stopping, not the driver" in said) is named
+
+    def test_a_run_that_wrote_no_report_is_not_answered_from_the_last_one(
+        self,
+        gate: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The explanation run reuses the verdict run's directory, and Valgrind
+        exits with the client's status: a tool that could not open its report
+        leaves 0 and the earlier file.  PIN: without the two unlinks in
+        ``run_tool`` this returns the stale report and prints the stale log."""
+        (tmp_path / "ctoperand.report").write_text(self._REPORT, encoding="utf-8")
+        (tmp_path / "ctoperand.log").write_text("the last run's log\n", encoding="utf-8")
+
+        def _run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        monkeypatch.setattr(gate.subprocess, "run", _run)
+        assert gate.run_tool(tmp_path / "stage", tmp_path / "driver", {}, tmp_path) is None
+        said = capsys.readouterr().err
+        assert "ctoperand run exited 0" in said
+        assert "the last run's log" not in said

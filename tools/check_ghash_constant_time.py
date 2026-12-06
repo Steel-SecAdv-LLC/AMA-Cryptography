@@ -3359,6 +3359,67 @@ def _driver_env() -> dict[str, str]:
     return env
 
 
+#: The longest run of guest instructions Valgrind translates as one
+#: superblock on an AArch64 host (``--vex-guest-max-insns``; its own default
+#: is 50), for the Memcheck run below and for the operand gate's tool run
+#: (tools/check_ct_operand.py ``run_tool``).
+#:
+#: Valgrind's AArch64 back end reaches a spilled 128-bit register with
+#: ``ADD x9, x21, #imm12``, so it can spill a vector only into the first 4,096
+#: bytes of its register block (VEX ``host_arm64_defs.c``, ``genSpill_ARM64``:
+#: ``vassert(offsetB < 4096)``; a 64-bit float may go to 32,768).  The guest
+#: state and its two shadows take the first 2,784 of those, which leaves 82
+#: vector slots, shared with every integer temporary, for one superblock.
+#: Memcheck with origin tracking keeps a value, a definedness shadow and an
+#: origin for each live vector, and a superblock of fifty NEON instructions
+#: that keeps most of the register file live does not fit: clang 18.1.3's
+#: ``ama_dilithium_invntt_neon`` aborted Valgrind 3.22 with that assertion
+#: (dudect.yml ``secret-operand-check-arm64``, job 145903748599 on
+#: ``f2275a3``), and the gate reported INCONCLUSIVE for ``ml-dsa-sign`` and
+#: ``api-surface`` because its instrument could not run, not because it saw
+#: anything.
+#:
+#: The bound changes how much Valgrind translates at a time and nothing
+#: about what either tool tracks: a shadow is propagated per IR statement and
+#: carried between superblocks in the shadow guest state, so a branch on a
+#: tainted value is reported at any superblock length, and the taint canary
+#: runs under this same command line and must still be reported.  How 12 was
+#: chosen is measured, and docs/constant-time-testing.md ("What Valgrind can
+#: translate on AArch64") records the method and the figures: of the lengths
+#: tried it is the longest at which the densest superblock of four AArch64
+#: builds of the whole library needs under half of those 82 slots.
+_VALGRIND_AARCH64_GUEST_MAX_INSNS = 12
+
+#: What Valgrind prints when a superblock needs a vector spill slot its
+#: AArch64 back end cannot address.  Matched so the failure is named for what
+#: it is: the instrument stopping, with the setting that governs it.
+_VEX_VECTOR_SPILL_ABORT = re.compile(r"genSpill_ARM64\): Assertion `offsetB < 4096' failed")
+
+
+def valgrind_translation_args(isa: str) -> list[str]:
+    """Options that decide whether Valgrind can translate the driver on ``isa``.
+
+    Empty on x86-64, whose back end addresses the whole spill area and whose
+    command lines are the ones every x86-64 figure in this tree was measured
+    under.
+    """
+    if isa == "aarch64":
+        return [f"--vex-guest-max-insns={_VALGRIND_AARCH64_GUEST_MAX_INSNS}"]
+    return []
+
+
+def vex_spill_abort_note(log: str) -> Optional[str]:
+    """What to say about a Valgrind log that holds the back end's abort, or None."""
+    if not _VEX_VECTOR_SPILL_ABORT.search(log):
+        return None
+    return (
+        "  That is Valgrind stopping, not the driver: a superblock needed a vector "
+        "spill slot its AArch64 back end cannot address.  Nothing was measured.  "
+        "_VALGRIND_AARCH64_GUEST_MAX_INSNS (tools/check_ghash_constant_time.py) bounds "
+        "the superblock; docs/constant-time-testing.md says how its value was measured."
+    )
+
+
 def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
     """Run the taint driver under Memcheck; return (report count, stderr)."""
     env = _driver_env()
@@ -3371,6 +3432,7 @@ def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
             "--track-origins=yes",
             "--error-exitcode=99",
             "--num-callers=12",
+            *valgrind_translation_args(host_isa()),
             f"--log-file={workdir / 'memcheck.log'}",
             str(driver),
         ],
@@ -3390,6 +3452,9 @@ def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
             "run to completion.\n" + log[-2000:],
             file=sys.stderr,
         )
+        note = vex_spill_abort_note(log)
+        if note is not None:
+            print(note, file=sys.stderr)
         return None
     reports = sum(1 for line in log.splitlines() if _TAINT_REPORT_RE.match(line))
     if proc.returncode == 99 and reports == 0:

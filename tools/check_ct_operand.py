@@ -798,6 +798,11 @@ def build_tool(isa: str, cache: Path) -> Path:
     return stage
 
 
+def _sibling(name: str) -> ModuleType:
+    """The sibling tool module, loaded once: ``main`` configures the instance it holds."""
+    return sys.modules.get(name) or _load_sibling(name)
+
+
 def run_tool(
     stage: Path,
     driver: Path,
@@ -805,8 +810,21 @@ def run_tool(
     workdir: Path,
     extra: Sequence[str] = (),
 ) -> Optional[str]:
+    ghash = _sibling("check_ghash_constant_time")
+    # The superblock bound the Memcheck run carries on AArch64, for the reason
+    # recorded where it is defined: Valgrind's back end there can address a
+    # limited number of vector spill slots.  This tool keeps one shadow bit a
+    # temporary and needed 52 of the 82 at Valgrind's default length on the
+    # densest block clang makes of this library, so it had not stopped; it
+    # is bounded before a compiler makes a denser one, not after.
+    translation: list[str] = list(ghash.valgrind_translation_args(host_isa()))
     out = workdir / "ctoperand.report"
     log = workdir / "ctoperand.log"
+    # A run is answered from what it wrote.  The explanation run reuses the
+    # verdict run's directory, and Valgrind exits with the client's status:
+    # a tool that could not open its report still leaves 0 behind it.
+    out.unlink(missing_ok=True)
+    log.unlink(missing_ok=True)
     run_env = dict(env)
     run_env["VALGRIND_LIB"] = str(stage)
     # Resolve every symbol at load, as the project's own binaries and the
@@ -823,6 +841,7 @@ def run_tool(
             "-q",
             "--vex-iropt-level=0",
             "--num-callers=12",
+            *translation,
             f"--log-file={log}",
             f"--ct-out={out}",
             *extra,
@@ -839,6 +858,9 @@ def run_tool(
             f"  ctoperand run exited {proc.returncode}\n{tail}{proc.stderr[-1000:]}",
             file=sys.stderr,
         )
+        note: Optional[str] = ghash.vex_spill_abort_note(tail + proc.stderr)
+        if note is not None:
+            print(note, file=sys.stderr)
         return None
     return out.read_text(encoding="utf-8", errors="replace")
 

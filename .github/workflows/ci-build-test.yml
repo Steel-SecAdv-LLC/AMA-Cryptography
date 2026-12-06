@@ -1362,6 +1362,14 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list || true
           .github/scripts/apt-install.sh build-essential cmake ninja-build valgrind
 
+      # Which CPU this leg drew, in the log.  The hosted AArch64 label holds
+      # two kinds, and the first run of the AArch64 leg (job 145907569133)
+      # could not be attributed to either: its counts matched a prediction
+      # made without SVE to within 1%, on a runner where Valgrind presented
+      # SVE2, and nothing in the log said which CPU that was.
+      - name: Which CPU this leg drew
+        run: lscpu
+
       - name: Build head
         run: |
           set -euo pipefail
