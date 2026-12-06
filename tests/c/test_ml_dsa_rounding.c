@@ -46,13 +46,23 @@
  * meets both hint states and no group of four has one state in every lane.
  *
  * Where the build has no SSE2 loops (ama_dilithium_test_rounding_is_sse2
- * returns 0) the same rows hold the scalar loops to the same definitions.
+ * returns 0) the same rows hold what runs instead to the same definitions:
+ * on AArch64 the NEON kernels of src/c/neon/ama_dilithium_neon.c, which the
+ * dispatcher installs in the four slots the loops consult (a third
+ * implementation, written when the portable source lost the SIMD register
+ * file there), and the scalar loops anywhere else.  The banner says which.
  *
  * LABELS (AGENTS.md section 6.4)
  *
  * The exhaustive rows are PINs on an x86-64 build: each fails when the SSE2
  * form of its loop is altered (the mutations and the rows they fail are in
- * CHANGELOG, 2026-12-05).  The refusals of an unknown operation, an unknown
+ * CHANGELOG, 2026-12-05).  They are PINs on an AArch64 build too, where the
+ * loops are the NEON kernels: eight mutations of those kernels (a
+ * conditional add that adds nothing, a low part left uncentred in
+ * Power2Round and in Decompose, a wrong multiplier, a missing clamp, hint
+ * flags paired or halved the wrong way, a missing wrap, a step at r0 == 0)
+ * each fail rows here under QEMU (same CHANGELOG date, the NEON entry).
+ * The refusals of an unknown operation, an unknown
  * parameter set and a missing buffer are RANGE: they exercise the hook's
  * own argument check and were not mutation-tested.
  */
@@ -60,6 +70,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "ama_cryptography.h"
+#include "ama_dispatch.h"
 #include "../../src/c/internal/ama_testing_exports.h"
 
 #define Q 8380417
@@ -211,9 +222,18 @@ int main(void) {
     printf("===========================================\n");
     printf("ML-DSA rounding loops against FIPS 204 Algorithms 35, 36 and 40\n");
     printf("===========================================\n");
-    printf("loops under test: %s\n",
-           ama_dilithium_test_rounding_is_sse2() ? "SSE2, four coefficients to a step"
-                                                 : "scalar");
+    {
+        const ama_dispatch_table_t *dt = ama_get_dispatch_table();
+        const int kernels = (dt->dilithium_poly_caddq != NULL) +
+                            (dt->dilithium_poly_power2round != NULL) +
+                            (dt->dilithium_poly_decompose != NULL) +
+                            (dt->dilithium_poly_use_hint != NULL);
+        printf("loops under test: %s\n",
+               ama_dilithium_test_rounding_is_sse2() ? "SSE2, four coefficients to a step"
+               : kernels == 4 ? "the dispatched kernels, four coefficients to a step"
+               : kernels == 0 ? "scalar"
+                              : "scalar and dispatched kernels, mixed");
+    }
 
     exhaustive(&SETS[0], OP_CADDQ, -2 * Q, 2 * Q, "conditional add of q", "");
     exhaustive(&SETS[0], OP_POWER2ROUND, -2 * Q, 2 * Q, "Power2Round", "");

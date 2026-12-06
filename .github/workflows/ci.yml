@@ -1892,6 +1892,18 @@ jobs:
       # address twice: on 2b8b1f7 this step's first binary died of SIGILL.
       # cmake/ama_pac_ret.cmake reads what the compiler does and corrects it;
       # the configure output below says which case this run is.
+      #
+      # The last command runs tests/c/pac_ret_epilogue.cmake from this tree.
+      # That test configures the library through a driver that answers as
+      # the unnamed CPU does, so it does not depend on the draw -- but its
+      # build and refusal rows are PINs only under a compiler that has the
+      # defect, and the lanes that run ctest for AArch64 cross-compile with
+      # ubuntu-26.04's gcc 15.2, which (measured 2026-12-05) has not.  This
+      # runner's gcc 13.3 has it, and this is the one tree CI configures
+      # with it.  --verbose, so the log says which the rows ran as, and
+      # --no-tests=error, because ctest exits 0 when a pattern matches no
+      # test.  On the x86-64 leg the test's text rows run and no compiler
+      # row is registered.
       run: |
         cmake -B build-harness \
           -DAMA_USE_NATIVE_PQC=ON \
@@ -1903,6 +1915,7 @@ jobs:
         cmake --build build-harness --target ama_cryptography_shared test_stack_scrub test_stack_wipe_coverage -j"$(nproc)"
         ./build-harness/bin/test_stack_wipe_coverage
         ./build-harness/bin/test_stack_scrub
+        ctest --test-dir build-harness -R '^test_pac_ret_epilogue$' --no-tests=error --verbose
 
     - name: Install dependencies
       run: |

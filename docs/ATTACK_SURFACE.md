@@ -77,7 +77,7 @@ verdict.
 | `ama_dilithium_sign_ctx` | 2 | — | — | 1 |
 | `ama_dilithium_verify` | 5 | 1 | — | 2 |
 | `ama_dilithium_verify_ctx` | 2 | — | — | 1 |
-| `ama_dispatch_active_slot` | 2 | — | — | — |
+| `ama_dispatch_active_slot` | 3 | — | — | — |
 | `ama_dispatch_init` | 8 | — | — | — |
 | `ama_dispatch_table_is_sealed` | 1 | — | — | — |
 | `ama_ed25519_active_backend` | 7 | — | — | — |
@@ -102,8 +102,8 @@ verdict.
 | `ama_frost_round1_commit` | 3 | 1 | 1 | 1 |
 | `ama_frost_round2_sign` | 3 | 1 | 1 | 1 |
 | `ama_frost_verify_share` | 2 | 1 | — | 1 |
-| `ama_get_dispatch_info` | 3 | — | — | — |
-| `ama_get_dispatch_table` | 17 | — | — | — |
+| `ama_get_dispatch_info` | 5 | — | — | — |
+| `ama_get_dispatch_table` | 21 | — | — | — |
 | `ama_hkdf` | 7 | 1 | 2 | 3 |
 | `ama_hkdf_agent_bound` | 2 | 1 | 1 | 1 |
 | `ama_hkdf_sha256` | 3 | — | 1 | 1 |
@@ -116,7 +116,7 @@ verdict.
 | `ama_hmac_sha512` | 3 | — | 1 | 1 |
 | `ama_hss_pubkey_levels` | 1 | 1 | — | 1 |
 | `ama_hss_verify` | 1 | 1 | — | 1 |
-| `ama_impl_level_name` | 2 | — | — | — |
+| `ama_impl_level_name` | 1 | — | — | — |
 | `ama_integrity_trust_anchor_pubkey_hex` | 1 | — | — | 3 |
 | `ama_kem_decapsulate` | 2 | — | — | 1 |
 | `ama_kem_encapsulate` | 2 | — | — | 1 |

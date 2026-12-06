@@ -33,7 +33,11 @@
     #endif
     #include <windows.h>
     #include <bcrypt.h>          /* BCryptGenRandom, Vista+ */
+    /* cl.exe and clang-cl read the pragma; MinGW's GCC does not
+     * (-Wunknown-pragmas) and is given bcrypt by the build files. */
+    #if defined(_MSC_VER)
     #pragma comment(lib, "bcrypt.lib")
+    #endif
 #else
     /* BSD / generic POSIX fallback */
     #include <fcntl.h>          /* open, O_RDONLY, O_CLOEXEC, O_NOCTTY */

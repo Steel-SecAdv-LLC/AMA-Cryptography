@@ -263,7 +263,13 @@ jobs:
             -DAMA_BUILD_STATIC=OFF \
             -DAMA_BUILD_TESTS=OFF \
             -DAMA_BUILD_EXAMPLES=OFF
-          cmake --build build-mingw-nopqc --target ama_cryptography_shared -j4
+          cmake --build build-mingw-nopqc --target ama_cryptography_shared -j4 2>&1 \
+            | tee "$RUNNER_TEMP/mingw-nopqc-build.txt"
+          # No warning in it; the step below says why that is checked.
+          if grep -n 'warning:' "$RUNNER_TEMP/mingw-nopqc-build.txt"; then
+            echo "::error::the MinGW DLL build has a compiler warning"
+            exit 1
+          fi
           python3 - <<'PY'
           import importlib.util
           import sys
@@ -309,6 +315,22 @@ jobs:
         #
         # An exit of 77 is the tests' own skip and fails the step: this lane
         # installs what they need, so a skip here is a defect (INVARIANT-47).
+        #
+        # The whole tree is built, and the build may not warn.  Until
+        # 2026-12-05 this step built those four targets and nothing read the
+        # compiler's output, and on that date the GNU Windows build was
+        # measured for the first time as a whole: fourteen warnings in the
+        # library (a function-pointer cast in the once-primitive, six
+        # functions and three declarations nothing on Windows uses, ELF
+        # visibility attributes PE does not have, an MSVC pragma), and
+        # tests/c/test_dispatch_cache_file.c did not compile, so a build of
+        # every target had never finished.  The first remedy for the cast
+        # made ama_secure_stack_wipe() a stack-protector frame and
+        # test_stack_wipe_coverage, below, failed on it before it was pushed.
+        # Then the suite runs under Wine: 181 tests, none failed, in three
+        # runs with this image's compiler and Wine 10.0; the sixty that skip
+        # are other instruction sets' kernels and POSIX-only probes, each
+        # printing which, and ctest does not fail on them.
         shell: bash
         env:
           WINEDEBUG: "-all"
@@ -316,14 +338,6 @@ jobs:
         run: |
           set -euo pipefail
           .github/scripts/apt-install.sh wine64
-          cmake -S . -B build-mingw-tests \
-            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x86_64-w64-mingw32.cmake \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DAMA_USE_NATIVE_PQC=ON \
-            -DAMA_BUILD_TESTS=ON \
-            -DAMA_BUILD_EXAMPLES=OFF
-          cmake --build build-mingw-tests \
-            --target test_stack_wipe_coverage test_stack_wipe_guard test_stack_scrub test_regs_wipe -j4
           wine=""
           for candidate in wine64 wine /usr/lib/wine/wine64 /usr/lib/wine/wine; do
             if command -v "$candidate" > /dev/null; then
@@ -335,12 +349,28 @@ jobs:
             echo "::error::no Wine loader found after installing wine64"
             exit 1
           fi
-          # The stack protector's runtime, where this toolchain ships it as a DLL.
-          ssp=$(x86_64-w64-mingw32-gcc -print-file-name=libssp-0.dll)
-          if [ -f "$ssp" ]; then
-            WINEPATH=$(dirname "$ssp")
-            export WINEPATH
+          cmake -S . -B build-mingw-tests \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/x86_64-w64-mingw32.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_TESTS=ON \
+            -DAMA_BUILD_EXAMPLES=OFF \
+            -DCMAKE_CROSSCOMPILING_EMULATOR="$wine"
+          cmake --build build-mingw-tests -j4 2>&1 | tee "$RUNNER_TEMP/mingw-build.txt"
+          if grep -n 'warning:' "$RUNNER_TEMP/mingw-build.txt"; then
+            echo "::error::the MinGW build has a compiler warning"
+            exit 1
           fi
+          # The runtimes this toolchain ships as DLLs: the stack protector's,
+          # and the thread library the tests that start threads import.
+          WINEPATH=""
+          for runtime in libssp-0.dll libwinpthread-1.dll; do
+            found=$(x86_64-w64-mingw32-gcc -print-file-name="$runtime")
+            if [ -f "$found" ]; then
+              WINEPATH="${WINEPATH:+$WINEPATH;}$(dirname "$(readlink -f "$found")")"
+            fi
+          done
+          export WINEPATH
           export WINEPREFIX="$RUNNER_TEMP/wineprefix"
           # A Windows program ends its lines CRLF; pipefail keeps Wine's exit status.
           "$wine" build-mingw-tests/bin/test_stack_wipe_coverage.exe | tr -d '\r' | tee "$RUNNER_TEMP/coverage.txt"
@@ -358,6 +388,7 @@ jobs:
           grep -q 'entry point(s): cleared, and input-independent$' "$RUNNER_TEMP/scrub.txt"
           grep -q '^ok   the public exit clears a word of the input from every register' "$RUNNER_TEMP/scrub.txt"
           grep -Eq '^[1-8] level\(s\) of the register clear checked against the whole file$' "$RUNNER_TEMP/regs.txt"
+          ctest --test-dir build-mingw-tests --output-on-failure -j4 --timeout 900
 
       - name: Assert the default is still ON
         # A regression that flipped the default would make the job above green
@@ -1262,10 +1293,34 @@ jobs:
   # diagnose the underlying flake instead — silencing this gate masks
   # exactly the class of regression it exists to catch.
   instruction-count-regression:
-    name: Instruction Count Regression (A/B)
-    runs-on: ubuntu-26.04
+    name: Instruction Count Regression (A/B, ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     needs: [c-library]
+    # Two architectures, one job.  The AArch64 leg was added 2026-12-05,
+    # after the fact: a build option that takes the SIMD register file away
+    # from the portable source on AArch64 (-mgeneral-regs-only, 2026-11-08)
+    # also took the compiler's vector code out of every loop in it, ML-KEM
+    # ran 15 to 17% more instructions there and ML-DSA signing 8.6%, and
+    # nothing in CI moved: this job measured x86-64 only, and the AArch64
+    # wall-clock floors were up to 50% below what the runner measures.  The
+    # loops are NEON kernels now (CHANGELOG, 2026-12-05); this leg is what
+    # would have said so the day the option went in.  Native, not emulated:
+    # callgrind runs on the hosted AArch64 runners (dudect.yml uses it
+    # there), the label holds more than one kind of CPU, and both builds
+    # are measured on the one this job drew.  Each leg has its own
+    # acknowledgements file, because a count moves on one architecture and
+    # not the other.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            os: ubuntu-26.04
+            acknowledgements: benchmarks/instruction-count-acknowledgements.json
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            acknowledgements: benchmarks/instruction-count-acknowledgements-aarch64.json
     # Retired instruction count is a property of the binary and its input, not
     # of the runner. The wall-clock lane in `benchmark-regression` cannot be:
     # benchmarks/benchmark_runner.py records one UNCHANGED binary measuring
@@ -1420,8 +1475,9 @@ jobs:
 
       - name: Compare head against the reference
         run: |
-          # An out-of-tolerance operation passes only if
-          # benchmarks/instruction-count-acknowledgements.json records it with
+          # An out-of-tolerance operation passes only if this leg's
+          # acknowledgements file (benchmarks/instruction-count-acknowledgements.json
+          # on x86-64, ...-acknowledgements-aarch64.json on AArch64) records it with
           # matching measured values and a reason. A stale entry, or one whose
           # operation has moved again since, fails — so the file cannot become
           # a blanket exemption. An entry whose change the merge-base already
@@ -1430,7 +1486,7 @@ jobs:
           # not failed for an entry it never touched.
           python3 tools/check_instruction_counts.py \
             --baseline base.json --measured head.json --tolerance-percent 2 \
-            --acknowledgements benchmarks/instruction-count-acknowledgements.json
+            --acknowledgements "${{ matrix.acknowledgements }}"
 
       # tests/test_instruction_count_gate.py is deliberately NOT run here.
       # ci.yml's `python -m pytest tests/` already covers it in a job that
@@ -1453,7 +1509,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: instruction-counts
+          name: instruction-counts-${{ matrix.arch }}
           path: |
             head.json
             base.json

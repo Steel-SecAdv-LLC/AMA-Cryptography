@@ -1511,6 +1511,14 @@ endif()
 # it and then contains no SIMD instruction at all.  The NEON and SVE2 kernels
 # keep their own flags and are held to the DIT list by the same gate.  MSVC
 # has no equivalent switch and is not analysed (docs/constant-time-testing.md).
+#
+# What the flag costs, measured after the fact (CHANGELOG, 2026-12-05): with
+# no SIMD register there is no vector code either, and the ML-KEM and ML-DSA
+# whole-polynomial loops gcc had vectorised went back to one coefficient a
+# step -- 15 to 17% more instructions per ML-KEM operation, 8.6% per ML-DSA
+# signature.  The flag stays; those loops are NEON kernels in src/c/neon/,
+# reached through the dispatch table, and the AArch64 leg of the
+# instruction-count lane is what measures the next loop this takes away.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64" AND
    CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     include(CheckCCompilerFlag)

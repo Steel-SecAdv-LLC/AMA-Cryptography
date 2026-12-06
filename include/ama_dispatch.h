@@ -45,7 +45,7 @@ typedef enum {
  * `aes_gcm = AVX2` while `ama_aes_gcm_active_backend()` reported
  * `bitsliced-software`.
  *
- * Detection and wiring diverge in four ways, all of them by design:
+ * Detection and wiring diverge in five ways, all of them by design:
  *
  *   1. ISA-bundle gates.  AVX2 admits the AES-GCM tier, but the kernel also
  *      needs AES-NI and PCLMULQDQ; a hypervisor may advertise one without the
@@ -57,6 +57,12 @@ typedef enum {
  *      one slot.
  *   4. The Phase-3 auto-tune, which reverts a slot whose SIMD kernel measured
  *      slower than its scalar reference on this host.
+ *   5. Kernels the tier admits and the default does not wire.  The
+ *      single-state NEON Keccak is installed by `AMA_DISPATCH_ONLY=sha3-neon`
+ *      and by nothing else, because the portable permutation is faster on
+ *      every AArch64 CPU it was measured on: there `sha3 = AMA_IMPL_NEON`
+ *      while `keccak_f1600` holds the portable one.  The X25519 4-way AVX2
+ *      kernel is wired only under `AMA_DISPATCH_USE_X25519_AVX2=1`.
  *
  * Two of the nine fields — `sphincs` and `ed25519` — have no dispatch-table
  * slot at all, so for them "detected tier" is the only thing there is to
@@ -105,8 +111,10 @@ typedef void (*ama_keccak_f1600_x4_fn)(uint64_t states[4][25]);
 /** Kyber NTT forward transform */
 typedef void (*ama_kyber_ntt_fn)(int16_t poly[256], const int16_t zetas[128]);
 
-/** Kyber polynomial pointwise multiply (basemul in Z_q[X]/(X^2-zeta)).
- *  Slot is reserved; no tier wires it (see the table field below). */
+/** Kyber polynomial pointwise multiply (basemul in Z_q[X]/(X^2-zeta);
+ *  FIPS 203 Algorithm 11).  `zetas` is the 128-entry table of
+ *  src/c/ama_kyber.c; entries 64..127 are read.  r may be a or b.
+ *  Wired on the NEON tier (see the table field below). */
 typedef void (*ama_kyber_pointwise_fn)(int16_t r[256],
                                        const int16_t a[256],
                                        const int16_t b[256],
@@ -174,6 +182,14 @@ typedef void (*ama_kyber_poly_reduce_fn)(int16_t poly[256]);
  *  in {-2, -1, 0, 1, 2} per FIPS 203 §4.2.2 (ML-KEM eta=2). */
 typedef void (*ama_kyber_cbd2_fn)(int16_t poly[256], const uint8_t buf[128]);
 
+/** Kyber conversion to the Montgomery domain, in place: every coefficient
+ *  c becomes montgomery_reduce(1353 * c), 1353 being 2^32 mod q. */
+typedef void (*ama_kyber_poly_tomont_fn)(int16_t poly[256]);
+
+/** Kyber normalisation: every coefficient of `in`, from [-q, 2q-1], to its
+ *  residue in [0, q-1] in `out`.  out may be in. */
+typedef void (*ama_kyber_poly_normalize_fn)(int16_t out[256], const int16_t in[256]);
+
 /** Dilithium NTT forward transform */
 typedef void (*ama_dilithium_ntt_fn)(int32_t poly[256],
                                      const int32_t zetas[256]);
@@ -186,6 +202,37 @@ typedef void (*ama_dilithium_invntt_fn)(int32_t poly[256],
 typedef void (*ama_dilithium_pointwise_fn)(int32_t r[256],
                                            const int32_t a[256],
                                            const int32_t b[256]);
+
+/** Dilithium polynomial add or subtract: c = a + b, or c = a - b,
+ *  coefficient-wise on int32_t with no reduction.  c may be a or b. */
+typedef void (*ama_dilithium_poly_addsub_fn)(int32_t c[256],
+                                             const int32_t a[256],
+                                             const int32_t b[256]);
+
+/** Dilithium whole-polynomial step in place: the reduction
+ *  a - ((a + 2^22) >> 23) * q of every coefficient (dilithium_poly_reduce),
+ *  or q added to every negative one (dilithium_poly_caddq). */
+typedef void (*ama_dilithium_poly_inplace_fn)(int32_t a[256]);
+
+/** Dilithium infinity-norm check: 1 if any |a[i]| >= bound, else 0, for
+ *  0 < bound <= (q-1)/8 and coefficients in (-q, q).  Reads every
+ *  coefficient whatever it finds. */
+typedef int (*ama_dilithium_poly_chknorm_fn)(const int32_t a[256], int32_t bound);
+
+/** FIPS 204 Algorithm 35 (Power2Round) over one polynomial.  a1 and a0 may
+ *  each be a. */
+typedef void (*ama_dilithium_poly_power2round_fn)(int32_t a1[256], int32_t a0[256],
+                                                  const int32_t a[256]);
+
+/** FIPS 204 Algorithm 36 (Decompose) over one polynomial, for
+ *  gamma2 = (q-1)/32 or (q-1)/88.  a1 and a0 may each be a. */
+typedef void (*ama_dilithium_poly_decompose_fn)(int32_t a1[256], int32_t a0[256],
+                                                const int32_t a[256], int32_t gamma2);
+
+/** FIPS 204 Algorithm 40 (UseHint) over one polynomial; flags[i] is 1
+ *  where the hint names coefficient i and 0 elsewhere.  w may be v. */
+typedef void (*ama_dilithium_poly_use_hint_fn)(int32_t w[256], const int32_t v[256],
+                                               const uint8_t flags[256], int32_t gamma2);
 
 /** Dilithium rejection-uniform sampler: consumes a SHAKE128 byte stream,
  * writes up to `outlen` accepted 23-bit coefficients < q into `out`, and
@@ -248,12 +295,14 @@ typedef void (*ama_x25519_scalarmult_x4_fn)(uint8_t out[4][32],
  *     single-state keccak four times.
  *     Wired when SIMD detected: kyber_ntt, kyber_invntt,
  *     dilithium_ntt, dilithium_invntt, dilithium_pointwise.  kyber_cbd2 is
- *     AVX2-only today — it remains NULL on NEON and SVE2 tiers
- *     until a corresponding implementation is wired.
+ *     wired on AVX2 and on NEON.
  *   - NULL: no dispatch available; caller must use its own inline generic
- *     implementation.  kyber_pointwise is NULL on every tier and every
- *     host: no tier ships a basemul kernel (see its field below).  This
- *     banner used to list it among the slots wired when SIMD is detected.
+ *     implementation.  kyber_pointwise and the whole-polynomial slots at
+ *     the end of the table are NULL on x86-64, where the compiler makes
+ *     SSE2 of the inline loops or the source writes it; on AArch64 the
+ *     portable source is compiled without the SIMD register file and the
+ *     NEON tier wires them (src/c/neon/ama_kyber_neon.c says what that
+ *     option cost while nothing did).
  *
  * Callers MUST NULL-check before calling any field except keccak_f1600
  * and keccak_f1600_x4 (both always non-NULL after init).
@@ -264,8 +313,8 @@ typedef struct {
     ama_keccak_f1600_x4_fn    keccak_f1600_x4;     /**< Always non-NULL after init; 4-way batched permutation */
     ama_kyber_ntt_fn          kyber_ntt;            /**< Non-NULL when SIMD detected; callers MUST NULL-check */
     ama_kyber_ntt_fn          kyber_invntt;         /**< Non-NULL when SIMD detected; callers MUST NULL-check */
-    ama_kyber_pointwise_fn    kyber_pointwise;      /**< Always NULL today: no tier ships a basemul kernel at all (the former AVX2/NEON/SVE2 "pointwise" kernels were scalar code, slower than the auto-vectorised inline basemul, never installed, and have been deleted — see ama_dispatch.c).  Callers MUST NULL-check. */
-    ama_kyber_cbd2_fn         kyber_cbd2;           /**< Non-NULL when AVX2 detected (AVX2-only today; NEON/SVE2 wiring TBD); callers MUST NULL-check */
+    ama_kyber_pointwise_fn    kyber_pointwise;      /**< Non-NULL when NEON detected (2026-12-05), NULL elsewhere: on x86-64 the inline basemul is auto-vectorised and no kernel beat it (the former AVX2/NEON/SVE2 "pointwise" kernels were scalar code and were deleted — see ama_dispatch.c).  Callers MUST NULL-check. */
+    ama_kyber_cbd2_fn         kyber_cbd2;           /**< Non-NULL when AVX2 or NEON detected; callers MUST NULL-check */
     ama_dilithium_ntt_fn      dilithium_ntt;        /**< Non-NULL when SIMD detected; callers MUST NULL-check */
     ama_dilithium_invntt_fn   dilithium_invntt;     /**< Non-NULL when SIMD detected; callers MUST NULL-check */
     ama_dilithium_pointwise_fn dilithium_pointwise; /**< Non-NULL when SIMD detected; callers MUST NULL-check */
@@ -287,9 +336,22 @@ typedef struct {
      *     must be rebuilt against this one — including one that loads the
      *     unversioned libama_cryptography.so rather than the .so.4 its
      *     SONAME names. ------------------------------------------------ */
-    ama_kyber_poly_add_fn     kyber_poly_add;       /**< Appended 2026-05 (SVE2 wiring PR).  Non-NULL when SVE2 detected (today: SVE2 only — AVX2/NEON paths let the compiler auto-vectorise the trivial int16 add loop); callers MUST NULL-check */
-    ama_kyber_poly_sub_fn     kyber_poly_sub;       /**< Appended 2026-05.  Non-NULL when SVE2 detected (today: SVE2 only — see kyber_poly_add); callers MUST NULL-check */
-    ama_kyber_poly_reduce_fn  kyber_poly_reduce;    /**< Appended 2026-05.  Non-NULL when SVE2 detected (today: SVE2 only — see kyber_poly_add); callers MUST NULL-check */
+    ama_kyber_poly_add_fn     kyber_poly_add;       /**< Appended 2026-05 (SVE2 wiring PR).  Non-NULL when NEON or SVE2 detected (the AVX2 tier lets the compiler vectorise the int16 add loop; on AArch64 nothing does, see the banner above); callers MUST NULL-check */
+    ama_kyber_poly_sub_fn     kyber_poly_sub;       /**< Appended 2026-05.  Non-NULL when NEON or SVE2 detected (see kyber_poly_add); callers MUST NULL-check */
+    ama_kyber_poly_reduce_fn  kyber_poly_reduce;    /**< Appended 2026-05.  Non-NULL when NEON or SVE2 detected (see kyber_poly_add); callers MUST NULL-check */
+    /* --- Appended 2026-12-05: the whole-polynomial loops of ML-KEM and
+     *     ML-DSA that have no slot above.  Non-NULL when NEON detected,
+     *     NULL elsewhere; callers MUST NULL-check. ---------------------- */
+    ama_kyber_poly_tomont_fn          kyber_poly_tomont;          /**< Conversion to the Montgomery domain */
+    ama_kyber_poly_normalize_fn       kyber_poly_normalize;       /**< [-q, 2q-1] to [0, q-1] */
+    ama_dilithium_poly_addsub_fn      dilithium_poly_add;         /**< c = a + b */
+    ama_dilithium_poly_addsub_fn      dilithium_poly_sub;         /**< c = a - b */
+    ama_dilithium_poly_inplace_fn     dilithium_poly_reduce;      /**< dil_reduce32 of every coefficient */
+    ama_dilithium_poly_inplace_fn     dilithium_poly_caddq;       /**< q added to every negative coefficient */
+    ama_dilithium_poly_chknorm_fn     dilithium_poly_chknorm;     /**< Infinity-norm check */
+    ama_dilithium_poly_power2round_fn dilithium_poly_power2round; /**< FIPS 204 Algorithm 35 */
+    ama_dilithium_poly_decompose_fn   dilithium_poly_decompose;   /**< FIPS 204 Algorithm 36 */
+    ama_dilithium_poly_use_hint_fn    dilithium_poly_use_hint;    /**< FIPS 204 Algorithm 40 */
 } ama_dispatch_table_t;
 
 /* ============================================================================
@@ -301,7 +363,7 @@ AMA_API void ama_dispatch_init(void);
 
 /** Get the DETECTED capability tiers — not the wired kernels.
  *
- * See `ama_dispatch_info_t` above for the four ways the two diverge and for
+ * See `ama_dispatch_info_t` above for the five ways the two diverge and for
  * the accessors that report what is actually installed. */
 AMA_API const ama_dispatch_info_t *ama_get_dispatch_info(void);
 
@@ -370,7 +432,10 @@ AMA_API const char *ama_aes_gcm_active_backend(void);
  * verbatim — see `dispatch_cache_fingerprint()` in
  * `src/c/dispatch/ama_dispatch.c`.  A kernel upgrade, microcode
  * change, or library version that re-wires which tier owns a slot
- * invalidates the cache automatically — no manual flush.
+ * invalidates the cache automatically — no manual flush.  A release
+ * that replaces a kernel without moving a level changes the key's
+ * leading version instead (`v3|` since 2026-12-05, when the NEON
+ * transforms were rewritten), to the same effect.
  * Mismatched fingerprints are treated as a cache miss; the bench
  * runs and rewrites the file.
  *
@@ -434,11 +499,16 @@ AMA_API const char *ama_aes_gcm_active_backend(void);
  *   "argon2-g-avx2"        — argon2_g -> AVX2 BlaMka
  *   "aes-gcm-neon"         — aes_gcm_encrypt / decrypt -> ARMv8 AES + PMULL
  *   "chacha20-neon"        — chacha20_block_x8 -> NEON
- *   "sha3-neon"            — keccak_f1600 -> NEON
- *   "kyber-ntt-neon"       — kyber_ntt / invntt -> NEON (kyber_pointwise stays NULL)
- *   "dilithium-ntt-neon"   — dilithium_ntt / invntt / pointwise -> NEON
+ *   "sha3-neon"            — keccak_f1600 -> NEON (this pin is the only thing that installs
+ *                            the kernel: it is not a default on any host)
+ *   "kyber-ntt-neon"       — kyber_ntt / invntt / pointwise / cbd2 /
+ *                            poly_{add,sub,reduce,tomont,normalize} -> NEON
+ *   "dilithium-ntt-neon"   — dilithium_ntt / invntt / pointwise /
+ *                            poly_{add,sub,reduce,caddq,chknorm,power2round,
+ *                            decompose,use_hint} -> NEON
  *   "argon2-g-neon"        — argon2_g -> NEON BlaMka
- *   "kyber-sve2"           — kyber_ntt / invntt / poly_{add,sub,reduce} -> SVE2 (kyber_pointwise stays NULL)
+ *   "kyber-sve2"           — kyber_ntt / invntt / poly_{add,sub,reduce} -> SVE2 (kyber_pointwise stays NULL
+ *                            under the pin; the default wiring keeps the NEON kernel there)
  *   "sha3-sve2"            — keccak_f1600 -> SVE2
  *   "dilithium-ntt-sve2"   — dilithium_ntt / invntt / pointwise -> SVE2
  *   "x25519-avx2"          — x25519_x4 -> AVX2 4-way ladder

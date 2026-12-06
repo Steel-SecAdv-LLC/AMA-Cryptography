@@ -2747,11 +2747,11 @@ static const int16_t zetas[128] = {
  * symbols at this scope; the surface there is governed by the
  * separate `__declspec(dllexport)`-driven AMA_API macro which is
  * deliberately not applied here. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_kyber_ntt_generic_ref(int16_t coeffs[256], const int16_t zetas_tab[128]);
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_kyber_invntt_generic_ref(int16_t coeffs[256], const int16_t zetas_tab[128]);
@@ -2814,14 +2814,14 @@ static void kyber_invntt_scalar(int16_t coeffs[256], const int16_t zetas_tab[128
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_kyber_ntt_generic_ref(int16_t coeffs[256], const int16_t zetas_tab[128]) {
     kyber_ntt_scalar(coeffs, zetas_tab);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_kyber_invntt_generic_ref(int16_t coeffs[256], const int16_t zetas_tab[128]) {
@@ -2873,9 +2873,12 @@ static void basemul(int16_t r[2], const int16_t a[2], const int16_t b[2], int16_
 
 /**
  * Pointwise multiplication of polynomials in NTT domain
+ *
+ * The slot holds a kernel on the NEON tier and on no other
+ * (src/c/neon/ama_kyber_neon.c); elsewhere the loop below runs, and on
+ * x86-64 the compiler makes SSE2 of it.
  */
 static void poly_basemul(poly* r, const poly* a, const poly* b) {
-    /* Dispatch to SIMD implementation when available (INVARIANT-4: graceful fallback) */
     const ama_dispatch_table_t *dt = ama_get_dispatch_table();
     if (dt->kyber_pointwise) {
         dt->kyber_pointwise(r->coeffs, a->coeffs, b->coeffs, zetas);
@@ -2894,12 +2897,15 @@ static void poly_basemul(poly* r, const poly* a, const poly* b) {
 /**
  * Add two polynomials
  *
- * Dispatches to an SVE2 svadd_s16_x kernel when the slot is non-NULL;
- * falls back to the inline scalar loop below (which modern GCC/Clang
- * already auto-vectorise at -O3 on AVX2/NEON targets, so no
- * dispatched helper is wired on those tiers today).  Output range
- * is the int16 sum [a+b]; callers needing canonical [-q+1, q-1] must
- * follow with poly_reduce().
+ * Dispatches to the NEON or SVE2 kernel when the slot is non-NULL and
+ * falls back to the inline scalar loop below, which GCC and Clang
+ * vectorise on x86-64, so no helper is wired there.  (Corrected per
+ * AGENTS.md section 6.6 on 2026-12-05: this said the same of NEON targets.
+ * It stopped being true on 2026-11-08, when the portable source lost the
+ * SIMD register file on AArch64, and the loop ran one coefficient at a
+ * time there until the NEON kernel was written.)  Output range is the
+ * int16 sum [a+b]; callers needing canonical [-q+1, q-1] must follow with
+ * poly_reduce().
  */
 static void poly_add(poly* r, const poly* a, const poly* b) {
     const ama_dispatch_table_t *dt = ama_get_dispatch_table();
@@ -2915,9 +2921,9 @@ static void poly_add(poly* r, const poly* a, const poly* b) {
 /**
  * Subtract two polynomials
  *
- * Dispatches to an SVE2 svsub_s16_x kernel when the slot is non-NULL;
- * falls back to the inline scalar loop below.  Same auto-vectorisation
- * rationale as poly_add().
+ * Dispatches to the NEON or SVE2 kernel when the slot is non-NULL;
+ * falls back to the inline scalar loop below.  Same rationale, and the
+ * same correction, as poly_add().
  */
 static void poly_sub(poly* r, const poly* a, const poly* b) {
     const ama_dispatch_table_t *dt = ama_get_dispatch_table();
@@ -2933,9 +2939,9 @@ static void poly_sub(poly* r, const poly* a, const poly* b) {
 /**
  * Reduce all coefficients mod q
  *
- * Dispatches to an SVE2 vector-load + scalar-Barrett kernel when the
- * slot is non-NULL; falls back to the inline scalar Barrett loop
- * below.
+ * Dispatches to the NEON kernel (eight Barrett reductions a step) or the
+ * SVE2 one when the slot is non-NULL; falls back to the inline scalar
+ * Barrett loop below.
  */
 static void poly_reduce(poly* r) {
     const ama_dispatch_table_t *dt = ama_get_dispatch_table();
@@ -2956,6 +2962,11 @@ static void poly_reduce(poly* r) {
  */
 static void poly_tomont(poly* r) {
     const int16_t f = 1353;  /* R^2 mod q = 2^32 mod 3329 = 1353 */
+    const ama_dispatch_table_t *dt = ama_get_dispatch_table();
+    if (dt->kyber_poly_tomont) {
+        dt->kyber_poly_tomont(r->coeffs);
+        return;
+    }
     for (int i = 0; i < KYBER_N; i++) {
         r->coeffs[i] = montgomery_reduce((int32_t)f * r->coeffs[i]);
     }
@@ -2990,9 +3001,20 @@ static int16_t coeff_normalize(int16_t a) {
  * loop, and 521,444, 587,348 and 757,115 with the scalar one behind the
  * barrier.  tests/c/test_kyber_compress.c holds whichever form the build has
  * to a mod q on every input of the domain.
+ *
+ * On AArch64 the same three steps are a NEON kernel behind a dispatch slot
+ * (the portable source has no SIMD register file there); the slot is NULL
+ * on every other tier.
  */
 static void poly_normalize(int16_t out[KYBER_N], const poly* a) {
     unsigned int i;
+#if !defined(AMA_KYBER_NORMALIZE_SSE2)
+    const ama_dispatch_table_t *dt = ama_get_dispatch_table();
+    if (dt->kyber_poly_normalize) {
+        dt->kyber_poly_normalize(out, a->coeffs);
+        return;
+    }
+#endif
 #if defined(AMA_KYBER_NORMALIZE_SSE2)
     const __m128i q = _mm_set1_epi16(KYBER_Q);
     for (i = 0; i < KYBER_N; i += 8) {

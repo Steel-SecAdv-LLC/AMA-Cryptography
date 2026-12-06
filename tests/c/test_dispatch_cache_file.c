@@ -12,7 +12,7 @@
  *      (CodeQL #534).  Mode is checked via stat().
  *
  *   2. The fingerprint string follows the documented schema
- *      (`v1|<arch>|sha3=N|...|avx2=N|...`) — guards against
+ *      (`v<version>|<arch>|sha3=N|...|avx2=N|...`) — guards against
  *      doc/implementation drift (Copilot review #325 alerts #9 / #12 /
  *      #13).  Schema match is checked by string-presence assertions on
  *      the key names that appear in `include/ama_dispatch.h` and
@@ -27,6 +27,25 @@
  *      positive measurements exactly where a SIMD single-state Keccak
  *      was installed for the auto-tune bench to judge, and the -1
  *      "not measured" sentinel exactly where none was.
+ *
+ *   4. A file written under the previous version of the key is not
+ *      honoured.  The key's version moves when a release changes what
+ *      a verdict was measured on without moving a level (v2 to v3 on
+ *      2026-12-05: the NEON transforms were rewritten).  Held on the
+ *      host the test runs on: a child writes this host's file, the
+ *      test rewrites its key to the previous version, adds a line no
+ *      library writes, and a second child must replace the file.  A
+ *      control first plants the same line under the CURRENT version
+ *      and requires the file left alone, so that the replacement is
+ *      the version's doing and not the planting's.
+ *
+ *      LABELS (AGENTS.md section 6.4), mutations measured 2026-12-05
+ *      on x86-64 (gcc 13.3).  PIN: with the key written `v2|` again
+ *      this row fails, before the schema row, which requires the same
+ *      prefix, is reached; with the loader made to compare keys from
+ *      the first `|` on, this row fails and nothing else does.  The
+ *      control is a PIN of its own: with the file saved on a hit as
+ *      well as on a miss, it fails.
  *
  * The test is build-config-aware: it must run with
  * `AMA_DISPATCH_NO_AUTOTUNE` unset (so the bench actually runs and
@@ -55,24 +74,32 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include <fcntl.h>
 #include <stdio.h>
+
+/* _WIN32, not _MSC_VER: the cache is compiled out of every Windows build
+ * (src/c/dispatch/ama_dispatch.c, `#if !defined(_WIN32)`), the GNU one
+ * included.  While this said _MSC_VER a MinGW build compiled the POSIX
+ * body below and stopped on it -- O_NOFOLLOW, a two-argument mkdir() and
+ * <sys/wait.h> are not in that C library -- so `cmake --build` of a MinGW
+ * test tree had never completed (measured 2026-12-05, gcc 13-win32; the
+ * lane that builds MinGW named four targets and this was not one). */
+#if defined(_WIN32)
+int main(void) {
+    printf("SKIP: the dispatch cache is not built on Windows\n");
+    return 77;
+}
+#else
+
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 
 #include "ama_dispatch.h"
 #include "../../src/c/internal/ama_testing_exports.h"
-
-#if defined(_MSC_VER)
-int main(void) {
-    /* The dispatch cache code path is compiled out under MSVC (no
-     * POSIX clock_gettime / open / fdopen). Surface as Skipped. */
-    printf("SKIP: dispatch cache is a no-op under MSVC\n");
-    return 77;
-}
-#else
 
 extern const char *dispatch_cache_path_sanitize_for_tests(const char *path);
 
@@ -97,10 +124,107 @@ static int read_file(const char *path, char *buf, size_t buflen) {
     return (int)n;
 }
 
+/* The key's current version, and the one before it. */
+#define KEY_CURRENT "fingerprint=v3|"
+#define KEY_PREVIOUS "fingerprint=v2|"
+/* A line no library writes.  A hit leaves the file as it is; a miss
+ * replaces the whole file, and this line with it. */
+#define PLANTED_LINE "planted_by_test_dispatch_cache_file=1\n"
+
+/* One dispatch initialisation with the cache at `path`, in a child forked
+ * before this process has touched the dispatcher: initialisation happens
+ * once per process, and this test needs three.  Returns the child's exit
+ * status, or -1. */
+static int init_in_child(const char *path) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setenv("AMA_DISPATCH_CACHE_FILE", path, 1) != 0
+            || unsetenv("AMA_DISPATCH_NO_AUTOTUNE") != 0) {
+            _exit(3);
+        }
+        ama_dispatch_init();
+        _exit(0);
+    }
+    if (child < 0) return -1;
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+/* Rewrites the cache file in place (same inode, owner and mode) as `body`
+ * followed by the planted line. */
+static int plant(const char *path, const char *body) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) return -1;
+    int bad = fputs(body, fp) < 0 || fputs(PLANTED_LINE, fp) < 0;
+    return (fclose(fp) != 0 || bad) ? -1 : 0;
+}
+
+/* Property 4 of the header.  Returns 0 when it holds; prints why not. */
+static int previous_key_version_is_a_miss(const char *path) {
+    char body[4096];
+    char after[4096];
+
+    (void)unlink(path);
+    if (init_in_child(path) != 0 || read_file(path, body, sizeof(body)) <= 0) {
+        fprintf(stderr, "FAIL: a first initialisation did not write '%s'\n", path);
+        return 1;
+    }
+    char *key = strstr(body, KEY_CURRENT);
+    if (key == NULL) {
+        fprintf(stderr,
+            "FAIL: the cache file's key does not begin '%s': the version "
+            "this test plants a predecessor of is not the one written\n",
+            KEY_CURRENT);
+        return 1;
+    }
+
+    /* Control: this host's own file, current version, plus the line. */
+    if (plant(path, body) != 0 || init_in_child(path) != 0
+        || read_file(path, after, sizeof(after)) <= 0) {
+        fprintf(stderr, "FAIL: could not plant the control file at '%s'\n", path);
+        return 1;
+    }
+    if (strstr(after, PLANTED_LINE) == NULL) {
+        fprintf(stderr,
+            "FAIL: a file under the current key was replaced: either it "
+            "was not honoured or a hit rewrites the file, and the row "
+            "below then says nothing about versions\n");
+        return 1;
+    }
+
+    /* The same file as the previous version's library wrote it here. */
+    memcpy(key, KEY_PREVIOUS, strlen(KEY_PREVIOUS));
+    if (plant(path, body) != 0 || init_in_child(path) != 0
+        || read_file(path, after, sizeof(after)) <= 0) {
+        fprintf(stderr, "FAIL: could not plant the previous version's file at '%s'\n", path);
+        return 1;
+    }
+    if (strstr(after, PLANTED_LINE) != NULL || strstr(after, KEY_CURRENT) == NULL
+        || strstr(after, KEY_PREVIOUS) != NULL) {
+        fprintf(stderr,
+            "FAIL: a cache file written under the previous version of the "
+            "key ('%s') was honoured: its verdicts are about kernels this "
+            "library does not contain\n", KEY_PREVIOUS);
+        return 1;
+    }
+    printf("OK: a file under the previous key version is replaced, and one "
+           "under the current version is left alone\n");
+    return 0;
+}
+
 int main(void) {
     char cache_path[256];
     snprintf(cache_path, sizeof(cache_path),
              "/tmp/ama_dispatch_cache_test.%ld.txt", (long)getpid());
+
+    /* Before anything in this process touches the dispatcher. */
+    if (previous_key_version_is_a_miss(cache_path) != 0) {
+        (void)unlink(cache_path);
+        return 1;
+    }
     (void)unlink(cache_path);
 
     /* Bench-and-write phase ----------------------------------------- */
@@ -150,9 +274,12 @@ int main(void) {
      * "install the intermediate tier", which is the fail-open the field
      * exists to close.  Bumping the prefix makes every v1 file miss and
      * re-bench rather than replay an incomplete verdict, and pinning the
-     * prefix here is what stops a future field being added without one. */
+     * prefix here is what stops a future field being added without one.
+     * It moved v2 -> v3 on 2026-12-05 for a different reason, which
+     * property 4 in the header states and previous_key_version_is_a_miss()
+     * measures. */
     const char *required_keys[] = {
-        "fingerprint=v2|",
+        KEY_CURRENT,
         "|sha3=", "|kyber=", "|dilithium=", "|aes_gcm=",
         "|chacha20=", "|argon2=", "|x25519=", "|ed25519=",
         "|sphincs=",

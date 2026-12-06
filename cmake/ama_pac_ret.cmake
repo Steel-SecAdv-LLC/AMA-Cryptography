@@ -26,6 +26,8 @@
 # -mbranch-protection=standard -march=armv8-a+pauth: gcc 12.4, 13.3 and 14.2
 # all emit the pair; with -march=armv8-a they emit AUTIASP and RET, with
 # -march=armv8.3-a RETAA alone; clang 18.1 emits RETAA alone for all three.
+# gcc 15.2 emits RETAA alone with the extension too (Ubuntu 15.2.0-16), and
+# clang 21.1 does what clang 18.1 does: the pair is gcc's, up to 14.2.
 #
 # No one writes -march=armv8-a+pauth by hand.  The driver does: -march=native
 # on a CPU the compiler has no name for resolves to the default architecture
@@ -33,7 +35,16 @@
 # CI's AArch64 runners are of more than one kind, gcc 13.3 names one of them
 # (it resolves to -mcpu=neoverse-n2, which is Armv9 and gets RETAA alone), and
 # on 2b8b1f7 the benchmark lane drew the other and the first binary it ran
-# died of SIGILL in its first non-leaf return (CHANGELOG, 2026-12-05).
+# died of SIGILL in its first non-leaf return (CHANGELOG, 2026-12-05).  The
+# other is a Neoverse-V3, and what gcc 13.3's driver writes for it was read
+# from the lane's next draw of one (job 145792650611):
+#
+#     -march=armv8-a+crc+lse+rcpc+rdma+dotprod+fp16fml+rng+sb+sve2-sm4
+#            +sve2-aes+sve2-sha3+sve2-bitperm+i8mm+bf16+flagm+pauth
+#
+# On that run this file read the pair, built without +pauth, and the
+# binaries that had died ran (tests/c/pac_ret_epilogue.cmake holds the
+# option as MEASURED_UNNAMED).
 #
 # So the build reads what the compiler does rather than which compiler it is:
 # no version is consulted here, and a compiler that stops emitting the pair

@@ -126,7 +126,7 @@ surface in this release:
 |------|--------|--------|
 | `keccak_f1600` | `ama_sha3_sve2.c` | wired (single-state Keccak permutation) |
 | `sha3_256` | — | removed in 5.0.0 with the dispatch table's `sha3_256` member: `ama_sha3_256` absorbs inline and dispatches only `keccak_f1600` |
-| `kyber_ntt` / `kyber_invntt` | `ama_kyber_sve2.c` | wired (ML-KEM hot loop). `kyber_pointwise` is NULL on every tier: no basemul kernel ships |
+| `kyber_ntt` / `kyber_invntt` | `ama_kyber_sve2.c` | wired (ML-KEM hot loop). No SVE2 basemul kernel ships: `kyber_pointwise` keeps the NEON kernel on an SVE2 host |
 | `kyber_poly_add` / `kyber_poly_sub` / `kyber_poly_reduce` | `ama_kyber_sve2.c` | wired (VL-agnostic `svadd_s16_x` / `svsub_s16_x` plus the Barrett reduction reused from the wired NTT path; auto-tune lockstep-reverts these slots if the SVE2 codegen tier regresses on a particular host) |
 | `dilithium_ntt` / `dilithium_invntt` / `dilithium_pointwise` | `ama_dilithium_sve2.c` | wired (ML-DSA-65 hot loop) |
 | AES-GCM / ChaCha20 / Argon2 / SPHINCS+ / Ed25519 | placeholder TUs | **not wired** — see below |

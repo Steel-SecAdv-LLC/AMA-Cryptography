@@ -27,11 +27,14 @@
  * Mirrors the multi-lane structure of `test_kyber_ntt_equiv.c`:
  *
  *   1. **Dispatched-pointer path** — exercises whichever helpers the
- *      runtime dispatcher installed (today: SVE2 on ARMv9, NULL on
- *      every other tier — modern GCC/Clang already auto-vectorise the
- *      trivial int16 add/sub loop and there is no production NEON /
- *      AVX2 helper).  When the dispatched slot is NULL on this build
- *      the lane logs INFO and skips, mirroring the kyber_ntt convention.
+ *      runtime dispatcher installed: the SVE2 kernels on ARMv9, the
+ *      NEON ones on the rest of AArch64, NULL on x86-64, where GCC and
+ *      Clang vectorise the inline loop.  (Until 2026-12-05 this said
+ *      NULL on every tier but SVE2, for the same reason on NEON; the
+ *      portable source is compiled without the SIMD register file on
+ *      AArch64 and nothing vectorised the loop there.)  When the
+ *      dispatched slot is NULL on this build the lane logs INFO and
+ *      skips, mirroring the kyber_ntt convention.
  *   2. **Direct per-ISA SIMD-symbol path** — for every `AMA_HAVE_*_IMPL`
  *      macro defined at build time, references the SVE2 kernel symbols
  *      directly (bypassing the dispatcher's auto-tune, which on noisy
@@ -318,12 +321,11 @@ int main(void) {
     /* --------------------------------------------------------------
      * Lane 2: direct per-ISA SIMD-symbol path.
      *
-     * SVE2 is the only tier that ships kyber_poly_* helpers today
-     * (the int16 add/sub/Barrett loops are trivially auto-vectorisable
-     * on AVX2/NEON at -O3, so no dispatched helper is wired).  When
-     * a future PR wires NEON or AVX2 helpers, add the corresponding
-     * direct-symbol guarded blocks here matching the kyber_ntt_equiv
-     * structure.
+     * The SVE2 kernels by address, here.  The NEON kernels by address
+     * are in tests/c/test_kyber_neon_equiv.c, with the four other
+     * ML-KEM loops of that tier and every int16 input of the Barrett
+     * one; on an AArch64 host without SVE2 lane 1 above is those
+     * kernels too.
      * -------------------------------------------------------------- */
 #if defined(AMA_HAVE_SVE2_IMPL) && (defined(__aarch64__) || defined(_M_ARM64))
     if (ama_has_arm_sve2()) {

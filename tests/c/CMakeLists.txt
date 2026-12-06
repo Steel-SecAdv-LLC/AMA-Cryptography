@@ -11,6 +11,21 @@ macro(add_ama_test test_name test_source)
     add_test(NAME ${test_name} COMMAND ${test_name})
 endmacro()
 
+# The tests print sizes with %zu, and MinGW-w64 routes printf to its own C99
+# implementation, which has it.  GCC on that target also knows printf as a
+# built-in whose format is the Microsoft runtime's, checks a call against
+# both declarations, and reports the `z` it accepts through one as "unknown
+# conversion type character" through the other: every %zu under mingw-w64
+# 13's headers, and every snprintf %zu in a fortified build under 11's
+# (measured 2026-12-05, gcc 13-win32 on both).  Without the built-in
+# declaration the header's is the only one, which is the function called.  A
+# wrong argument type or count is still reported: three planted ones, on
+# both header versions, with and without these options.
+if(MINGW)
+    add_compile_options(-fno-builtin-printf -fno-builtin-fprintf
+                        -fno-builtin-snprintf -fno-builtin-sprintf)
+endif()
+
 # A dead-stack residue probe measures what a caller of the SHIPPED library is
 # left with, so it links the shared library whenever one is built.  Against
 # the test archive the build's -flto re-optimises the primitive together with
@@ -205,7 +220,7 @@ endif()
 # v3.2.0 — AMA_DISPATCH_CACHE_FILE roundtrip + safety contract.  Pins
 # the mode-0600 file creation, the per-slot impl-level fingerprint
 # schema, and the timing-fields-on-load contract that the verbose
-# cache-hit log depends on.  Returns 77 (Skipped) on MSVC builds where
+# cache-hit log depends on.  Returns 77 (Skipped) on Windows builds, where
 # the cache code path is compiled out.
 add_ama_test(test_dispatch_cache_file test_dispatch_cache_file.c)
 set_tests_properties(test_dispatch_cache_file PROPERTIES
@@ -225,6 +240,13 @@ set_tests_properties(test_dispatch_cache_hostile PROPERTIES
 add_ama_test(test_dispatch_keccak_revert_target test_dispatch_keccak_revert_target.c)
 set_tests_properties(test_dispatch_keccak_revert_target PROPERTIES
     SKIP_RETURN_CODE 77)
+# The single-state Keccak slot is the scalar baseline by default on every
+# host, and on AArch64 the NEON kernel is installed by its pin and by
+# nothing else: the kernel measured 2.4 to 3.2 times slower than the
+# portable permutation on the cores CI runs on, and was the default until
+# 2026-12-05.  Linked against the testing library for the two hooks it
+# reads.
+add_ama_test(test_dispatch_keccak_default test_dispatch_keccak_default.c)
 
 # DISP-07: the dispatch function-pointer table must be read-only after init.
 # Linked against a NON-testing library on purpose: ama_cryptography_test
@@ -354,9 +376,10 @@ if(AMA_USE_NATIVE_PQC)
     # FIPS 204 Algorithm 21: every non-canonical hint encoding is refused.
     # Three of its four rejections were executed by no suite until this test.
     add_ama_test(test_ml_dsa_hint_encoding test_ml_dsa_hint_encoding.c)
-    # The conditional add of q, Power2Round and Decompose as key generation,
-    # signing and verification run them (SSE2 on x86-64) against the scalar
-    # helpers that define them, on every input value.
+    # The conditional add of q, Power2Round, Decompose and UseHint as key
+    # generation, signing and verification run them (SSE2 on x86-64, the
+    # NEON kernels on AArch64) against FIPS 204's definitions, on every
+    # input value.
     add_ama_test(test_ml_dsa_rounding test_ml_dsa_rounding.c)
     # FIPS 204 Algorithm 25: a private key with a coefficient of s1 or s2
     # outside [-eta, eta] is refused by the check, the derivation and both
@@ -528,6 +551,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND _ama_pac_ret_test_args
         -DAMA_PAC_RET_COMPILER=${CMAKE_C_COMPILER}
+        -DAMA_PAC_RET_COMPILER_ID=${CMAKE_C_COMPILER_ID}
         -DAMA_PAC_RET_GENERATOR=${CMAKE_GENERATOR}
         -DAMA_PAC_RET_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
         -DAMA_PAC_RET_CROSS=${CMAKE_CROSSCOMPILING})
@@ -920,10 +944,22 @@ if(AMA_USE_NATIVE_PQC)
     add_ama_test(test_kyber_sample_ntt test_kyber_sample_ntt.c)
     add_ama_test(test_kyber_cbd2_equiv test_kyber_cbd2_equiv.c)
     # Returns 77 (CTest SKIP) when no dispatched CBD2 was exercised
-    # (non-AVX2 hosts where the dispatch table leaves kyber_cbd2 NULL
-    # by design — generic inline path is exercised elsewhere by
-    # test_kat / test_kyber_cpa).
+    # (x86-64 hosts without AVX2, and builds without the SIMD kernels,
+    # where the dispatch table leaves kyber_cbd2 NULL — generic inline
+    # path is exercised elsewhere by test_kat / test_kyber_cpa).  On
+    # AArch64 the slot holds the NEON kernel and the test runs.
     set_tests_properties(test_kyber_cbd2_equiv PROPERTIES SKIP_RETURN_CODE 77)
+    # The seven ML-KEM loops and the eight ML-DSA loops that are NEON
+    # kernels on AArch64 (the portable source has no SIMD register file
+    # there, so the compiler vectorises none of them): each slot holds its
+    # kernel, and each kernel computes what the scalar loop and the FIPS
+    # 203 / 204 definition compute, on every input where the domain is
+    # small enough to enumerate.  77 on a build without the kernels; with
+    # them a NULL slot is a failure.
+    add_ama_test(test_kyber_neon_equiv test_kyber_neon_equiv.c)
+    set_tests_properties(test_kyber_neon_equiv PROPERTIES SKIP_RETURN_CODE 77)
+    add_ama_test(test_dilithium_neon_equiv test_dilithium_neon_equiv.c)
+    set_tests_properties(test_dilithium_neon_equiv PROPERTIES SKIP_RETURN_CODE 77)
     # The ML-DSA inverse NTT does not reduce the additive half of its
     # butterfly, so the accumulating coefficient's bound doubles at each of its
     # 8 levels and the structural worst case is 256x the input bound.  |input|
