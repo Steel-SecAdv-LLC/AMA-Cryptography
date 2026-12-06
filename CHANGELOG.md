@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-12-05 |
+| Last Updated | 2026-12-06 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,163 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### What CI found in the vector change: a block Valgrind cannot translate on AArch64, an instrument shown code that did not run, a retry that left out the mirror that was answering — 2026-12-06
+
+**How it was found.** CI on `f2275a3`, the commit of the entry below: of
+133 checks, 124 succeeded, two that run on a schedule only were skipped
+and seven failed. The seven are two causes and their roll-ups: the clang step of `secret-operand-check-arm64` and `Constant-Time
+Gate` over it; four `arm-qemu` jobs and `ARM QEMU Gate` over them. Neither
+was a finding about the library. Both were defects in this tree, and
+reading them found three more.
+
+**1. Memcheck could not translate the rewritten ML-DSA transform as clang
+builds it (High: a gate that could not decide).** Job 145903748599. The
+operand tool passed every driver under both compilers. Under clang two
+drivers, `ml-dsa-sign` and `api-surface`, have one branch-only site each,
+which the gate sends to Memcheck to adjudicate, as on `2748418`; this time
+Memcheck stopped in `ama_dilithium_invntt_neon` with `genSpill_ARM64:
+Assertion 'offsetB < 4096' failed`, and the gate reported INCONCLUSIVE.
+Valgrind's AArch64 back end can address 82 vector spill slots a superblock,
+and Memcheck with origin tracking needed more for one block of that
+function. The steps after it in the job (the adversarial build, the
+wheels' compiler) did not run.
+
+Both Valgrind runs of the gate now pass `--vex-guest-max-insns=12` on
+AArch64, one definition (`tools/check_ghash_constant_time.py`), and a stop
+in that assertion is named in the gate's output. The figure was measured
+without an AArch64 host: Valgrind's translator is a library for every
+guest, and a harness on x86-64 translated every instruction of four
+AArch64 builds of the library as a block start, under Memcheck's own
+instrumentation pass built from the distribution's source package, and
+recorded the highest vector spill slot. At Valgrind's default of 50
+instructions a block: clang 18.1.3 aborts (eight starts, all in that
+function), the adversarial clang build needs 79 of the 82, gcc 13.3 with
+LTO 58, gcc 15.2 48. At 12: 37, 38, 28 and 35. The harness reproduced the
+runner's abort in the runner's function and read one slot low on the block
+the runner named. Table and method: `docs/constant-time-testing.md`, "What
+Valgrind can translate on AArch64". Twelve tests hold the command lines and
+the message (`TestMemcheckCanTranslateWhatItMeasures`,
+`TestTheToolRunIsBoundedOnAArch64`); PINs by mutation, listed below. That
+Valgrind translates the library under the bound is what the AArch64 lane
+measures on this commit; no x86-64 host can.
+
+**2. The operand tool was shown code that did not run (Medium: reports of
+things that did not happen; no verdict was wrong).** Bounding the block
+length raised the question of whether a report moves with it, and one did:
+`nistp-ecdsa` on x86-64, 3,451 sites at 13 instructions a block and above
+and 3,402 at 12 and below. The cause is VEX's branch chasing, not the
+length. Where two conditional branches share a destination VEX lifts the
+code between them into the block under the first one's guard, and a
+register write there becomes `ITE(guard, new, old)`, whose shadow in this
+tool is the OR of all three: the register stays tainted by what it held,
+and what is computed from it is charged. The tool had a rule for one shape
+of that, written on 2026-11-08 after CI reported a constant `mrs` in
+glibc's memset; the rule reduced what the write was charged and left the
+register's shadow as it was. With `--vex-guest-chase=no` the 49 extra
+sites are gone at every length (34 in `nistp_ecdsa_sign_core`, 15 in
+`nistp_mont_pow`, five of those a `jb` on a bit of the public exponent
+`m - 2` charged as a branch on a secret), every other driver's sites are
+unchanged, and no report is larger. All 49 are listed instructions, which
+is why the gate passed with them.
+
+The tool now turns chasing off itself, after its command line is read
+(`ct_post_clo_init`), the way Callgrind does, and `guarded_write_use` and
+its four per-temporary tables are removed: without chasing no statement in
+a block is speculative. `test_the_tool_is_shown_no_instruction_that_did_
+not_run` replaces the rule's test, on both architectures. The probe's IR
+holds no ITE, its write of a constant is not charged, and
+`--vex-guest-chase=yes` changes neither; built without the line, the tool
+is shown the ITE and charges the write and the `mov` that reads the
+register after it. Moving the line before the command line is read fails
+the test too. Measured on all 25 drivers on x86-64 before and after:
+"What the translator may not add" in the same document.
+
+**3. A check that printed and went on (Low), and a report that could be
+the last run's (Medium).** `VG_(fmsg_bad_option)` stops Valgrind only while
+the command line is being read; from a tool's `post_clo_init` it prints
+and returns. The tool's `--ct-out` check was that call alone, so a run
+without the option went on, wrote nothing and exited 0. It exits 1 now
+(`test_the_tool_does_not_run_without_somewhere_to_report`; without the
+exit the run exits 0). And `run_tool` read whatever `ctoperand.report` was
+in its directory after a run that exited 0: the explanation run reuses the
+verdict run's directory, and Valgrind exits with the client's status, so a
+tool that could not open its report would have been answered from the run
+before. The report and the log are removed before each run
+(`test_a_run_that_wrote_no_report_is_not_answered_from_the_last_one`;
+each of the two removals taken out fails it).
+
+**4. The install wrapper left out the mirror that was answering (High:
+four jobs red on a commit that touched nothing they build).** Run
+47593078620, jobs 145903748170, 145903748154, 145903748107 and
+145903748067, all four the same. The runner image's package lists named a
+qemu-user build the archive had superseded. The list's preferred mirror
+served 32 archives in a second and refused those three within 50 ms each;
+apt moved down the mirror list, as it is meant to, and the public archive
+host timed out on every connection until the 120 s bound.
+`.github/scripts/apt-install.sh` then left out "the list's preferred
+mirror", which it took to be the one that had stalled, and ran its three
+refreshes against the host that was timing out until the job's 600 s were
+spent. Its log said "a stalled or slow mirror, not stale lists" over an
+attempt that was both.
+
+The best-ranked entry is the mirror apt starts on, not the one it was on
+when the bound fired. Every bounded command's output is now kept as well
+as printed (`tee`, so a line still reaches the log when apt writes it,
+which is how every stall recorded in that script was read), and after a
+stall the mirror left out is the one on the last transfer line apt
+printed. A host the list does not name moves no mirror; an attempt that
+printed no transfer falls back to the rank rule and says so; an unranked
+list is no longer a guess once the attempt names the mirror; and the
+first attempt's message counts the refusals instead of denying stale
+lists. Eight new tests in `tests/test_apt_retry_gate.py`, the first of
+them the run above replayed. Nine mutations, each caught: the rank rule
+restored; the first transfer line read instead of the last; errors folded
+into the copy; output printed when the command ends; the copy never
+emptied; a host matched by prefix; refusals not counted; a host off the
+list treated as on it; and the wait for `tee` removed, which no test saw
+until one ran the helper with a `tee` a second late in starting.
+
+**5. The AArch64 instruction-count leg ran for the first time, and its
+predictions held.** Run 47593078637, job 145907569133. The acknowledgements
+file was written from an emulator's trace because no run of the leg
+existed; an entry more than 2% from what the runner measures fails the
+leg by design. All sixteen held at both ends: the worst was the reference
+of `aes_256_gcm_encrypt`, 6,991 predicted and 7,060 measured (0.99%),
+then `chacha20poly1305_encrypt`'s (0.71%), and eight rows were within
+0.02%. The file carries the runner's values now, and says what the job
+printed: a dispatch fingerprint of `ARM SVE2` rows on a default build
+that wires no SVE2 kernel (the rows are detected tiers, and Valgrind
+presents SVE2 there). The job did not say which of the label's two CPUs
+it drew; it prints `lscpu` from this commit on.
+
+**Corrections (section 6.6).** The entry below says of the new kernels
+that the secret-operand gate's AArch64 run on that commit "is the
+measurement". On `f2275a3` that run measured them under gcc only: every
+driver passed in the gcc step, the clang step stopped as in 1, and the
+adversarial and wheel-image steps never started. Those are first measured
+on this commit. `docs/constant-time-testing.md` said a guarded write "is
+charged its own value only" and named the rule's test as its pin; the
+rule is gone and the paragraph says what replaced it. The wrapper's
+header said every stall on record was on the list's preferred mirror; it
+records the one that was not.
+
+**Mutations, bound and message (each fails a named test).** The bound
+dropped from the Memcheck run; dropped from the tool's run; returned for
+x86-64 as well; given a second definition in the tool's script; raised to
+Valgrind's default; the note returned for every failure; the note
+returned for none; the bound placed after the client program.
+
+**Not measured, and what would.** Everything in 1 and 2 on AArch64: the
+bound under real Memcheck, the probe and its mutant under the arm64 front
+end (the harness shows that front end lifting the probe at 50 and at 12
+with chasing and not without, which is the translator and not the tool),
+and the clang, adversarial and wheel-image steps of the lane. This
+commit's run of `secret-operand-check-arm64` is that measurement, and it
+is reported as observed. The harness is not in the tree. Which write in
+the P-256 driver the 49 sites descend from was not traced. The wrapper's
+new decision has been run against a stub of apt and the replayed output,
+not against a mirror that is really refusing and another really stalled.
 
 ### The vector code a build option took away on AArch64: fifteen kernels, a Keccak default that was the slower kernel, the transforms rewritten, and a lane that counts instructions there — 2026-12-05
 

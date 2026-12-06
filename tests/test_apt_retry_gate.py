@@ -294,6 +294,13 @@ def _fake_sudo(tmp_path: Path) -> Path:
                   if [ "${FAKE_APT_FIRST_INSTALL_STALLS:-0}" = "1" ] &&
                      [ ! -e "${FAKE_APT_LOG:-/nonexistent}.stalled" ]; then
                       touch "${FAKE_APT_LOG}.stalled"
+                      # What apt had printed when the bound ended it.
+                      if [ -n "${FAKE_APT_STALL_OUTPUT:-}" ]; then
+                          printf '%s\\n' "$FAKE_APT_STALL_OUTPUT"
+                      fi
+                      if [ -n "${FAKE_APT_STALL_ERRORS:-}" ]; then
+                          printf '%s\\n' "$FAKE_APT_STALL_ERRORS" >&2
+                      fi
                       exit 124
                   fi
                   # Stands in for lists that cannot resolve the request until
@@ -1028,9 +1035,10 @@ def test_a_stall_with_no_other_mirror_retries_the_same_one_and_says_so(tmp_path:
 
 
 def _stall_with_mirror_list(
-    tmp_path: Path, mirror_list: str
+    tmp_path: Path, mirror_list: str, printed: str = "", errors: str = ""
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
-    """Stall the first attempt on a host whose list is ``mirror_list``."""
+    """Stall the first attempt on a host whose list is ``mirror_list``, after
+    apt has written ``printed`` to its output and ``errors`` to its errors."""
     etc = _apt_etc_fixture(tmp_path)
     (etc / "apt-mirrors.txt").write_text(mirror_list, encoding="utf-8")
     alt = tmp_path / "alt"
@@ -1039,6 +1047,8 @@ def _stall_with_mirror_list(
         ["cmake"],
         FAKE_APT_LOG=str(tmp_path / "apt.log"),
         FAKE_APT_FIRST_INSTALL_STALLS="1",
+        FAKE_APT_STALL_OUTPUT=printed,
+        FAKE_APT_STALL_ERRORS=errors,
         APT_ETC_DIR=str(etc),
         APT_ALT_SOURCES_DIR=str(alt),
     )
@@ -1131,6 +1141,268 @@ def test_an_unranked_list_is_not_guessed_at(tmp_path: Path, mirror_list: str) ->
     assert "Dir::Etc::SourceParts" not in (
         options_file.read_text(encoding="utf-8") if options_file.exists() else ""
     )
+
+
+_IMAGE_LIST = (
+    "http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
+    "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+    "https://security.ubuntu.com/ubuntu/\tpriority:3\n"
+)
+
+# What the four `arm-qemu` jobs of run 47593078620 printed before their first
+# bound fired, with the archive lines between cut: the priority-1 mirror
+# serving, then refusing three archives the image's lists still named, then
+# the public host timing out on each.
+_AZURE = "http://azure.archive.ubuntu.com/ubuntu"
+_PUBLIC = "https://archive.ubuntu.com/ubuntu"
+_QEMU = "1:10.2.1+ds-1ubuntu3.3"
+_SUPERSEDED_THEN_STALLED = "\n".join(
+    [
+        "Need to get 102 MB of archives.",
+        "Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]",
+        f"Get:2 {_AZURE} resolute/main amd64v3 cmake-data all 4.2.3-2ubuntu2 [2581 kB]",
+        f"Get:32 {_AZURE} resolute-updates/main amd64v3 ubuntu-helper-virt-hwe all"
+        " 1:10.2.1+ds-1ubuntu4.4 [46.6 kB]",
+        f"Ign:33 {_AZURE} resolute-updates/main amd64v3 ubuntu-virt amd64 {_QEMU}",
+        f"Ign:34 {_AZURE} resolute-updates/universe amd64v3 qemu-user amd64 {_QEMU}",
+        f"Ign:35 {_AZURE} resolute-updates/universe amd64v3 qemu-user-binfmt amd64 {_QEMU}",
+        f"Ign:33 {_PUBLIC} resolute-updates/main amd64v3 ubuntu-virt amd64 {_QEMU}",
+        f"Ign:34 {_PUBLIC} resolute-updates/universe amd64v3 qemu-user amd64 {_QEMU}",
+    ]
+)
+
+
+@_LINUX_ONLY
+def test_the_mirror_left_out_is_the_one_the_stalled_attempt_was_on(tmp_path: Path) -> None:
+    """PIN: which mirror stalled is read from the attempt, not from the list.
+
+    Run 47593078620 (2026-12-06): four `arm-qemu` jobs of one push, each
+    installing qemu-user.  The image's lists named a build of it the archive
+    had superseded; the list's preferred mirror served everything else in a
+    second and refused those three at once; apt moved down the list, and the
+    public host timed out until the bound.  The script left out the
+    preferred mirror, which was the one answering, and spent the job's
+    budget refreshing against the host that was not.  Its log called that "a
+    stalled or slow mirror, not stale lists".
+
+    The copy now leaves out the host on the last transfer line the attempt
+    printed, and the message says what the attempt showed.  Deciding by rank
+    again fails this test, and so does reading the first transfer line.
+    """
+    r, alt = _stall_with_mirror_list(tmp_path, _IMAGE_LIST, _SUPERSEDED_THEN_STALLED)
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert copied == [
+        "http://azure.archive.ubuntu.com/ubuntu/\tpriority:1",
+        "https://security.ubuntu.com/ubuntu/\tpriority:3",
+    ], copied
+    said = r.stdout
+    assert (
+        "was last fetching from https://archive.ubuntu.com/ubuntu/ (the last transfer it printed)"
+        in said
+    ), said
+    assert "the retries use the other mirrors on it" in said, said
+    assert "after apt was refused 5 transfer(s)" in said, said
+    assert "not stale lists" not in said, said
+    # The refresh and the retried install read the copy, as after any move.
+    options = (tmp_path / "apt.log.options").read_text(encoding="utf-8").splitlines()
+    parts = f"Dir::Etc::SourceParts={alt / 'sources.list.d'}"
+    assert [o for o in options if parts in o] == [f"apt-get {parts}"] * 2, options
+
+
+@_LINUX_ONLY
+def test_a_transfer_that_trickled_leaves_out_the_mirror_it_was_on(tmp_path: Path) -> None:
+    """The stall this move was written for, read the new way: a transfer from
+    the preferred mirror that never finished (runs 42242159577 and
+    42242159624) names that mirror on its last line, with nothing refused,
+    and the lists were not stale."""
+    printed = (
+        "Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]\n"
+        "Get:2 http://azure.archive.ubuntu.com/ubuntu resolute/main amd64v3 cmake amd64 "
+        "4.2.3-2ubuntu2 [14.1 MB]"
+    )
+    r, alt = _stall_with_mirror_list(tmp_path, _IMAGE_LIST, printed)
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert [ln.split("\t")[0] for ln in copied] == [
+        "https://archive.ubuntu.com/ubuntu/",
+        "https://security.ubuntu.com/ubuntu/",
+    ], copied
+    assert "was last fetching from http://azure.archive.ubuntu.com/ubuntu/" in r.stdout, r.stdout
+    assert "stalled or slow mirror, not stale lists" in r.stdout, r.stdout
+
+
+@_LINUX_ONLY
+def test_a_stall_on_a_host_the_list_does_not_name_moves_no_mirror(tmp_path: Path) -> None:
+    """A source outside the mirror list (another repository the job added)
+    is not cured by dropping an Ubuntu mirror that was serving.  PIN: with
+    the rank rule applied here the preferred mirror is left out."""
+    printed = (
+        "Get:2 http://azure.archive.ubuntu.com/ubuntu resolute/main amd64v3 cmake amd64 4.2 [1 B]\n"
+        "Get:3 https://ppa.example.org/toolchain/ubuntu resolute/main amd64 gcc-16 amd64 16 [9 B]"
+    )
+    r, alt = _stall_with_mirror_list(tmp_path, _IMAGE_LIST, printed)
+    assert r.returncode == 0, r.stderr
+    assert "was last fetching from https://ppa.example.org, which" in r.stdout, r.stdout
+    assert "no mirror on it stalled" in r.stdout, r.stdout
+    assert not (alt / "apt-mirrors.txt").exists()
+    options_file = tmp_path / "apt.log.options"
+    assert "Dir::Etc::SourceParts" not in (
+        options_file.read_text(encoding="utf-8") if options_file.exists() else ""
+    )
+
+
+@_LINUX_ONLY
+def test_an_unranked_list_is_not_a_guess_once_the_attempt_names_the_mirror(
+    tmp_path: Path,
+) -> None:
+    """Where no mirror outranks another the list cannot say which stalled
+    (the test above); the attempt can, and then the one it names is left
+    out.  A host is matched whole: `two.example` is not `two.example.org`."""
+    r, alt = _stall_with_mirror_list(
+        tmp_path,
+        "http://one.example/ubuntu/\nhttp://two.example.org/ubuntu/\nhttp://two.example/ubuntu/\n",
+        "Get:2 http://one.example/ubuntu resolute/main amd64 a 1 [1 B]\n"
+        "Get:3 http://two.example/ubuntu resolute/main amd64 b 1 [14.1 MB]",
+    )
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert copied == ["http://one.example/ubuntu/", "http://two.example.org/ubuntu/"], copied
+    assert "ranks none of its mirrors above the others" not in r.stdout, r.stdout
+
+
+@_LINUX_ONLY
+def test_only_the_last_command_s_output_is_read(tmp_path: Path) -> None:
+    """The copy is of the command the bound ended, and of nothing before it.
+
+    Here the first attempt is refused an archive by the public host and
+    fails (stale lists, not a stall); the refresh prints transfers from the
+    security host and succeeds; and the install after it stalls having
+    printed nothing.  Nothing says which mirror that install was on, so the
+    rank rule is what is left and the message says the attempt printed no
+    transfer.  PIN: with the copy appended to and never emptied, the stall
+    is charged to the host the refresh had fetched from.
+    """
+    etc = _apt_etc_fixture(tmp_path)
+    alt = tmp_path / "alt"
+    binroot = tmp_path / "bin"
+    binroot.mkdir()
+    state = tmp_path / "installs"
+    sudo = binroot / "sudo"
+    sudo.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in\n'
+        '  *" apt-get "*" update "*)\n'
+        '    echo "Get:2 https://security.ubuntu.com/ubuntu resolute-security InRelease [1 B]"\n'
+        "    exit 0 ;;\n"
+        '  *" apt-get "*" install "*)\n'
+        f'    echo x >> "{state}"\n'
+        f'    case "$(wc -l < "{state}")" in\n'
+        '      1) echo "Err:5 https://archive.ubuntu.com/ubuntu resolute/main amd64 a 1"\n'
+        "         exit 100 ;;\n"
+        "      2) exit 124 ;;\n"
+        "    esac\n"
+        '    echo "installed" ;;\n'
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
+    _fake_dpkg_query(binroot)
+    env = _isolated_env()
+    env["PATH"] = f"{binroot}{os.pathsep}{env['PATH']}"
+    env.update(APT_RETRY_BACKOFF="0", APT_ETC_DIR=str(etc), APT_ALT_SOURCES_DIR=str(alt))
+    r = subprocess.run(
+        ["bash", str(HELPER_PATH), "cmake"], capture_output=True, text=True, env=env, check=False
+    )
+    assert r.returncode == 0, r.stderr
+    assert "the image's package lists did not satisfy" in r.stdout, r.stdout
+    assert "the stalled attempt printed no transfer" in r.stdout, r.stdout
+    assert "whose preferred mirror is http://azure.archive.ubuntu.com/ubuntu/;" in r.stdout
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert [ln.split("\t")[0] for ln in copied] == [
+        "https://archive.ubuntu.com/ubuntu/",
+        "https://security.ubuntu.com/ubuntu/",
+    ], copied
+
+
+@_LINUX_ONLY
+def test_the_copy_is_complete_before_it_is_read(tmp_path: Path) -> None:
+    """The copy is written by a `tee` that outlives the command by however
+    long it takes to drain the pipe, and the decision reads the copy.  Here
+    `tee` is a second late in starting.  PIN: without the helper's wait for
+    it, the stall is read from an empty file, the rank rule is applied, and
+    the mirror that was answering is the one left out."""
+    real_tee = shutil.which("tee")
+    assert real_tee is not None
+    binroot = _fake_sudo(tmp_path)
+    slow = binroot / "tee"
+    slow.write_text(f'#!/usr/bin/env bash\nsleep 1\nexec "{real_tee}" "$@"\n', encoding="utf-8")
+    slow.chmod(slow.stat().st_mode | stat.S_IXUSR)
+    r, alt = _stall_with_mirror_list(tmp_path, _IMAGE_LIST, _SUPERSEDED_THEN_STALLED)
+    assert r.returncode == 0, r.stderr
+    copied = (alt / "apt-mirrors.txt").read_text(encoding="utf-8").splitlines()
+    assert [ln.split("\t")[0] for ln in copied] == [
+        "http://azure.archive.ubuntu.com/ubuntu/",
+        "https://security.ubuntu.com/ubuntu/",
+    ], copied
+
+
+@_LINUX_ONLY
+def test_apt_s_output_and_errors_keep_their_own_streams(tmp_path: Path) -> None:
+    """The copy is taken of standard output only, and what apt wrote to
+    either stream still reaches the stream it wrote it to.  PIN: with the
+    errors folded into the copy, a line apt wrote as an error is read as a
+    transfer and appears on the wrong stream."""
+    r, _alt = _stall_with_mirror_list(
+        tmp_path,
+        _IMAGE_LIST,
+        "Get:2 http://azure.archive.ubuntu.com/ubuntu resolute/main amd64 a 1 [14.1 MB]",
+        "Err:9 https://archive.ubuntu.com/ubuntu resolute/main amd64 b 1",
+    )
+    assert r.returncode == 0, r.stderr
+    assert "Get:2 http://azure.archive.ubuntu.com/ubuntu resolute/main" in r.stdout
+    assert "Err:9 https://archive.ubuntu.com/ubuntu" in r.stderr
+    assert "Err:9 https://archive.ubuntu.com/ubuntu" not in r.stdout
+    assert "was last fetching from http://azure.archive.ubuntu.com/ubuntu/" in r.stdout
+    assert "stalled or slow mirror, not stale lists" in r.stdout
+
+
+@_LINUX_ONLY
+def test_apt_s_output_is_printed_as_it_arrives(tmp_path: Path) -> None:
+    """Every stall recorded in the helper was read from when its lines
+    reached the job's log.  So the copy is taken in passing: a line apt
+    prints is on the helper's output before apt has finished.  PIN: with the
+    output written to a file and printed when the command ends, the first
+    line arrives with the last."""
+    binroot = tmp_path / "bin"
+    binroot.mkdir()
+    sudo = binroot / "sudo"
+    sudo.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in\n'
+        '  *" apt-get "*" install "*) echo "Get:2 http://one.example/ubuntu a [1 B]"; sleep 3;\n'
+        '                             echo "installed" ;;\n'
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    sudo.chmod(sudo.stat().st_mode | stat.S_IXUSR)
+    _fake_dpkg_query(binroot)
+    env = _isolated_env()
+    env["PATH"] = f"{binroot}{os.pathsep}{env['PATH']}"
+    with subprocess.Popen(
+        ["bash", str(HELPER_PATH), "cmake"], stdout=subprocess.PIPE, text=True, env=env
+    ) as proc:
+        assert proc.stdout is not None
+        first = proc.stdout.readline()
+        seen_at = time.monotonic()
+        rest = proc.stdout.read()
+        ended_at = time.monotonic()
+    assert proc.returncode == 0
+    assert first.startswith("Get:2 http://one.example/ubuntu"), first
+    assert "installed" in rest
+    assert ended_at - seen_at > 1.5, "the first line was held until the command ended"
 
 
 # The domain every Ubuntu mirror is under, as it can be spelled in a shell

@@ -1556,3 +1556,157 @@ class TestTheTaintCanary:
             ["--lib", str(lib), "--include", str(tmp_path), "--target", "consttime", "--taint"]
         )
         assert rc == 0
+
+
+class TestMemcheckCanTranslateWhatItMeasures:
+    """The Memcheck run must not stop on code Valgrind cannot translate.
+
+    Valgrind's AArch64 back end can spill a 128-bit register only into the
+    first 4,096 bytes of its register block.  At its default of fifty guest
+    instructions a superblock, Memcheck with origin tracking needed more for
+    clang 18.1.3's ``ama_dilithium_invntt_neon`` and aborted (dudect.yml
+    ``secret-operand-check-arm64``, job 145903748599 on ``f2275a3``): the
+    gate's instrument stopped, and two targets were INCONCLUSIVE for a reason
+    that was not in the library.  The run bounds the superblock on that
+    architecture; these hold the bound in the command line, hold the x86-64
+    command line as it was, and hold the abort to a message that names it.
+
+    What they are, by section 6.4: the two command-line tests are PINs of the
+    command line (each fails when ``valgrind_translation_args`` is emptied or
+    made unconditional).  Whether Valgrind translates the library under the
+    bound is not something a test on this host can show: the AArch64 lane
+    that failed is that measurement.
+    """
+
+    @staticmethod
+    def _argv_of_one_run(
+        tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isa: str
+    ) -> list[str]:
+        seen: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+            seen.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(tool, "host_isa", lambda: isa)
+        monkeypatch.setattr(tool.subprocess, "run", _run)
+        assert tool._run_taint(tmp_path / "driver", tmp_path) == (0, "")
+        assert len(seen) == 1
+        return seen[0]
+
+    def test_the_aarch64_run_bounds_the_superblock(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        argv = self._argv_of_one_run(tool, monkeypatch, tmp_path, "aarch64")
+        bound = f"--vex-guest-max-insns={tool._VALGRIND_AARCH64_GUEST_MAX_INSNS}"
+        assert argv.count(bound) == 1
+        # An option after the client program is the client's argument, not
+        # Valgrind's: the bound has to come before the driver to mean anything.
+        assert argv.index(bound) < argv.index(str(tmp_path / "driver"))
+        assert argv[-1] == str(tmp_path / "driver")
+
+    def test_the_x86_64_command_line_is_the_one_its_figures_were_measured_under(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        argv = self._argv_of_one_run(tool, monkeypatch, tmp_path, "x86_64")
+        assert argv == [
+            "valgrind",
+            "--tool=memcheck",
+            "-q",
+            "--undef-value-errors=yes",
+            "--track-origins=yes",
+            "--error-exitcode=99",
+            "--num-callers=12",
+            f"--log-file={tmp_path / 'memcheck.log'}",
+            str(tmp_path / "driver"),
+        ]
+
+    def test_the_bound_only_removes_what_the_aarch64_run_adds(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The two command lines differ by the bound and by nothing else.
+
+        Origin tracking is what fills the spill area, and turning it off
+        would also have made the abort go away, along with the origins the
+        reports are read by.
+        """
+        arm = self._argv_of_one_run(tool, monkeypatch, tmp_path, "aarch64")
+        x86 = self._argv_of_one_run(tool, monkeypatch, tmp_path, "x86_64")
+        assert [a for a in arm if not a.startswith("--vex-guest-max-insns=")] == x86
+
+    def test_the_bound_is_a_length_valgrind_accepts_below_its_default(
+        self, tool: ModuleType
+    ) -> None:
+        """RANGE: ``--vex-guest-max-insns`` takes 1 to 100 and defaults to 50."""
+        assert 1 <= tool._VALGRIND_AARCH64_GUEST_MAX_INSNS < 50
+        assert tool.valgrind_translation_args("aarch64") == [
+            f"--vex-guest-max-insns={tool._VALGRIND_AARCH64_GUEST_MAX_INSNS}"
+        ]
+        assert tool.valgrind_translation_args("x86_64") == []
+
+    def test_the_canary_runs_under_the_same_command_line(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The positive control is evidence only for the command line it ran.
+
+        If the canary were run some other way, a bound that blinded Memcheck
+        would leave the canary reported and the driver's clean run accepted.
+        """
+        ran: list[Path] = []
+
+        def _taint(driver: Path, workdir: Path) -> tuple[int, str]:
+            ran.append(driver)
+            return 1, ""
+
+        monkeypatch.setattr(tool, "build_driver", lambda *a, **k: (tmp_path / "canary-driver", ""))
+        monkeypatch.setattr(tool, "_run_taint", _taint)
+        assert tool.taint_canary_reports(tmp_path / "lib.a", tmp_path, "cc", tmp_path) == 1
+        assert ran == [tmp_path / "canary-driver"]
+
+    def test_a_back_end_abort_is_named_and_is_not_a_verdict(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The log of job 145903748599, and what the run says about it."""
+        (tmp_path / "memcheck.log").write_text(
+            "\nvex: priv/host_arm64_defs.c:2829 (genSpill_ARM64): "
+            "Assertion `offsetB < 4096' failed.\n"
+            "vex storage: T total 186303400 bytes allocated\n\n"
+            "valgrind: the 'impossible' happened:\n   LibVEX called failure_exit().\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""),
+        )
+        assert tool._run_taint(tmp_path / "driver", tmp_path) is None
+        said = capsys.readouterr().err
+        assert "did not run to completion" in said
+        assert "Valgrind stopping, not the driver" in said
+        assert "_VALGRIND_AARCH64_GUEST_MAX_INSNS" in said
+
+    def test_another_failed_run_is_not_called_a_back_end_abort(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Non-vacuity of the one above: the name is for that abort only."""
+        (tmp_path / "memcheck.log").write_text(
+            "==1== Process terminating with default action of signal 11 (SIGSEGV)\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=139, stdout="", stderr=""),
+        )
+        assert tool._run_taint(tmp_path / "driver", tmp_path) is None
+        said = capsys.readouterr().err
+        assert "did not run to completion" in said
+        assert "Valgrind stopping" not in said

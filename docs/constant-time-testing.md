@@ -456,20 +456,26 @@ reports `symbol+offset`, the object, the execution count and the call chain.
   (CI, `fbefa4c`) answered that: VEX had chased a conditional branch in glibc's
   memset and lifted the `mrs` as `PUT(x5) = ITE(guard, 0x10, GET(x5))`, and the
   tool charged the unchanged arm, which held a secret from the caller.
-* **A guarded write is charged its own value only.** An ITE whose guard was
-  computed under an earlier instruction is a speculatively chased write, not a
-  select the instruction performs. For it, the arm that passes the register
-  through unchanged is not an operand, and the guard is the branch's. A CMOV or
-  CSEL computes its condition under its own IMark and keeps the ordinary rule,
-  under which every arm is an operand. VEX does this in its guest-independent
-  block builder, where it joins two conditional branches that share a
-  destination into one exit and lifts what lies between them under the first
-  one's guard, so the rule acts on both architectures.
-  `test_a_guarded_write_does_not_charge_the_register_it_left_unchanged` is its
-  pin on each: a probe of that shape, the tool, and the tool with the rule
-  taken out, which must charge the write. (Corrected 2026-11-10, section 6.6.
-  This paragraph said amd64 VEX does not chase conditional branches and that
-  the rule acts on AArch64 only. Neither had been measured. Valgrind 3.22 on
+* **The tool is shown only what ran.** VEX's branch chasing joins two
+  conditional branches that share a destination into one exit and lifts what
+  lies between them into the block under the first one's guard: a register
+  write there becomes `PUT(r) = ITE(guard, new, GET(r))` and is evaluated
+  whether or not the instruction runs. The tool's shadow of an ITE is the OR
+  of its operands, so that is what the `mrs` above was charged for. The tool
+  turns chasing off itself, after its command line is read
+  (`ct_post_clo_init`), so no option brings it back; a statement under an
+  instruction's IMark is then something that instruction did. A CMOV or CSEL
+  computes its condition under its own IMark and every arm of it is an
+  operand, as before.
+  `test_the_tool_is_shown_no_instruction_that_did_not_run` is the pin on
+  both architectures: a probe of that shape, the tool, and the tool built
+  without the line, which is shown the ITE and charges the write.
+  (Corrected 2026-12-06, section 6.6. Until then the tool kept chasing and
+  carried a rule for one shape of it, a write of `ITE(guard, v, GET(r))`
+  charged for `v` alone. The rule answered the report that prompted it and
+  not its cause; "What the translator may not add", below, is the
+  measurement. Corrected 2026-11-10: the paragraph before that one said
+  amd64 VEX does not chase conditional branches. It does; Valgrind 3.22 on
   x86-64 lifts the probe's `mov $16, %ecx` as `ITE(t11,t15,t24)`.)
 * **`--static`** is the same rule, taken over every instruction of named
   archive members, for kernels Valgrind cannot execute (AVX-512, VAES): each
@@ -877,7 +883,9 @@ pair above of the 5.0.0 source, so the macOS arm64 wheels are to be assumed
 to hold it until a library Apple clang built is read. The wheel-image lane is the Linux wheels' compiler only, and
 its AArch64 half, like the two clang steps of that job, is first measured
 by CI: nothing on the host these were written on executes AArch64 under
-Memcheck. The twelve targets that need `AMA_TESTING_MODE` are measured on
+Memcheck. (That measurement, when a later commit made denser NEON code, was
+that Memcheck could not translate it: "What Valgrind can translate on
+AArch64", below.) The twelve targets that need `AMA_TESTING_MODE` are measured on
 that compiler's archive, built without LTO, and not on the object the wheel
 ships, as for every other compiler here. A hash over a secret message is
 measured through the public entry points and at the lengths the `hkdf`
@@ -886,6 +894,114 @@ that caller's driver reaches it. gcc: no option that makes it emit a branch for 
 conditional it could was measured; its builds are held by the ordinary
 lanes. And a select outside an innermost loop on AArch64 is converted only
 with profile data, which no build here supplies.
+
+### What the translator may not add (2026-12-06)
+
+Both instruments read the program through Valgrind's translator, and the
+translator has two settings that change what an instrument is shown without
+changing what the program does: how long a superblock may be, and whether a
+block is extended past a conditional branch. A verdict that moved with
+either would be a verdict about Valgrind.
+
+*Chasing.* Measured on x86-64 (Valgrind 3.22, the gcc 13.3 test archive),
+every driver run under the operand tool with chasing and with
+`--vex-guest-chase=no`. For 24 of the 25 the two reports name the same
+instructions. For `nistp-ecdsa` they do not: 3,451 sites with chasing, 3,402
+without, the 3,402 a subset. The 49 are 34 instructions of
+`nistp_ecdsa_sign_core` and 15 of `nistp_mont_pow`, five of those a `jb` on
+a bit of the exponent, charged as a branch on a secret. The exponent there
+is the public `m - 2`. The IR the tool is shown for those fifteen is the
+same either way; what differs is the taint that reaches them. A register
+written under a guard keeps the OR of the guard's taint, the new value's
+and the old one's, and everything computed from it afterwards inherits
+that. The probe in the test shows it on three instructions: a tool that
+chases charges the write of the constant, and then the `mov` that reads the
+register, which by then holds the constant. The tool's rule for a guarded
+write reduced what the write itself was charged and left the register's
+shadow the OR it had been, so it answered the `mrs` and not this. Which
+write in the P-256 driver the 49 descend from was not traced; the remedy
+does not depend on it. With chasing the count also moved with the block
+length: 3,451 from 13 instructions a block up, 3,402 at 12 and at 1, where
+the extension no longer fits. None of the 49 is off the vendor list, so no
+verdict was wrong. A report that grows when the translator speculates is
+still a report of something that did not happen, and the next could be an
+unlisted instruction, as the first, on AArch64, was. The tool now turns
+chasing off, set the way Callgrind sets it for its own accounting, and the
+rule is removed with the case it handled. Every driver's site count and,
+for the 22 whose count is the same on every run, its count of consumptions are
+what the previous tool gave with `--vex-guest-chase=no`.
+
+*Block length.* Without chasing, each driver's report was taken at
+Valgrind's default of 50 instructions a block, at 12 and at 1. The sites are
+the same at all three for every driver. Two instructions of `api-surface`
+lose their BRANCH class at length 1 and keep OTHER (a `test` whose flags the
+`je` after it reads: the tool follows a value to a branch inside one block,
+and at one instruction a block the `je` is the next block). That class is
+not what the verdict reads for a listed instruction, and at 12 nothing
+differs. Memcheck's reports for its 24 drivers and its canary are the same
+at 50 and at 12.
+
+What this does not measure: the AArch64 front end, on which no host here
+can run either tool. The property measured is the block builder's, which is
+shared (`VEX/priv/guest_generic_bb_to_IR.c`), and the AArch64 lane runs the
+probe, the gate and the 24 drivers under the same two settings.
+
+### What Valgrind can translate on AArch64 (2026-12-06)
+
+CI on `f2275a3` failed the clang step of `secret-operand-check-arm64` (job
+145903748599) on `ml-dsa-sign` and `api-surface`, with no finding: the
+operand tool passed both drivers, sent one branch-only site of each to
+Memcheck as it had on `2748418`, and Memcheck stopped while translating
+`ama_dilithium_invntt_neon`:
+
+    vex: priv/host_arm64_defs.c:2829 (genSpill_ARM64): Assertion `offsetB < 4096' failed.
+
+The gate reported INCONCLUSIVE, which fails the lane, as it must. Valgrind's
+AArch64 back end addresses a spilled vector register with an immediate of 12
+bits, and the spill area begins 2,784 bytes from the guest state pointer
+(after the registers and the two shadow copies of them, 928 bytes each), so
+one superblock can hold 82 sixteen-byte vector spills. Memcheck with origin
+tracking keeps a shadow value and an origin for every temporary, and for the
+densest block clang 18.1 makes of the rewritten inverse transform that was
+more than 82. That transform was rewritten in that commit; gcc's code for
+it needs fewer.
+
+The limit is per superblock, so the remedy is a shorter one: both Valgrind
+runs of the gate pass `--vex-guest-max-insns=12` on AArch64
+(`_VALGRIND_AARCH64_GUEST_MAX_INSNS`, `tools/check_ghash_constant_time.py`).
+It changes how the program is cut into blocks and nothing about what it
+computes, and the section above is the measurement that the reports do not
+move with it. If the back end stops again the gate names that assertion in
+its output, so that it is not read as a driver's crash.
+
+The figure was chosen by measurement, without an AArch64 host. Valgrind
+ships its translator as a library for every guest, so an x86-64 process can
+translate AArch64 code for an AArch64 host and stop before running it. A
+harness did that for every instruction of four builds of the whole library
+as a block start, under Memcheck's own instrumentation pass built from the
+distribution's source package (`MC_(instrument)`, origin tracking on), and
+recorded the highest vector spill slot each needed. A superset of the real
+starts, since a real run begins blocks only where control arrives.
+
+| Build | 50 (default) | 16 | 12 |
+|---|---|---|---|
+| clang 18.1.3 | aborts (eight starts in `ama_dilithium_invntt_neon`) | 42 | 37 |
+| clang 18.1.3, `AMA_CT_ADVERSARIAL_CODEGEN` | 79 | 49 | 38 |
+| gcc 13.3, LTO | 58 | 35 | 28 |
+| gcc 15.2 | 48 | 41 | 35 |
+
+Slots of the 82, Memcheck with `--track-origins=yes`. The operand tool,
+which keeps one shadow bit a temporary, needed 52 at the default on the
+first build and 23 at 12; it had not stopped, and is bounded with the same
+figure before a compiler makes a denser block. At 12 the densest block of
+any of the four needs under half of what there is.
+
+The harness agreed with the runner where the two can be compared: it aborts
+in the function the runner aborted in, and the block the runner named is
+one slot under the limit in it and over in the run, so it reads at least a
+slot low there. The margin at 12 is 44 slots. It is not in the tree: it links
+Valgrind's static archives and a copy of Memcheck's translation pass, and
+what it established is recorded here and held by the lane.
 
 ### Tiers analysed, and not
 

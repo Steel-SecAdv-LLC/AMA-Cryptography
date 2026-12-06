@@ -13,12 +13,12 @@
       "Core Crypto\n& NIST KATs": 1165,
       "Key Management\n& Rotation": 282,
       "Memory Security\n& Fuzzing": 367,
-      "Other": 4591,
+      "Other": 4612,
       "PQC Backends\n& Integration": 828,
       "Performance\n& Monitoring": 384
     },
     "n_files": 304,
-    "total_tests": 7617,
+    "total_tests": 7638,
     "uncategorised_files": [
       "test_3r_efficacy_calibration.py",
       "test_action_pin_checks.py",
