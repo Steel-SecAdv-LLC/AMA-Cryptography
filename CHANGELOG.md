@@ -29,6 +29,70 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The stack-clearing rule stated with its limit, wherever it is stated — 2026-12-06
+
+**Why.** Review of `9248218` (Copilot, on `wiki/Security-Model.md`) read the
+wiki's sentence "Every secret-handling C entry point clears the stack it
+used before it returns ... `tests/c/test_stack_scrub.c` holds every one of
+them to it" against that test, and it does not resolve (INVARIANT-53). Six
+exports handle a secret and are not wrapped: `ama_consttime_memcmp`,
+`_copy`, `_swap`, `_lookup`, `ama_secure_memzero` and
+`ama_aes_sbox_consttime`. Their rows hold them to storing nothing of their
+input in an optimised library and are not judged in an unoptimised one.
+`INVARIANTS.md` said so (INVARIANT-6, "One limit is stated where it is
+measured"); the wiki did not, and neither did the public header's account
+at `ama_secure_stack_wipe()`, which the review did not name.
+
+**Re-measured**, 2026-12-06, gcc 13.3.0, x86-64 Linux, the library
+configured `CMAKE_BUILD_TYPE=None` (no `-O`), `test_stack_scrub` with the
+unoptimised branch of `scrub_verdict` switched off in a scratch copy so
+that the six rows are judged: `ama_consttime_swap` left 1 input-dependent
+byte in its own frame, `ama_consttime_lookup` 3 and
+`ama_aes_sbox_consttime` 3; `ama_consttime_memcmp`, `_copy` and
+`ama_secure_memzero` left none, and every other verdict passed (135 `ok`
+lines, those three failed; the harness printed "library flags: not
+optimised"). That is the 2026-11-10 figure ("one to three") again, now by
+helper.
+
+**Changed.** `wiki/Security-Model.md` scopes the sentence to the entry
+points that make a call, names the six, and says what an unoptimised
+library does not have. `include/ama_cryptography.h` says the same at
+`ama_secure_stack_wipe()`. No code changed: the helpers are as they were,
+and the wheels are optimised builds (`-O3`, `/O2`; `setup.py`).
+
+**Not changed, and why.** The three bytes are not removed from an
+unoptimised library. A compiler that is not optimising homes every
+parameter in the function's own frame, the three helpers take their secret
+by value, and the S-box returns its result by value, which such a compiler
+loads from a local that is still in the frame when the function has
+returned. A wrapper would home the same argument one frame up, where no
+wipe below it reaches.
+
+**The gate.** Three documents state the rule: the invariant, the header
+and the wiki. `tests/test_stack_scrub_surface.py` now reads the leaf
+helpers from the harness (the exports whose every row names depth 0) and
+requires each of the three to name every one of them in a passage that says
+"unoptimised", in either spelling; `ama_consttime_*` names the four that
+share the prefix and no other. Mutation, 17 of 17 caught: the wiki and the
+header as they were, `INVARIANTS.md` without its sentence and without the
+S-box, a helper dropped from the wiki and from the header, a seventh
+depth-0 row in the harness (all three documents fail), and ten changes to
+the predicate (any passage accepted, no word boundary, list items and
+comment paragraphs run together, the prefix refused, the prefix naming
+everything, one spelling, case, depth, a best match that never improves).
+The pin is PIN for the two documents changed here and for the invariant.
+What it reads is a passage, not a sentence: the invariant's paragraph says
+"unoptimised" twice, and deleting that word from the limit's own sentence
+alone leaves the test green (the first form of that mutation, which
+survived).
+
+**Confirmed on the runner.** The three ML-DSA instruction counts recorded
+with `9248218` were the runner's compiler in a chroot and not yet the
+runner. Its A/B job on that commit (145994500627) measured all eighteen
+rows as recorded: `dilithium_keygen` 750,712, `dilithium_sign` 3,019,623,
+`dilithium_verify` 719,118. `benchmarks/instruction-baseline.json` and the
+three acknowledgements now say so.
+
 ### The AVX2 ML-DSA transforms rewritten: one product, every layer vector code, no staging array — 2026-12-06
 
 **Why.** The 2026-12-05 entry on the AArch64 kernels carried it unassigned:
@@ -108,7 +172,8 @@ method, and include the loop's own few instructions.
 `benchmarks/instruction-count-acknowledgements.json` and
 `benchmarks/instruction-baseline.json` carry the three operations; they are
 the runner's compiler and not yet the runner, and the A/B job on this
-commit is the confirmation.
+commit is the confirmation. (Confirmed: job 145994500627 on `9248218`
+measured all eighteen rows as recorded; the entry above.)
 
 Wall-clock, one host and not the canonical one: an Intel Xeon (family 6,
 model 173) KVM guest with 4 CPUs, gcc 13.3.0, Release with LTO (`-O3`),
