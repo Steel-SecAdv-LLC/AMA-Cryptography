@@ -379,7 +379,7 @@ The adaptive posture system connects the 3R runtime anomaly monitor to the crypt
 
 **Components:**
 - `PostureEvaluator`: Weighted scoring model consuming **four** signals — timing 0.45, pattern 0.25, resonance 0.15 and Lyapunov stability 0.15 (`PostureEvaluator` weights). Threat-level boundaries are 0.15 / 0.45 / 0.80 (`PostureEvaluator.DEFAULT_*_THRESHOLD`). The accumulated score is a decaying peak-hold (`max(score, acc × decay_rate)`, default 0.95); escalation requires `escalation_count` (3) consecutive evaluations, and de-escalation a hysteresis band.
-- `CryptoPostureController`: Orchestrates key rotation via `KeyRotationManager` and algorithm escalation over per-family ladders (`ALGORITHM_FAMILIES`: signature ED25519 < ML_DSA_65 < SPHINCS_256F < HYBRID_SIG; KEM KYBER_1024 < HYBRID_KEM). An escalation never crosses families, and an algorithm in no family is refused at construction (INVARIANT-35).
+- `CryptoPostureController`: Orchestrates key rotation via `KeyRotationManager` and algorithm escalation over per-family ladders (`ALGORITHM_FAMILIES`: signature ED25519 < ML_DSA_65 < SPHINCS_256F < HYBRID_SIG < HYBRID_SIG_PQ; KEM KYBER_1024 < HYBRID_KEM < HYBRID_KEM_P384). An escalation never crosses families, and an algorithm in no family is refused at construction (INVARIANT-35).
 
 ### Hybrid Key Combiner
 
@@ -790,7 +790,7 @@ AEAD nonce state (INVARIANT-22) and session state are per-process or per-file an
 | NIST ACVP Vectors | Official vector validation | 1,215 vectors, 12 algorithm functions (815 AFT + 400 SHA-3 MCT); self-attested, not CAVP | `nist_vectors/`; `acvp_validation.yml` fails if any of the 1,215 regresses (INVARIANT-18) |
 | Wycheproof | Adversarial vectors | 15 vendored corpora | `wycheproof_vectors/run_wycheproof.py` |
 
-**Total:** 7,608 Python test functions across 300 test files, plus the
+**Total:** 7,679 Python test functions across 304 test files, plus the
 ctest-registered C tests and the two `x25519_equiv_*.c` helper translation units under `tests/c/`,
 which have no `main` of their own and are linked into `test_x25519_field_equiv`
 (the set of C tests depends on `AMA_USE_NATIVE_PQC`, `AMA_AES_CONSTTIME`, the ISA

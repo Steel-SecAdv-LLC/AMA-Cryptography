@@ -114,6 +114,60 @@ ensures that an attacker must forge **both** signatures to break the scheme,
 preserving security during the transition period when the classical algorithm
 may become vulnerable to quantum cryptanalysis.
 
+### 2.3 Post-Quantum Composite Signature: ML-DSA-87 + SLH-DSA-SHA2-256f
+
+A second signature suite composes two post-quantum signature schemes and no
+classical one. It is not the transitional classical-plus-post-quantum pairing
+of section 2.2: it is for a deployment whose policy excludes 256-bit elliptic
+curves, and it is not a default.
+
+| Property | Value |
+|----------|-------|
+| **Lattice component** | ML-DSA-87 (FIPS 204), hedged signing |
+| **Hash-based component** | SLH-DSA-SHA2-256f (FIPS 205), hedged signing |
+| **Construction** | Concatenated dual signatures — both must verify for acceptance |
+| **Domain separation** | Both components sign under the FIPS context string `AMA-Cryptography/hybrid-sig-pq/v1/ML-DSA-87+SLH-DSA-SHA2-256f` |
+| **Security claim** | EUF-CMA if **either** component scheme is EUF-CMA secure; both components are NIST security category 5 |
+| **Combined public key size** | 2656 bytes (2592 B ML-DSA-87 + 64 B SLH-DSA-SHA2-256f) |
+| **Combined secret key size** | 5024 bytes (4896 B ML-DSA-87 + 128 B SLH-DSA-SHA2-256f) |
+| **Combined signature size** | 54483 bytes (4627 B ML-DSA-87 + 49856 B SLH-DSA-SHA2-256f) |
+| **Implementation** | `ama_cryptography/crypto_api.py` → `HybridPQSignatureProvider` |
+
+**What is and is not standardized.** Each component is implemented to its
+FIPS and signs with that standard's own context-string mechanism. The
+composition of the two is this project's: no NIST or IETF publication
+specifies this pairing or this encoding, the "either component" claim is the
+standard AND-combiner argument applied to it and not a proof for it, and it is
+self-attested (`docs/DESIGN_NOTES.md`, section 5.5, states the claim and where
+it stops). There is no C entry point for the pair.
+
+### 2.4 Hybrid KEM on P-384: ECDH P-384 + ML-KEM-1024
+
+A second hybrid KEM keeps the construction of section 2.1 and moves the
+classical component from X25519 to NIST P-384. It is not a default.
+
+| Property | Value |
+|----------|-------|
+| **Classical component** | ECDH on P-384 (NIST SP 800-56A rev. 3, ECC CDH; the shared value is the 48-byte x-coordinate) |
+| **PQC component** | ML-KEM-1024 (FIPS 203) |
+| **Combiner** | HKDF-SHA3-256 (RFC 5869 construction with SHA3-256), the combiner of section 2.1 |
+| **Ciphertext binding** | Yes — the salt carries both ciphertexts, each with its length |
+| **Public-key binding** | Yes — the info carries the label and both public keys, each with its length |
+| **Security claim** | IND-CCA2 if **either** component KEM is IND-CCA2 secure |
+| **Combined public key size** | 1664 bytes (96 B P-384 point `X \|\| Y` + 1568 B ML-KEM-1024) |
+| **Combined ciphertext size** | 1664 bytes (96 B P-384 ephemeral public key + 1568 B ML-KEM-1024) |
+| **Shared secret size** | 32 bytes |
+| **Domain separation label** | `ama-hybrid-kem-v2/P-384+ML-KEM-1024` |
+| **Implementation** | `ama_cryptography/crypto_api.py` → `HybridKEMP384Provider`, through `HybridCombiner` |
+
+**What this does and does not add.** P-384 does not survive a
+cryptographically relevant quantum computer any more than X25519 does, so
+against that adversary this suite rests on ML-KEM-1024 alone, as section
+2.1's does. It is not a second post-quantum assumption; it changes the
+classical hedge. The combiner is the project's own construction, as in
+section 2.1, and `docs/DESIGN_NOTES.md`, section 5.6, states the claim and
+where it stops.
+
 ---
 
 ## Section 3 — What Is NOT Claimed (CAVP Disclaimer)

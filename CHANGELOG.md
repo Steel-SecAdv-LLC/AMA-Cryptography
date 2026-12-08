@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-12-06 |
+| Last Updated | 2026-12-08 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,181 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### The whole-enum rule reads every named member, not what iterating the class yields — 2026-12-08
+
+**Why.** Review of `f012e69` (Copilot) asked whether the rule added earlier
+the same day accepts an incomplete `Flag` listing. It did. The rule took an
+enum's members by iterating the class, and since Python 3.11 iterating a
+`Flag` yields its single-bit members only. Measured on 3.13: a listing of a
+flag without its zero member, or without a named combination, reported
+nothing omitted. The package has such an enum, `AgentCapability`, whose
+`NONE = 0` no listing would have been asked for.
+
+**Changed** (`tools/check_doc_examples.py`). `_omitted_members` reads
+`__members__`, which is every name the class declares on every supported
+Python, and leaves out a name only when the member it reaches carries another
+name, which is what an alias is. No enum listing in the documentation changes
+verdict: none is of a flag.
+
+**Tests** (`tests/test_documentation_integrity_gates.py`, four cases in
+three tests): `AgentCapability` listed whole passes; without `NONE` or
+without `DELEGATE` it fails and the gate names the member; and the function
+itself over a flag with a zero and a combined member and an enum with an
+alias. PIN by mutation: with the iteration put back, the `NONE` case and the
+unit test fail (the `DELEGATE` case holds either way, so it is SMOKE for
+this change); with aliases asked for as well, the unit test fails.
+
+### Five passages a merge had carried back to their older text, restored; the three that were false cannot return — 2026-12-08
+
+**Why.** Review of `b2f5f01` (Copilot) read this branch's `AGENTS.md`,
+`README.md` and `ARCHITECTURE.md` against `main` and found sentences `main`
+had corrected with #434 standing here in their earlier form. It was right.
+The merge that brought #434's `f2275a3` into this branch (`81191f6`) resolved
+its conflicts in those three files by keeping this branch's side and
+regenerating the derived figures, every later merge inherited the result,
+and the pull request said the conflicts were "in derived documents only".
+That was wrong (section 6.6): the files also hold hand-written paragraphs,
+and five of them went back. Merging the branch would have undone the
+corrections on `main`.
+
+- `README.md`: the SVE2 paragraph said the `kyber_pointwise` dispatch slot
+  "is NULL on every tier". It is not: the AArch64 NEON wiring installs
+  `ama_kyber_poly_pointwise_neon` and the default SVE2 wiring keeps it
+  (`src/c/dispatch/ama_dispatch.c`). The NEON paragraph had lost what each
+  kernel covers and that the single-state Keccak kernel is opt-in.
+- `ARCHITECTURE.md`: "NEON on AArch64" for single-state Keccak. Every AArch64
+  host runs the portable permutation; the NEON kernel is installed by
+  `AMA_DISPATCH_ONLY=sha3-neon` only.
+- `AGENTS.md` section 11: the AArch64 benchmark-floor paragraph had lost the
+  two CPUs' names, the Neoverse-N2 measurements that show the floors stale
+  there too (`kyber_keygen` 53.1% above its floor) and the instruction-count
+  lane that holds the class since; the next paragraph had lost that lane's
+  AArch64 leg.
+
+**Changed.** The three files carry `main`'s text again. Checked over the
+whole diff against `main`, file by file, every line of `main` this branch
+removes: outside these five passages each is a change this pull request
+makes on purpose. Against `main` the three files now differ in this pull
+request's posture-ladder sentence and in regenerated counts, and in nothing
+else.
+
+**Gate.** A regenerated figure cannot come back through a merge; a
+hand-written sentence can. The three that were false or superseded are in
+`tools/check_crypto_construction_docs.py`'s retired-claim registry, which
+exists for wording that was corrected and must not reappear: `kyber_pointwise`
+... "NULL on every tier", `Keccak-f[1600]` ... "NEON on AArch64", and "has
+been observed to hold two kinds of CPU". Run on the three files as they
+stood at `b2f5f01`, the gate fails on each (three findings); on the tree it
+passes over 798 documents. Each entry has a negative control in
+`tests/test_documentation_integrity_gates.py`, PIN by mutation: with an
+entry's pattern removed its control fails (three of three). The other two
+passages were shorter, not false, and no pattern holds them.
+
+**Not changed.** No code. `tests/test_sve2_impl_macro_is_msvc_guarded.py`
+carries a comment on `main` describing the same slot as "NULL on every
+tier"; it is not in this pull request's diff and is left for the change that
+next touches that file.
+
+### A package's two dict fields read without running what the package supplies: seven shapes that raised out of the verifier — 2026-12-08
+
+**Why.** Review of `8b892cf` (Copilot) read the comment "a keypairs field
+that is not a mapping ... fails the layer" against `isinstance(keypairs,
+dict)` and asked for `collections.abc.Mapping`. The verifier holds both
+fields to `dict` on purpose: that is their declared type, everything the
+library builds or deserialises is one, and a foreign mapping can only be read
+by calling methods it supplies. `OrderedDict` is a `dict` and was accepted
+already (measured). So the wording was wrong and the check was not. Probing
+the boundary the wording had blurred found what it hid.
+
+**Found** (Medium: a documented contract not held; no invalid package was
+accepted). `verify_crypto_package` documents that a malformed package fails a
+layer rather than raising, and the 2026-12-03 entry says a package of the
+wrong shape now does. Of 44 shapes probed on `8b892cf` (two fields, eleven
+shapes, with and without the add-on layers), seven raised out of it:
+
+- `keypairs` of `None` or an `int`, on a package carrying a SPHINCS+ or KEM
+  add-on: `TypeError` from `"SPHINCS_256F" not in package.keypairs`. The
+  earlier wrong-shape test built its package without an add-on.
+- a `dict` subclass whose `get` raises, in either field, with or without
+  add-ons; and one whose `__contains__` raises, in `keypairs` with add-ons.
+
+**Changed** (`ama_cryptography/crypto_api.py`). Every read the verifier makes
+of the two fields (the signing keypair, the algorithm name, the two add-on
+keypairs and the two commitments) goes through `_package_entry`. A field
+that is not a `dict` by `issubclass(type(field), dict)` yields nothing, so an
+object whose `__class__` claims `dict` is not believed. A `dict` subclass is
+read from `dict`'s own storage, entry by entry, matching only an exact `str`
+key: no overridden method runs, and no key's `__eq__`, which `dict.get` would
+call for a key that shares the name's hash. The scan is linear in a field of
+a handful of entries that the signed transcript already walks. An add-on
+whose keypair entry is present but is not a `KeyPair` is reported by the
+"missing" branch instead of the "verification error" one; the verdict,
+`False`, is the same. The comment and the log line say `dict`.
+
+**Not changed, and why.** A mapping that is not a `dict` (`MappingProxyType`,
+`UserDict`) still fails Layer 3. The signed transcript still reads `keypairs`
+through `items()` and `metadata` through its own encoder; what those raise is
+caught there and fails Layer 3, which the probe also measured.
+
+**Tests** (`tests/test_package_algorithm_resolution.py`, 45 cases in five
+tests). All 44 probed shapes now return a verdict. Twelve mutations, twelve
+caught, so each test is PIN. Five of the reader: the gate through
+`isinstance`, the lookup through `dict.get` and through the field's own
+`get`, any equal key matching, and no gate. Seven of its call sites: each of
+the six reads put back as it was, and the metadata gate alone.
+
+**The depth of the nested-name test stays at 100,000**, which the same review
+asked to lower to `sys.getrecursionlimit() + 50`. Measured on CPython 3.13.18
+with the limit at 1,000: `ascii()` of a list 1,050 deep, and of one 5,000
+deep, returns; `RecursionError` first appears between 5,000 and 20,000, from
+the interpreter's C-level bound. With the old `ascii(name)[:80]` restored the
+test fails at 100,000 and passes at 1,050, where it would pin nothing. It
+runs in 0.02 s. The test's docstring now records this.
+
+### The two suites without a 256-bit curve documented where a reader looks; an enum listed as its class statement must be whole — 2026-12-08
+
+**Why.** `AlgorithmType.HYBRID_SIG_PQ` and `HYBRID_KEM_P384` (2026-12-03
+entry) were described in `docs/DESIGN_NOTES.md` sections 5.5 and 5.6 and
+nowhere a user of the API reads. `wiki/API-Reference.md` reproduced
+`class AlgorithmType` with seven members while the class has nine, and the
+doc-example gate passed it: `python-names` checked that every name a listing
+shows exists, not that the listing shows every name. A reader takes a
+listing written as the `class` statement for the whole enum (INVARIANT-53).
+
+- **`wiki/API-Reference.md`.** The `AlgorithmType` listing carries all nine
+  members; the provider table, the `sign` / `encapsulate` comments and the
+  introduction name the two suites and say neither is a default.
+- **`wiki/Hybrid-Cryptography.md`**, new section "Suites Without a 256-bit
+  Curve": what each suite is, its sizes, what it claims and where the claim
+  stops, and one executed example each (`python-run`). The examples assert
+  the sizes the page states (2,656 / 5,024 / 54,483 bytes; 1,664 / 4,880 /
+  1,664 / 32), that a signature with either half altered is refused, and that
+  a short ciphertext raises `ValueError`.
+- **`CSRC_STANDARDS.md`** sections 2.3 and 2.4: the standards each component
+  implements, and that the composition of each suite is this project's own,
+  self-attested, with no C entry point (INVARIANT-16).
+- **Line citations that had drifted.** Thirteen citations of the form
+  `crypto_api.py:203–212` in four wiki pages named lines the definitions had
+  left (`class AlgorithmType` is at line 292, cited as 203). Each now names
+  the class or constant; a name moves with the code and a line number does
+  not.
+- **`tools/check_doc_examples.py`.** In a `python-names` block, an `Enum`
+  reproduced under its `class` line must list every member; the gate names
+  the ones left out. A dataclass may still be listed in part, and a second
+  listing of the same enum in one block is judged on its own names. Run on
+  the tree before the wiki fix it fails on the two missing members; the five
+  other enum listings in the documentation were already whole.
+- **Tests** (`tests/test_documentation_integrity_gates.py`, six, one of them
+  over three members): all PIN by mutation, eight mutations, eight caught —
+  no member ever reported, no verdict at a class boundary, none at the end of
+  a block, names carried from one class to the next, every class held to the
+  rule, names never recorded, and each of the two members removed from the
+  wiki listing again.
+
+**Not changed.** No library code, no C, no test of the suites themselves.
+`IMPLEMENTATION_GUIDE.md` lists `CryptoPackage` in part; it is a dataclass,
+which the rule leaves alone, and that page is outside this change.
 
 ### The stack-clearing rule stated with its limit, wherever it is stated — 2026-12-06
 
@@ -2828,7 +3003,9 @@ and were not discovered at all, since the pattern asked for a name ending in
 `generate_sphincs_keypair` degraded to a `(secret, public)` tuple each left
 it at 13 passed.  Nothing is classified by name now.  Discovery reads the
 package's syntax tree for every public function and method with `keypair`
-in its name (29, in three modules); each has a row, held to the tree in
+in its name (29, in three modules; 31 on the branch that adds the two
+P-384 and post-quantum composite providers, which the gate reported as
+uncovered the moment it was merged there); each has a row, held to the tree in
 both directions, and each row is executed: the half offered as public must
 work as the public key of the other (re-derivation, a signature that
 verifies, an encapsulation that decapsulates) and must not with the two
@@ -3025,6 +3202,128 @@ helper.
 still skip on AArch64 (the compiler there emits neither the cold partition
 nor the tail call they plant), so the scan runs there without them.
 
+### The two new suites enter the claim boundaries; a malformed package fails a layer — 2026-12-04
+
+The suites of the entry below, held to what the constant-time branch
+(#434, merged into this one) requires of every composed construction, and
+the findings of a review of this branch reproduced before they were touched.
+
+**Added: claim boundaries for `HYBRID_SIG_PQ` and `HYBRID_KEM_P384`.**
+`docs/DESIGN_NOTES.md` section 5 is the single statement of what each
+composed construction claims and where the claim stops; it had no entry for
+either suite.  Sections 5.5 and 5.6 give the construction as the code builds
+it, the claim, and its limits: the composite signature is an AND-combiner
+argument applied, not proven; the P-384 hybrid is not a second post-quantum
+assumption; neither is used by `secure_channel.py`.  Section 5.3 states the
+longer ladders and says in terms that a rung is a policy ordering
+(`HYBRID_SIG` sits above the category-5 `SPHINCS_256F`).
+`tests/test_composition_claim_boundaries.py` pins the domain string, the
+label, the two-context sign and verify and the ladders to the code.  The
+timing statements are true as of the same merge: the `ml-dsa-sign` and
+`nistp-ecdsa` taint drivers now run ML-DSA-87's hedged signer and P-384 ECDH.
+
+**Fixed: `verify_crypto_package` raised on a package of the wrong shape.**
+It documents that a malformed package fails a layer rather than raising.
+A `metadata` that is not a mapping raised `AttributeError`; a `keypairs`
+that is not one, an entry that is not a `KeyPair`, or (with a trust anchor
+supplied) a public key that is not bytes raised `TypeError` or
+`AttributeError`.  Each now fails Layer 3, logged.  PIN: removing either
+shape check fails `tests/test_package_algorithm_resolution.py`.
+
+**Fixed: a package could name an algorithm that does not sign.**  The
+resolver returned any `AlgorithmType` member, so `KYBER_1024` or
+`AES_256_GCM` went on to the trust-anchor comparison and failed later for a
+reason the log misdescribed.  Only the five members that sign resolve now,
+and a test holds that set equal to the posture controller's signature
+ladder.  PIN.
+
+**Measurement gap closed: the two new providers were outside the
+INVARIANT-7 enforcement test.**  All six entry points are now in it (PIN:
+removing `_enforce_invariant7()` from either provider fails three cases).
+
+**Corrected: two statements in `THREAT_MODEL.md`.**  `HYBRID_SIG_PQ` was
+called hash-based; one of its two components is.  The T1.10 row did not say
+that choosing the P-384 and composite suites does not reach
+`secure_channel.py`.
+
+**Not changed, for the maintainer.**  A package with no
+`signature_algorithm` field is still verified as `HYBRID_SIG`, the
+documented reading of a package that predates the field; and the signature
+ladder still places `HYBRID_SIG` above `SPHINCS_256F`.  Both are policy, and
+section 5.3 now says what the second does not mean.
+
+### Two suites without a 256-bit curve; package algorithm resolved exactly — 2026-12-03
+
+- **Added `AlgorithmType.HYBRID_SIG_PQ`** (`HybridPQSignatureProvider`):
+  ML-DSA-87 and SLH-DSA-SHA2-256f, both required to verify, each signed under
+  `HYBRID_SIG_PQ_DOMAIN` as its FIPS 204 / FIPS 205 context. ML-DSA signs
+  hedged. Public key 2,656 bytes, secret key 5,024, signature 54,483. Usable
+  as a package's `signature_algorithm`. Top rung of the posture controller's
+  signature ladder.
+- **Added `AlgorithmType.HYBRID_KEM_P384`** (`HybridKEMP384Provider`): ECDH
+  P-384 and ML-KEM-1024 through the INVARIANT-19 combiner unchanged, under its
+  own label `HYBRID_KEM_P384_LABEL`. Every length is checked. Top rung of the
+  KEM ladder. A fixed-input transcript vector and a transcript recomputed from
+  the component secrets pin the construction
+  (`tests/test_hybrid_kem_p384.py`). `decapsulate` takes a `bytes` or a
+  `bytearray` secret key; a `bytearray` is lent to both component calls as
+  writable views, never copied. Two tests pin that, both by mutation: as
+  first written, a `bytes` key raised `TypeError` (Copilot review of #441).
+  A failed decapsulation ends the loan as well: the public halves are copied
+  out through a view released first, and the secret parts go through
+  `_Borrowed`, so a caller holding the exception can still `clear()` its key.
+  As first written that raised `BufferError`; a third test pins it by two
+  independent mutations (second Copilot review of #441).
+- **Defaults unchanged.** `HYBRID_SIG` and `HYBRID_KEM` remain the defaults
+  and their formats did not move. Both new members are appended to
+  `AlgorithmType`. Neither new suite has a C context-API (`ama_sign` /
+  `AMA_ALG_*`) counterpart.
+- **Not added, and why.** A post-quantum KEM on an assumption other than
+  module lattices: none has a published NIST or IETF standard, which
+  INVARIANT-1 requires. No three-component combiner was added either; without
+  such a KEM it would have no caller, and INVARIANT-19 keeps unreviewed
+  combiners out of the production path. `THREAT_MODEL.md` T1.9 records the
+  residual risk.
+- **Fixed: `verify_crypto_package` resolved an unknown algorithm name to
+  `HYBRID_SIG`** (INVARIANT-35) and raised `TypeError` for an unhashable one.
+  Measured before the change: `key_pinned` True for a package naming
+  `"NOT_AN_ALGORITHM"`, and an exception for a list. Both now fail Layer 3
+  with `key_pinned` False (`tests/test_package_algorithm_resolution.py`).
+  The refusal's own log line had the second defect again: it formatted the
+  whole name before cutting it to 80 characters, so a list nested past the
+  recursion limit raised `RecursionError` out of the verifier (measured;
+  third Copilot review of #441). `_describe_package_name` cuts a string
+  before escaping it and describes anything else by its type, never its
+  contents. Four tests, pinned by three mutations. Neither the lookup nor
+  the refusal now runs code the name supplies: a `str` subclass is read by
+  its characters as an exact `str` (`_package_name_text`). Measured before:
+  an unhashable or unsliceable subclass raised, as did an object whose
+  `__class__` claims `str` and a value whose type refuses its name, and a
+  subclass that hashed and compared as `HYBRID_SIG` resolved to it while
+  spelling something else (INVARIANT-35; fourth Copilot review). Six more
+  cases, pinned by five mutations.
+- **Fixed: `verify_mathematical_foundations` checked sigma against 0.9**, not
+  the 0.96 the framework enforces (`tests/test_sigma_self_check_threshold.py`).
+- **Documentation corrected (section 6.6).** The pillars document's layered
+  "proof", which multiplied per-layer bounds into a single system figure, is
+  replaced and its wording added to the construction-docs gate's retired
+  claims. `THREAT_MODEL.md` gains T1.9 and T1.10 and no longer names an
+  unimplemented hash as the SHA3-256 fallback. `hybrid_combiner`'s docstring no
+  longer refers to a key-derivation construction that does not exist, and
+  states what the classical half of a hybrid does and does not hedge. Posture
+  ladders and three stale `file:line` citations are brought up to date. The
+  wiki's API reference and hybrid guide do not yet describe the two new
+  suites.
+- **Inventory instrument widened.** `tools/measure_secret_holders.py` did not
+  treat an ECDH result as a secret; it does now, and
+  `docs/SECRET_HOLDER_INVENTORY.md` gains the two P-384 shared-secret
+  bindings, both zeroed in a `finally`.
+- **Mutation results (section 6.4).** Seventeen mutations of the new and
+  changed guards were run; each was killed by at least one test. Two
+  redundancies were measured: with `HybridPQSignatureProvider.verify`'s
+  length guard removed, the wrong-length *signature* cases still return False
+  (the component verifiers reject them), so those two tests are SMOKE and the
+  wrong-length public-key tests are the PIN.
 ### Hybrid KEM decapsulation accepts the `bytes` key its signature promises — 2026-12-03
 
 **Fixed.**  `HybridKEMProvider.decapsulate`, and so

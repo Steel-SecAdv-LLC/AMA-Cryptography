@@ -384,6 +384,12 @@ CASES: dict[str, Union[tuple[Call, ...], Abstract]] = {
     "crypto_api.HybridKEMProvider.generate_keypair": _provider_calls(
         api.HybridKEMProvider, _encapsulates
     ),
+    "crypto_api.HybridKEMP384Provider.generate_keypair": _provider_calls(
+        api.HybridKEMP384Provider, _encapsulates
+    ),
+    "crypto_api.HybridPQSignatureProvider.generate_keypair": _provider_calls(
+        api.HybridPQSignatureProvider, _signs
+    ),
     "crypto_api.AmaCryptography.generate_keypair": (
         *_provider_calls(
             partial(api.AmaCryptography, api.AlgorithmType.ED25519), _signs, "signature"

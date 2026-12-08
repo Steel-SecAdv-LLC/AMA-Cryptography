@@ -844,6 +844,49 @@ RETIRED_CLAIMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "140-3 security level is a different scale, and grades a module, not an "
         "algorithm.",
     ),
+    (
+        # The layered "proof" AMA_CRYPTOGRAPHY_ETHICAL_PILLARS.md carried until
+        # 2026-12: a product of per-layer failure bounds, in each notation it
+        # could be retyped in (``2^-512``, ``2**-512``, ``2^{-512}``, the
+        # superscript form, and the product it was derived from).
+        re.compile(
+            "\\b2\\s*(?:\\^|\\*\\*)\\s*\\{?\\s*[-\u2212]\\s*512(?![0-9])"
+            "|\\b2\u207b\u2075\u00b9\u00b2"
+            "|\\(\\s*2\\s*(?:\\^|\\*\\*)?\\s*\\{?\\s*[-\u2212\u207b]\\s*"
+            "(?:128|\u00b9\u00b2\u2078)\\s*\\}?\\s*\\)\\s*(?:\\^|\\*\\*)?\\s*(?:4|\u2074)"
+            "|\u220f\\s*P\\s*\\(\\s*fail"
+        ),
+        "defense layers are not independent trials and their failure bounds do "
+        "not multiply. A package's origin rests on its signature layer alone, "
+        "and only when the verifier pins the key (verify_crypto_package: "
+        "key_pinned); Layers 1, 2 and 4 are checked against material the "
+        "package itself carries. The work to forge a package is bounded below "
+        "by its strongest unavoidable layer, not by a product over layers.",
+    ),
+    # Corrected on main with #434 and carried back into three documents by a
+    # merge that kept the older side of a conflict (review of #441, 2026-12-08).
+    # A regenerated figure cannot come back that way; a hand-written sentence
+    # can, and these three did.
+    (
+        re.compile(r"kyber_pointwise[^.\n]{0,80}\bNULL on every tier\b", re.IGNORECASE),
+        "the kyber_pointwise slot is not NULL on every tier: the AArch64 NEON "
+        "wiring installs ama_kyber_poly_pointwise_neon and the default SVE2 "
+        "wiring keeps it (src/c/dispatch/ama_dispatch.c). The x86-64 tiers and "
+        "the kyber-sve2 pin are the ones that leave it NULL.",
+    ),
+    (
+        re.compile(r"Keccak-f\[1600\][^\n]{0,160}\bNEON on AArch64\b", re.IGNORECASE),
+        "single-state Keccak runs the portable permutation on every AArch64 "
+        "host. The NEON kernel is installed by AMA_DISPATCH_ONLY=sha3-neon and "
+        "not by default (tests/c/test_dispatch_keccak_default.c).",
+    ),
+    (
+        re.compile(r"\bhas been observed to hold two kinds of CPU\b", re.IGNORECASE),
+        "the two CPUs behind the hosted ubuntu-24.04-arm label are identified "
+        "(Neoverse-N2 and Neoverse-V3) and the wall-clock floors are stale on "
+        "both, not only on the second; AGENTS.md section 11 carries the "
+        "measurements and what holds the class since.",
+    ),
 )
 
 #: A power of two in each notation the tree has published a work factor in:

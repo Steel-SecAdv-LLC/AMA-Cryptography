@@ -383,8 +383,9 @@ against a quantum adversary it contributes nothing.
 **Construction.** `adaptive_posture.CryptoPostureController` maps evaluated
 monitor signals to `PostureAction`s.  Escalation moves the current algorithm
 to the next rung of its family's ladder (`ALGORITHM_FAMILIES`): signatures
-`ED25519 (0) < ML_DSA_65 (1) < SPHINCS_256F (2) < HYBRID_SIG (3)`, KEMs
-`KYBER_1024 (0) < HYBRID_KEM (1)`.
+`ED25519 (0) < ML_DSA_65 (1) < SPHINCS_256F (2) < HYBRID_SIG (3) <
+HYBRID_SIG_PQ (4)`, KEMs `KYBER_1024 (0) < HYBRID_KEM (1) <
+HYBRID_KEM_P384 (2)`.
 
 **Claimed.** No automatic action selects a lower rung than the highest
 reached; moving down requires `acknowledge_downgrade(reason)`, which is
@@ -401,7 +402,12 @@ the cryptographic parameters below the configured baseline.
 - A "switch" changes the controller's selection and calls
   `on_algorithm_switch`; what is actually used is the application's wiring of
   that callback.
-- The ladders are policy orderings, not security reductions.
+- The ladders are policy orderings, not security reductions.  One rung is
+  not stronger than the one below it against every adversary: `HYBRID_SIG`
+  (Ed25519 + ML-DSA-65, category 3 against a quantum adversary) sits above
+  `SPHINCS_256F` (hash-based, category 5), and `HYBRID_KEM_P384` rests on
+  ML-KEM-1024 against a quantum adversary exactly as `HYBRID_KEM` does
+  (§5.6).
 - Rotation does not undo a compromise: data protected under a leaked key
   stays exposed.
 - Confirmation mode is a veto window: an unanswered action executes when the
@@ -433,6 +439,92 @@ definition, and ML-DSA-65's category 3: **category 2**.
   holds the package, Layers 2 and 4 add no forgery resistance beyond
   Layer 1; their value is against a party who does not.
 - The RFC 3161 timestamp is outside the claim (INVARIANT-37).
+- The figures above are for the default primary signature.  A package signed
+  under another `signature_algorithm` carries that algorithm's claim in place
+  of §5.1's, and the SHA3-256 collision bound is unchanged by it.
+
+### 5.5 Post-quantum composite signature (ML-DSA-87 + SLH-DSA-SHA2-256f), format v1
+
+Added 2026-12-04, with the suite.
+
+**Construction.** `crypto_api.HybridPQSignatureProvider`
+(`AlgorithmType.HYBRID_SIG_PQ`); there is no C entry point for the pair.
+With `D = "AMA-Cryptography/hybrid-sig-pq/v1/ML-DSA-87+SLH-DSA-SHA2-256f"`
+(`HYBRID_SIG_PQ_DOMAIN`):
+
+```
+sig = ML-DSA-87.Sign(sk_ml, M, ctx = D)             hedged, FIPS 204   (4627 bytes)
+   || SLH-DSA-SHA2-256f.Sign(sk_slh, M, ctx = D)    hedged, FIPS 205  (49856 bytes)
+verify = ML-DSA-87.Verify(..., ctx = D) AND SLH-DSA-SHA2-256f.Verify(..., ctx = D)
+```
+
+Both verifications run before the verdicts are combined.
+
+**Claimed.** Existential unforgeability under chosen-message attack holds if
+*either* component is EUF-CMA: a forgery must forge ML-DSA-87 and SLH-DSA
+under context `D`.  The two rest on unrelated assumptions (module lattices;
+the hash function alone) and both are NIST category 5, so the claim holds
+against a quantum adversary through either.  No elliptic curve is involved.
+Because both halves carry `D` as their FIPS context string, neither half
+verifies as a standalone signature under any other context, and a standalone
+signature cannot be spliced in.
+
+**Stops at.**
+- The "either component" argument is the standard AND-combiner argument,
+  applied to this encoding, not proven for it.
+- Strong unforgeability of the pair is not claimed, and both signers are
+  hedged, so a signature is not reproducible from its inputs.
+- A component key that is also used standalone with the context `D` produces
+  a valid half; key reuse of that kind is outside the claim.
+- In a composed package (§5.4) the SHA3-256 collision bound, category 2,
+  still sets the level: the signature's category 5 does not raise it.
+- Timing: neither signer runs in fixed time.  ML-DSA-87 is INVARIANT-12's
+  carve-out, held by the `ml-dsa-sign` taint gate, which runs ML-DSA-87's
+  hedged signer; SLH-DSA-SHA2-256f is held by the `slhdsa-sign` taint gate.
+  The Python orchestration that splits the keys and joins the signatures
+  takes no secret-dependent branch and is not itself measured.
+
+### 5.6 Hybrid KEM on P-384 (ECDH P-384 + ML-KEM-1024)
+
+Added 2026-12-04, with the suite.
+
+**Construction.** `crypto_api.HybridKEMP384Provider`
+(`AlgorithmType.HYBRID_KEM_P384`) calls the same
+`hybrid_combiner.HybridCombiner.combine` as §5.2, under its own label.  With
+`c1` the ephemeral P-384 public key (`X || Y`, 96 bytes),
+`k1 = ECDH(eph_sk, pk1)` (SP 800-56A ECC CDH, the 48-byte x-coordinate) and
+`(c2, k2) = ML-KEM-1024.Encaps(pk2)`:
+
+```
+K = HKDF-SHA3-256(salt = I32(|c1|) || c1 || I32(|c2|) || c2,
+                  ikm  = k1 || k2,
+                  info = "ama-hybrid-kem-v2/P-384+ML-KEM-1024" || 0x02
+                         || I32(|pk1|) || pk1 || I32(|pk2|) || pk2,
+                  L    = 32)
+```
+
+**Claimed.** What §5.2 claims, under the same dual-PRF assumption, with the
+classical component on P-384 instead of X25519: the combined KEM is IND-CCA2
+if at least one component is.  The label differs from §5.2's, so a secret
+derived under one suite is not a secret of the other.
+
+**Stops at.**
+- Every limit of §5.2 that is the combiner's applies here unchanged: the
+  placement of the ciphertexts, the bare concatenation of `ikm` (unambiguous
+  here because the components emit exactly 48 and 32 bytes), and the
+  unmeasured Python orchestration.
+- It is not a second post-quantum assumption.  P-384 does not survive a
+  cryptographically relevant quantum computer any more than X25519 does;
+  against that adversary the suite rests on ML-KEM-1024 alone, as §5.2's
+  does.  What it changes is the classical hedge, for a deployment whose
+  policy excludes 256-bit curves.
+- The P-384 half refuses an invalid or off-curve peer point with an error,
+  which is observable; implicit rejection is the ML-KEM half's alone.
+- Timing: ECDH on P-384 is held by the `nistp-ecdsa` taint gate, which runs
+  ECDH on all three curves under a tainted key; ML-KEM decapsulation
+  (`kyber-decaps`) and HKDF (`hkdf`) are measured as in §5.2.
+- `secure_channel.py` does not use this suite or §5.5's: the channel is
+  written against X25519 and Ed25519 hybrids.
 
 ---
 

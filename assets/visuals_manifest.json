@@ -10,15 +10,15 @@
   },
   "test_coverage": {
     "counts": {
-      "Core Crypto\n& NIST KATs": 1165,
+      "Core Crypto\n& NIST KATs": 1174,
       "Key Management\n& Rotation": 282,
       "Memory Security\n& Fuzzing": 367,
-      "Other": 4585,
+      "Other": 4644,
       "PQC Backends\n& Integration": 828,
-      "Performance\n& Monitoring": 381
+      "Performance\n& Monitoring": 384
     },
-    "n_files": 300,
-    "total_tests": 7608,
+    "n_files": 304,
+    "total_tests": 7679,
     "uncategorised_files": [
       "test_3r_efficacy_calibration.py",
       "test_action_pin_checks.py",
@@ -101,6 +101,8 @@
       "test_hd_known_answers.py",
       "test_headers.py",
       "test_hybrid_c_interop.py",
+      "test_hybrid_kem_p384.py",
+      "test_hybrid_pq_signature.py",
       "test_hybrid_signature_domain_separation.py",
       "test_instruction_count_gate.py",
       "test_interop_oracle_register.py",
@@ -132,6 +134,7 @@
       "test_nistp_curves.py",
       "test_no_libc_string_calls.py",
       "test_owner_only_access.py",
+      "test_package_algorithm_resolution.py",
       "test_pkgconfig_install_dirs.py",
       "test_post_failclosed.py",
       "test_post_kat_wipe.py",
@@ -181,6 +184,7 @@
       "test_semgrep_severity_gate.py",
       "test_setup_signer_contract.py",
       "test_sha2_pbkdf2_native.py",
+      "test_sigma_self_check_threshold.py",
       "test_signing_keypair_normalization.py",
       "test_signing_path_secrets.py",
       "test_slhdsa_context_separation.py",

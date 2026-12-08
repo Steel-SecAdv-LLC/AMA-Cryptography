@@ -47,7 +47,7 @@ assert status.value == "AVAILABLE"
 # Top-level keys: status, <algo>_available, <algo>_backend, algorithms,
 # SHA3-256, HMAC-SHA3-256 (+ legacy flat 'backend'/'algorithm' aliases).
 info = get_pqc_backend_info()
-print(info["status"])                 # "AVAILABLE" / "UNAVAILABLE"  (PQCStatus.value, uppercase — see pqc_backends.py:76-77)
+print(info["status"])                 # "AVAILABLE" / "UNAVAILABLE"  (PQCStatus.value, uppercase — see class PQCStatus in pqc_backends.py)
 print(info["dilithium_available"], info["dilithium_backend"])  # True, "native"
 print(info["kyber_available"],     info["kyber_backend"])      # True, "native"
 print(info["sphincs_available"],   info["sphincs_backend"])    # True, "native"
