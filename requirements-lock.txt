@@ -78,5 +78,5 @@ rich==15.0.0
 sortedcontainers==2.4.0
 stevedore==5.8.0
 types-PyYAML==6.0.12.20261122
-types-setuptools==84.2.0.20261122
+types-setuptools==84.2.0.20261204
 typing_extensions==4.16.0

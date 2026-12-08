@@ -33,7 +33,7 @@ types-PyYAML>=6.0.12.20261122,<6.1
 # It was added to pyproject's [dev] extra and to requirements-lock.txt and NOT
 # here, so this file — which README.md presents as the equivalent alternative
 # to `pip install -e ".[dev]"` — still could not run `make lint`.
-types-setuptools>=84.2.0.20261122,<84.3
+types-setuptools>=84.2.0.20261204,<84.3
 
 # Security Scanning
 bandit>=1.9.4,<1.10
