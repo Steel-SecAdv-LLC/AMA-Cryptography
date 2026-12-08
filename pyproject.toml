@@ -33,7 +33,7 @@
 requires = [
     "setuptools>=84.2.1",
     "wheel>=0.48.0",
-    "cmake>=4.4.5",
+    "cmake>=4.5.1",
     "Cython>=3.3.2",
     "numpy>=1.24.0",
 ]
@@ -135,7 +135,7 @@ legacy = [
     # a CVE followed the next major (this package is test/benchmark-only;
     # INVARIANT-1 keeps it off the production path, and CI already resolves
     # the newest release through this range).
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 hsm = [
     # PKCS#11 support for hardware security modules.
@@ -159,12 +159,12 @@ hsm = [
     # compatibility alias that made that compile, so install with the
     # alias restored at the compiler command line, exactly as CI does
     # (see .github/workflows/ci.yml):
-    #   CPPFLAGS="-DPyInt_FromLong=PyLong_FromLong" pip install "PyKCS11>=1.5.18,!=1.5.19"
+    #   CPPFLAGS="-DPyInt_FromLong=PyLong_FromLong" pip install "PyKCS11!=1.5.19,>=1.5.21"
     # (MSVC: set CL=-DPyInt_FromLong=PyLong_FromLong instead.)
     # From 1.5.19 the sdist self-provisions SWIG >= 4.5 through its build
     # requirements and compiles without the alias.
-    "PyKCS11>=1.5.18,!=1.5.19; sys_platform == 'win32'",
-    "PyKCS11>=1.5.18; sys_platform != 'win32'",
+    "PyKCS11!=1.5.19,>=1.5.21; sys_platform == 'win32'",
+    "PyKCS11>=1.5.21; sys_platform != 'win32'",
 ]
 benchmark = [
     # Peer cryptographic libraries for benchmarks/comparative_benchmark.py.
@@ -178,7 +178,7 @@ benchmark = [
     "pynacl>=1.6.2",
     # Same 50.0.0 floor as [legacy] above, for the same advisories.
     # Mirrors benchmarks/requirements-bench.txt.
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 examples = [
     # Third-party packages the shipped examples under examples/python/ import
@@ -240,7 +240,7 @@ dev = [
     # no silent-Any outcome to have: reaching it would need an
     # `ignore_missing_imports` override for setuptools, and the override list
     # below does not contain one.)
-    "types-setuptools>=84.2.0.20261122,<84.3",
+    "types-setuptools>=84.2.0.20261204,<84.3",
     # PyYAML is imported directly by thirteen modules under tests/ and tools/
     # (the workflow, gate-coverage, secret-scan and severity-gate checkers all
     # parse YAML structurally rather than by regex).  It arrived only as a
