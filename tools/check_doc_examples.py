@@ -657,10 +657,20 @@ def _omitted_members(owner: object, listed: set[str]) -> list[str]:
     Empty for anything that is not an enum: a dataclass or a constant table
     may be shown in part.  An alias is not a member of its own, so it is
     never asked for.
+
+    The members are read from ``__members__``, not by iterating the class:
+    since Python 3.11 iterating a ``Flag`` yields its single-bit members only,
+    so a listing of ``AgentCapability`` without ``NONE = 0``, or of a flag
+    without a named combination, passed (review of f012e69).  A name is an
+    alias when the member it reaches carries another name.
     """
     if not (isinstance(owner, type) and issubclass(owner, enum.Enum)):
         return []
-    return [member.name for member in owner if member.name not in listed]
+    return [
+        name
+        for name, member in owner.__members__.items()
+        if member.name == name and name not in listed
+    ]
 
 
 def check_python_names(block: Block, report: Report) -> None:

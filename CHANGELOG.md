@@ -29,6 +29,30 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### The whole-enum rule reads every named member, not what iterating the class yields — 2026-12-08
+
+**Why.** Review of `f012e69` (Copilot) asked whether the rule added earlier
+the same day accepts an incomplete `Flag` listing. It did. The rule took an
+enum's members by iterating the class, and since Python 3.11 iterating a
+`Flag` yields its single-bit members only. Measured on 3.13: a listing of a
+flag without its zero member, or without a named combination, reported
+nothing omitted. The package has such an enum, `AgentCapability`, whose
+`NONE = 0` no listing would have been asked for.
+
+**Changed** (`tools/check_doc_examples.py`). `_omitted_members` reads
+`__members__`, which is every name the class declares on every supported
+Python, and leaves out a name only when the member it reaches carries another
+name, which is what an alias is. No enum listing in the documentation changes
+verdict: none is of a flag.
+
+**Tests** (`tests/test_documentation_integrity_gates.py`, four cases in
+three tests): `AgentCapability` listed whole passes; without `NONE` or
+without `DELEGATE` it fails and the gate names the member; and the function
+itself over a flag with a zero and a combined member and an enum with an
+alias. PIN by mutation: with the iteration put back, the `NONE` case and the
+unit test fail (the `DELEGATE` case holds either way, so it is SMOKE for
+this change); with aliases asked for as well, the unit test fails.
+
 ### Five passages a merge had carried back to their older text, restored; the three that were false cannot return — 2026-12-08
 
 **Why.** Review of `b2f5f01` (Copilot) read this branch's `AGENTS.md`,

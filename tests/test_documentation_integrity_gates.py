@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import enum
 import importlib.util
 import inspect
 import io
@@ -558,6 +559,60 @@ class TestDocExamples:
         completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
         assert completed.returncode == 1
         assert completed.stderr.count("omits CYTHON:") == 1
+
+    _WHOLE_FLAG = (
+        "<!-- example: python-names module=ama_cryptography.agent_binding -->\n"
+        "```python\n"
+        "class AgentCapability(IntFlag):\n"
+        "    NONE           = 0x00\n"
+        "    DATA_SIGN      = 0x01\n"
+        "    KEY_EXCHANGE   = 0x02\n"
+        "    PERSISTENCE    = 0x04\n"
+        "    SELF_REPLICATE = 0x08\n"
+        "    DELEGATE       = 0x10\n"
+        "```\n"
+    )
+
+    def test_a_flag_listed_whole_passes(self, doc_fixture: Path) -> None:
+        doc_fixture.write_text(self._WHOLE_FLAG, encoding="utf-8")
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 0, completed.stderr
+
+    @pytest.mark.parametrize("dropped", ["NONE", "DELEGATE"])
+    def test_a_flag_listed_short_of_a_member_fails(self, doc_fixture: Path, dropped: str) -> None:
+        """The zero member is a member.  Iterating a ``Flag`` leaves it out
+        (Python 3.11 and later), which is how a listing without it passed."""
+        lines = [
+            line
+            for line in self._WHOLE_FLAG.splitlines(keepends=True)
+            if not line.strip().startswith(dropped + " ")
+        ]
+        assert len(lines) == len(self._WHOLE_FLAG.splitlines()) - 1
+        doc_fixture.write_text("".join(lines), encoding="utf-8")
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 1
+        assert f"omits {dropped}:" in completed.stderr
+
+    def test_the_members_asked_for_are_every_name_but_an_alias(self) -> None:
+        """Zero and combined flags are asked for; a second name for one member is not."""
+        gate = _load(DOC_EXAMPLES)
+
+        class Access(enum.Flag):
+            NONE = 0
+            READ = 1
+            WRITE = 2
+            BOTH = 3
+
+        class Colour(enum.Enum):
+            RED = 1
+            CRIMSON = 1
+            BLUE = 2
+
+        assert gate._omitted_members(Access, {"READ", "WRITE"}) == ["NONE", "BOTH"]
+        assert gate._omitted_members(Access, {"NONE", "READ", "WRITE", "BOTH"}) == []
+        assert gate._omitted_members(Colour, {"RED", "BLUE"}) == []
+        assert gate._omitted_members(Colour, {"CRIMSON", "BLUE"}) == ["RED"]
+        assert gate._omitted_members(dict, set()) == []
 
     def test_a_dataclass_may_be_listed_in_part(self, doc_fixture: Path) -> None:
         """Only an enum is asked to be whole: a field listing may be abridged."""
