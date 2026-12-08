@@ -1,0 +1,177 @@
+{
+  "_comment": "The AArch64 leg of the instruction-count lane (ci-build-test.yml, instruction-count-regression, ubuntu-24.04-arm): intended changes between the merge-base and this branch head, each with its values and its cause. Same rules as benchmarks/instruction-count-acknowledgements.json, which the x86-64 leg reads: tools/check_instruction_counts.py accepts an out-of-tolerance operation ONLY if it appears here with values that match what the lane measures, fails on an entry that no longer applies, and reports an entry whose change the merge-base already contains as landed. A count moves on one architecture and not the other, so neither file serves both legs (tests/test_instruction_count_gate.py).",
+  "merge_base": "c0f22545e1e7716d49d0192193a96c6c9662a078",
+  "measured_on": "The hosted AArch64 runner: ubuntu-24.04-arm, gcc 13.3.0, Release static library with LTO built by the lane's own commands, driver -O2, AMA_DISPATCH_NO_AUTOTUNE=1, Valgrind 3.22 callgrind, difference method N=20 minus N=10. Run 47593078637, job 145907569133, head f2275a3 against merge-base c0f2254. That job printed, for both trees, the dispatch fingerprint 'arch=AArch64 sha3=ARM SVE2 kyber=ARM SVE2 dilithium=ARM SVE2 sphincs=ARM SVE2 aes_gcm=ARM NEON ed25519=Generic C chacha20poly1305=ARM SVE2 argon2=ARM SVE2 x25519=Generic C': Valgrind presents SVE2 to the process on that runner, the rows are detected tiers and not wired kernels, and the default build wires no SVE2 kernel (AMA_ENABLE_SVE2 is off), so sha3 reads ARM SVE2 on a tree whose single-state Keccak slot holds the portable permutation. It did not print which of the label's two CPUs it drew; the leg prints lscpu from the commit that records this sentence on. Until that run every value here was a prediction: the same two trees, built with Ubuntu 24.04's aarch64-linux-gnu-gcc 13.3.0 and counted from qemu-aarch64 8.2.2's trace at one instruction per translated block (-cpu neoverse-n1, N=2 minus N=1, statically linked drivers). The run was the test of them and all sixteen held at both ends: the worst was the reference of aes_256_gcm_encrypt, 6,991 predicted and 7,060 measured (0.99%), then chacha20poly1305_encrypt's (0.71%), and eight rows (the three ML-KEM, the three ML-DSA, ed25519_sign and secp256k1_ecdsa_sign) were within 0.02%. The values are the runner's now. The per-function figures in the reasons below are still the emulator trace's: the lane does not ask callgrind for them.",
+  "tolerance_percent": 2.0,
+  "acknowledgements": {
+    "sha3_256": {
+      "from": 63672,
+      "to": 29886,
+      "delta_percent": -53.06,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). SHA3-256 of 1,024 octets is eight permutations: 62,944 of the reference's instructions were the NEON kernel's and 28,680 of the head's are the portable permutation's. The exported half also clears the stack the call used (src/c/internal/ama_stack_wipe.h, INVARIANT-6) and the vector registers as it leaves (AMA_REGS_WIPE()). The runner's own auto-tune put the NEON kernel 2.39 times slower than the portable one on a Neoverse-N2 and 3.10 and 3.20 times on a Neoverse-V3 (jobs 128658559911, 145792650611, 145495866875).",
+      "commits": [
+        "the commit that records this entry"
+      ]
+    },
+    "sha3_512": {
+      "from": 118853,
+      "to": 54947,
+      "delta_percent": -53.77,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). SHA3-512 of 1,024 octets is fifteen permutations. The exported half also clears the stack the call used (src/c/internal/ama_stack_wipe.h, INVARIANT-6) and the vector registers as it leaves (AMA_REGS_WIPE()).",
+      "commits": [
+        "the commit that records this entry"
+      ]
+    },
+    "sha512": {
+      "from": 26078,
+      "to": 25026,
+      "delta_percent": -4.03,
+      "reason": "The portable sources are compiled without the SIMD register file on AArch64 (-mgeneral-regs-only, CMakeLists.txt; the secret-operand gate, INVARIANT-12), and the transform's source is the merge-base's: gcc 13.3 wrote 58 instructions on vector registers into ama_sha512_transform there and writes none now (objdump of the two static drivers), and the scalar form retires fewer: 25,731 to 24,129 for 1,024 octets (per-function trace). Against that, the exported half clears 2,048 bytes of stack (+479, INVARIANT-6) and the vector registers as it leaves.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "f827341"
+      ]
+    },
+    "hmac_sha3_256": {
+      "from": 88001,
+      "to": 41885,
+      "delta_percent": -52.4,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). HMAC-SHA3-256 of 1,024 octets is eleven permutations (inner and outer hash). The exported half also clears the stack the call used (src/c/internal/ama_stack_wipe.h, INVARIANT-6) and the vector registers as it leaves (AMA_REGS_WIPE()).",
+      "commits": [
+        "the commit that records this entry"
+      ]
+    },
+    "hkdf_derive": {
+      "from": 65151,
+      "to": 32396,
+      "delta_percent": -50.28,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). HKDF-SHA3-256 is HMAC-SHA3-256 for extract and for expand, so the whole operation is that permutation. The exported half also clears the stack the call used (src/c/internal/ama_stack_wipe.h, INVARIANT-6) and the vector registers as it leaves (AMA_REGS_WIPE()).",
+      "commits": [
+        "the commit that records this entry"
+      ]
+    },
+    "ed25519_keygen": {
+      "from": 173061,
+      "to": 162459,
+      "delta_percent": -6.13,
+      "reason": "The constant-time table select of the fixed-base multiplication (ge_niels_select_fe51) is scalar code under -mgeneral-regs-only where the merge-base's was a vectorised loop with moves between the register files: 88,972 to 76,440 instructions a key generation (per-function trace). Against that, the exported half clears 16,384 bytes of stack (+1,835, INVARIANT-6) and the vector registers as it leaves.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "f827341"
+      ]
+    },
+    "ed25519_sign": {
+      "from": 397130,
+      "to": 371910,
+      "delta_percent": -6.35,
+      "reason": "The same select as ed25519_keygen, twice (the public half is derived by the signer, INVARIANT-51, and the nonce commitment is a fixed-base multiplication): scalar under -mgeneral-regs-only where the merge-base's was a vectorised loop. Against that, one 16,384-byte stack wipe and the register clear at the public exit.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "f827341"
+      ]
+    },
+    "aes_256_gcm_encrypt": {
+      "from": 7060,
+      "to": 6403,
+      "delta_percent": -9.31,
+      "reason": "GHASH in the NEON kernel was rewritten so that every instruction on the hash key is one Arm's DIT list names (PMULL and PMULL2 on values that stay in the vector registers): ama_aes256_gcm_encrypt_neon 6,500 to 5,592 instructions for 1,024 octets, and glibc's memset 285 to 14 (the kernel's scratch is cleared in place). Against that, one 4,096-byte stack wipe (+479) and the register clear at the public exit.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "f827341"
+      ]
+    },
+    "chacha20poly1305_encrypt": {
+      "from": 16083,
+      "to": 16991,
+      "delta_percent": 5.65,
+      "reason": "A cost of two invariants, not a regression in the cipher. INVARIANT-6: one 4,096-byte stack wipe at the public exit (+479) and the register clear. INVARIANT-12: the portable source is compiled without the SIMD register file, so the keystream XOR is eight octets at a time in general registers where the merge-base's was sixteen in a vector (chacha20_xor 559 to 982 for 1,024 octets), and the x4 and x8 kernels move lanes with instructions Arm's DIT list names (+168 and +88). Per-function trace.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "f827341"
+      ]
+    },
+    "secp256k1_ecdsa_sign": {
+      "from": 766849,
+      "to": 796224,
+      "delta_percent": 3.83,
+      "reason": "A cost of INVARIANT-12 and INVARIANT-6. The constant-time select of one of sixteen table entries in the fixed-base multiplication is scalar under -mgeneral-regs-only, 1,024 passes of 49 instructions where the merge-base's vectorised loop was 512 of 64 with FMOV between the register files, which Arm's DIT list does not name: secp256k1_ecdsa_sign_scalars 81,750 to 100,090. The value barrier on the carry masks adds 6,720 in secp256k1_jac_add, 1,407 in sc_cond_sub_n and 1,386 in sc_mont_mul; the SHA-256 kernel's lane moves 946; one 8,192-byte stack wipe 931. Per-function trace.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "d70cf48",
+        "f827341"
+      ]
+    },
+    "kyber_keygen": {
+      "from": 863157,
+      "to": 427564,
+      "delta_percent": -50.47,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). ML-KEM-1024 key generation is 85 permutations: Keccak 668,780 to 304,725. The forward NTT is three passes of merged layers with a four-instruction constant Montgomery product (src/c/neon/ama_kyber_neon.c): 8,265 to 1,374 instructions a transform, eight a key generation. The base multiplication, CBD2 and the add, reduce, to-Montgomery and normalise loops are NEON kernels (polyvec_basemul_acc 39,264 to 600 plus a 11,328 kernel), because the portable source is compiled without the SIMD register file. One 45,056-byte stack wipe is +5,001.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    },
+    "kyber_encapsulate": {
+      "from": 920629,
+      "to": 452837,
+      "delta_percent": -50.81,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). Keccak 676,648 to 308,310 in an encapsulation. The transforms are three passes of merged layers with a four-instruction constant Montgomery product (ama_kyber_ntt_neon 8,265 to 1,374 instructions a call, ama_kyber_invntt_neon 9,743 to 2,025), and the base multiplication and the whole-polynomial loops are NEON kernels (polyvec_basemul_acc 49,080 to 750 plus a 14,160 kernel).",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    },
+    "kyber_decapsulate": {
+      "from": 1088173,
+      "to": 534485,
+      "delta_percent": -50.88,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). Keccak 771,064 to 351,330 in a decapsulation. The transforms are three passes of merged layers with a four-instruction constant Montgomery product (ama_kyber_ntt_neon 66,120 to 10,992 for its eight calls, ama_kyber_invntt_neon 58,458 to 12,150 for its six), and the base multiplication and the whole-polynomial loops are NEON kernels (polyvec_basemul_acc 58,896 to 900 plus a 16,992 kernel).",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    },
+    "dilithium_keygen": {
+      "from": 1985486,
+      "to": 1048185,
+      "delta_percent": -47.21,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). Keccak 1,479,184 to 673,980 in an ML-DSA-65 key generation. The transforms are four passes of merged layers in place, with a four-instruction constant Montgomery product and no staging array (src/c/neon/ama_dilithium_neon.c): ama_dilithium_ntt_neon 14,235 to 2,767 instructions a call, ama_dilithium_invntt_neon 16,731 to 3,309.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    },
+    "dilithium_sign": {
+      "from": 8853924,
+      "to": 3683944,
+      "delta_percent": -58.39,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). Keccak 3,855,320 to 1,756,650 in this signature. The transforms are four passes of merged layers in place, with a four-instruction constant Montgomery product and no staging array (src/c/neon/ama_dilithium_neon.c): ama_dilithium_invntt_neon 2,643,498 to 522,822 for its 158 calls, ama_dilithium_ntt_neon 1,096,095 to 213,059 for its 77, and the pointwise product 340,688 to 255,914. Addition, subtraction, reduction, the conditional add of q, the norm check, Decompose and UseHint are NEON kernels, because the portable source is compiled without the SIMD register file (dil_sign_internal 467,995 to 161,181 plus 364,000 in the kernels). One 176,128-byte stack wipe is +19,470.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    },
+    "dilithium_verify": {
+      "from": 2004490,
+      "to": 993229,
+      "delta_percent": -50.45,
+      "reason": "The single-state Keccak slot holds the portable permutation by default (src/c/dispatch/ama_dispatch.c, tests/c/test_dispatch_keccak_default.c). The merge-base installs ama_keccak_f1600_neon on every AArch64 host and leaves the start-up auto-tune to take it out; this lane runs with the auto-tune off, so its reference measures that kernel: 7,868 instructions a permutation against 3,585 for ama_keccak_f1600_generic (per-function trace). Keccak 1,431,976 to 652,470 in a verification. The transforms are four passes of merged layers in place, with a four-instruction constant Montgomery product (src/c/neon/ama_dilithium_neon.c): ama_dilithium_ntt_neon 170,820 to 33,204 for its twelve calls, ama_dilithium_invntt_neon 100,386 to 19,854 for its six.",
+      "commits": [
+        "b2b5001",
+        "6cc2d14",
+        "the commit that records this entry"
+      ]
+    }
+  }
+}

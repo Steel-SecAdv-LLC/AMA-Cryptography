@@ -223,11 +223,121 @@ APT_NET_OPTS=(
 # included, whose lists the moving call's refresh already wrote for exactly
 # these sources.  A recorded location that no longer holds a complete copy
 # is ignored, with a message, and the call starts on the image's sources.
+# WHICH MIRROR STALLED IS READ FROM THE LIST, NOT ASSUMED
+# -------------------------------------------------------
+# This script used to name the stalled mirror itself:
+# `azure.archive.ubuntu.com`, the host every stall on record had been on.
+# That was a fact about the runner images of the day, written down as a
+# constant.  Measured on run 46807617714 (2026-12-02, `MemorySanitizer
+# (fast KAT lane, per-PR)`, scheduled, on main): the image's list was
+#
+#     http://us-west-2.ec2.archive.ubuntu.com/ubuntu/   priority:1
+#     https://archive.ubuntu.com/ubuntu/                priority:2
+#     https://security.ubuntu.com/ubuntu/               priority:3
+#
+# the first attempt stalled on the priority-1 host, the copy dropped a host
+# that was not on the list, and the log then said "the retries use the other
+# mirrors on it" above two retries that fetched from the very host that had
+# stalled, at 697 kB/s, until the job's 360 s budget was spent.  Run
+# 44234913640 (2026-11-18, the same lane) had failed the same way on
+# `us-east-2.ec2.archive.ubuntu.com`.  The lane failed on a commit it had
+# passed the day before and passed the day after, and the message was false
+# (corrected per AGENTS.md section 6.6).
+#
+# apt's mirror method fetches from the entry with the lowest `priority:`
+# number and moves down only on an error (apt-transport-mirror(1); an entry
+# with no priority ranks last).  So the mirror a stalled attempt was using
+# is the list's best-ranked entry, whatever its name, and that is what the
+# copy leaves out.  Where no entry outranks another, apt orders them by a
+# shuffle the list does not record; the script then says it cannot tell
+# which one stalled and retries through the same list, as it does when the
+# list names a single mirror.
+#
+# WHICH MIRROR STALLED IS READ FROM THE ATTEMPT, NOT FROM THE LIST
+# ----------------------------------------------------------------
+# The best-ranked entry is the mirror apt STARTS on.  It is not always the
+# one it was on when the bound fired.  Measured on run 47593078620
+# (2026-12-06, `arm-qemu`, four jobs of one push: UBSan, both SVE2 lengths
+# and the no-crypto-extensions build, each installing qemu-user): the
+# image's lists named a qemu-user build the archive had superseded, the
+# priority-1 mirror served the other 32 archives in a second and refused
+# those three within 50 ms each (`Ign:33 http://azure...`), apt moved down
+# the list as it is meant to, and the public archive host timed out on every
+# connection, 20 s at a time, until the 120 s bound.  The script then left
+# out "the list's preferred mirror" -- the one that had just answered every
+# request -- and ran three refreshes against the host that was timing out,
+# until the job's 600 s budget was spent.  Its log said "a stalled or slow
+# mirror, not stale lists" above an attempt that was both.  All four jobs
+# failed on a commit that touched nothing they build (corrected per
+# AGENTS.md section 6.6).
+#
+# So every bounded command's standard output is kept as well as printed,
+# and after a stall the mirror left out is the one named on the last
+# transfer line apt printed (`Get:`, `Ign:`, `Err:` or `Hit:`), which is the
+# host it was waiting on.  Where that host is not on the mirror list, no
+# mirror on the list stalled and the retry goes through the same list.
+# Where the attempt printed no transfer line at all there is nothing to
+# read, and the rule above (the best-ranked entry) is what is left.
 APT_ETC="${APT_ETC_DIR:-/etc/apt}"
+ATTEMPT_OUT="$(mktemp /tmp/ama-apt-attempt.XXXXXX)"
+trap 'rm -f "$ATTEMPT_OUT"' EXIT
 APT_ALT_DIR="${APT_ALT_SOURCES_DIR:-}"
 APT_ALT_OPTS=()
-STALLED_HOST_PATTERN='azure\.archive\.ubuntu\.com'
 MIRROR_STATE="${APT_MIRROR_STATE-${RUNNER_TEMP:+${RUNNER_TEMP}/ama-apt-install.mirror}}"
+
+# Print the mirror list's entries, split in two.  `preferred` prints the
+# entries a stalled attempt is taken to have been on; `others` prints the
+# rest, in the list's order with their metadata intact.  With an origin (a
+# scheme and host, as last_fetch_origin prints one) the first group is the
+# entries under it.  Without one it is the best-ranked entries, the ones apt
+# fetches from first.  Comment and blank lines are not entries.  An entry
+# without `priority:` carries apt's default, the lowest rank there is.
+mirror_entries() {
+    local which="$1" list="$2" origin="${3:-}"
+    awk -v which="$which" -v origin="$origin" '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            prio = 4294967295
+            if (match($0, /priority:[0-9]+/)) {
+                prio = substr($0, RSTART + 9, RLENGTH - 9) + 0
+            }
+            line[++n] = $0
+            rank[n] = prio
+            under[n] = (origin != "" && ($1 == origin || index($1, origin "/") == 1))
+            if (n == 1 || prio < best) { best = prio }
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                first = (origin != "") ? under[i] : (rank[i] == best)
+                if (first == (which == "preferred")) { print line[i] }
+            }
+        }
+    ' "$list"
+}
+
+# The scheme and host of the last transfer line the bounded command printed:
+# where apt was fetching from, or had just been refused, when it ended.
+# Empty when it printed none.  The mirror list itself is fetched as
+# `Get:1 file:/...`, which has no host and is not a transfer from one.
+last_fetch_origin() {
+    awk '
+        $1 ~ /^(Get|Ign|Err|Hit):[0-9]+$/ &&
+            match($2, /^[a-z][a-z0-9+.-]*:\/\/[^\/]+/) {
+            origin = substr($2, RSTART, RLENGTH)
+        }
+        END { if (origin != "") print origin }
+    ' "$ATTEMPT_OUT"
+}
+
+# How many transfers the bounded command was refused (`Ign:` or `Err:` with
+# a host).  A mirror that refuses is answering: that is what lists naming a
+# superseded archive look like, and it is not a stall.
+refused_transfers() {
+    awk '
+        $1 ~ /^(Ign|Err):[0-9]+$/ && $2 ~ /^[a-z][a-z0-9+.-]*:\/\// { n++ }
+        END { print n + 0 }
+    ' "$ATTEMPT_OUT"
+}
 
 use_alt_sources() {
     APT_ALT_DIR="$1"
@@ -256,11 +366,31 @@ adopt_job_mirror_choice() {
 
 prefer_other_mirrors() {
     local list="$APT_ETC/apt-mirrors.txt"
-    local f
+    local f stalled entries origin
     if [ "${#APT_ALT_OPTS[@]}" -ne 0 ]; then return 0; fi
     if [ ! -s "$list" ]; then
         echo "apt-install.sh: no mirror list at $list to move down; the" \
              "retry fetches from the same mirror"
+        return 0
+    fi
+    origin="$(last_fetch_origin)"
+    if [ -n "$origin" ] && [ -z "$(mirror_entries preferred "$list" "$origin")" ]; then
+        echo "apt-install.sh: the stalled attempt was last fetching from" \
+             "$origin, which $list does not name: no mirror on it stalled," \
+             "and the retry fetches through the same list"
+        return 0
+    fi
+    entries="$(mirror_entries preferred "$list" "$origin" | wc -l)"
+    stalled="$(mirror_entries preferred "$list" "$origin" | awk '{print $1}' | tr '\n' ' ')"
+    if [ -z "$(mirror_entries others "$list" "$origin")" ]; then
+        if [ -z "$origin" ] && [ "$entries" -gt 1 ]; then
+            echo "apt-install.sh: $list ranks none of its mirrors above the" \
+                 "others, so it cannot say which one stalled; the retry" \
+                 "fetches through the same list: $stalled"
+        else
+            echo "apt-install.sh: $list names only the mirror that stalled; the" \
+                 "retry fetches from it again"
+        fi
         return 0
     fi
     if [ -z "$APT_ALT_DIR" ]; then
@@ -268,13 +398,8 @@ prefer_other_mirrors() {
     fi
     mkdir -p "$APT_ALT_DIR/sources.list.d"
     chmod 0755 "$APT_ALT_DIR" "$APT_ALT_DIR/sources.list.d"
-    grep -v "$STALLED_HOST_PATTERN" "$list" >"$APT_ALT_DIR/apt-mirrors.txt" || true
+    mirror_entries others "$list" "$origin" >"$APT_ALT_DIR/apt-mirrors.txt"
     chmod 0644 "$APT_ALT_DIR/apt-mirrors.txt"
-    if [ ! -s "$APT_ALT_DIR/apt-mirrors.txt" ]; then
-        echo "apt-install.sh: $list names only the mirror that stalled; the" \
-             "retry fetches from it again"
-        return 0
-    fi
     for f in "$APT_ETC"/sources.list.d/*.sources "$APT_ETC"/sources.list.d/*.list; do
         [ -f "$f" ] || continue
         sed "s#mirror+file:$list#mirror+file:$APT_ALT_DIR/apt-mirrors.txt#g" "$f" \
@@ -291,8 +416,17 @@ prefer_other_mirrors() {
     if [ -n "$MIRROR_STATE" ]; then
         echo "$APT_ALT_DIR" >"$MIRROR_STATE"
     fi
-    echo "apt-install.sh: the stalled attempt fetched through $list; the" \
-         "retries use the other mirrors on it" \
+    if [ -n "$origin" ]; then
+        echo "apt-install.sh: the stalled attempt was last fetching from" \
+             "${stalled% } (the last transfer it printed), through $list;" \
+             "the retries use the other mirrors on it" \
+             "(sources copied to $APT_ALT_DIR):" \
+             "$(awk '{print $1}' "$APT_ALT_DIR/apt-mirrors.txt" | tr '\n' ' ')"
+        return 0
+    fi
+    echo "apt-install.sh: the stalled attempt printed no transfer; it fetched" \
+         "through $list, whose" \
+         "preferred mirror is ${stalled% }; the retries use the other mirrors on it" \
          "(sources copied to $APT_ALT_DIR):" \
          "$(awk '{print $1}' "$APT_ALT_DIR/apt-mirrors.txt" | tr '\n' ' ')"
 }
@@ -387,12 +521,25 @@ sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* \
 # the orphan alive; the builtin, exit 0 and none), and it needs the privilege
 # the processes have.  The exit status is timeout's own: 124 on the bound,
 # 137 after the SIGKILL escalation, the command's otherwise.
+#
+# The command's standard output goes through `tee`, which prints it as it
+# arrives and keeps a copy for last_fetch_origin: a line's time in the job's
+# log is how every stall recorded in this file was read, so the output is
+# not held back to be printed afterwards.  Standard error is left alone.
+# `tee` is this shell's child, outside the session, and ends when the last
+# writer has: the command, or whatever the sweep killed.  The wait for it is
+# bounded, so a writer the sweep could not reach costs five seconds and not
+# the job.
 timeout_group() {
     local bound="$1"
     shift
-    local pid rc
-    setsid -w sudo timeout --kill-after="$KILL_AFTER" "$bound" "$@" &
+    local pid rc copy tee_pid _
+    : >"$ATTEMPT_OUT"
+    exec {copy}> >(exec tee -a "$ATTEMPT_OUT")
+    tee_pid=$!
+    setsid -w sudo timeout --kill-after="$KILL_AFTER" "$bound" "$@" >&"$copy" &
     pid=$!
+    exec {copy}>&-
     wait "$pid"
     rc=$?
     # Sweep whatever the bound left in the session's process group.  The
@@ -405,6 +552,10 @@ timeout_group() {
         kill -KILL -- "-$pid" 2>/dev/null ||
             sudo bash -c 'kill -KILL -- "-$1"' _ "$pid" 2>/dev/null || true
     fi
+    for _ in $(seq 1 50); do
+        kill -0 "$tee_pid" 2>/dev/null || break
+        sleep 0.1
+    done
     return "$rc"
 }
 
@@ -520,10 +671,19 @@ fi
 # runs either way, because the refreshed install is also the retry.
 case "$fast_rc" in
     124|137)
-        echo "apt-install.sh: the first attempt, against the image's own" \
-             "package lists, exceeded its ${bound}s bound (exit ${fast_rc}:" \
-             "a stalled or slow mirror, not stale lists) — refreshing them" \
-             "and retrying: $*"
+        refused="$(refused_transfers)"
+        if [ "$refused" -gt 0 ]; then
+            echo "apt-install.sh: the first attempt, against the image's own" \
+                 "package lists, exceeded its ${bound}s bound (exit ${fast_rc})" \
+                 "after apt was refused ${refused} transfer(s): lists that name" \
+                 "a superseded archive, and a mirror that stalled when apt" \
+                 "moved to it — refreshing them and retrying: $*"
+        else
+            echo "apt-install.sh: the first attempt, against the image's own" \
+                 "package lists, exceeded its ${bound}s bound (exit ${fast_rc}:" \
+                 "a stalled or slow mirror, not stale lists) — refreshing them" \
+                 "and retrying: $*"
+        fi
         prefer_other_mirrors
         ;;
     *)

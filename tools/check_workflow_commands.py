@@ -56,6 +56,21 @@ What is checked
     otherwise — a label this checker cannot resolve is never silently passed
     off as verified, it is counted separately and reported.
 
+``floating runner labels``
+    A ``*-latest`` label names whichever image GitHub points it at, and GitHub
+    moves it without a commit here: between 2026-10-19 and 2026-11-08
+    ``ubuntu-latest`` went from Ubuntu 24.04 (gcc 13.3, clang 18) to 26.04
+    (gcc 15.2, clang 21.1), ``macos-latest`` from macOS 15 to 26 and
+    ``windows-latest`` to the Visual Studio 2026 image.  Every job pins the
+    image it runs on.  The one thing that may hold a label floating is the
+    ``main`` ruleset: its required status checks are job names, three matrices
+    render ``${{ matrix.os }}`` into theirs, and pinning those renames a
+    required context, which only an administrator can do.  So a floating label
+    is a finding unless a rendered name of its job that contains the label is
+    a context in ``.github/required-status-checks.json`` -- the snapshot
+    ``tools/check_required_contexts.py`` keeps equal to the live ruleset.  See
+    :func:`check_floating_labels`.
+
 ``inline python payloads``
     Any ``python -c "<payload>"`` appearing in a ``run:`` block or in an
     environment value is extracted and handed to :func:`compile`.  A payload
@@ -107,6 +122,13 @@ What is checked
     whatever token the job was granted, ``contents: write`` included — for six
     hours.  See :func:`check_job_timeouts`.
 
+``cmake build targets``
+    Every name a ``cmake --build ... --target`` gives must be a target the
+    tree's CMake files declare.  A build that names one that does not exist
+    stops there, and the steps after it never run.  ``${{ matrix.x }}`` is
+    resolved through the job's matrix; a name that cannot be read is a
+    finding.  See :func:`check_cmake_build_targets`.
+
 Known limitation, stated plainly
 --------------------------------
 The runner-label set is curated, not queried: GitHub publishes no API that
@@ -131,54 +153,98 @@ import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Collection, Iterator, Optional, Sequence
 
 import yaml
+
+# Direct invocation (`python tools/check_workflow_commands.py`) puts tools/ on
+# sys.path, not the repository root; the ruleset snapshot reader and the
+# job-name renderer live in a sibling gate and are not duplicated here.  ruff
+# permits the import below a sys.path edit; mypy resolves it because the name
+# is the package path tests/ already import by.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tools.check_required_contexts import (
+    job_contexts,
+    load_snapshot,
+)
 
 # --------------------------------------------------------------------------
 # Runner labels.
 #
 # Verified against https://github.com/actions/runner-images#available-images
 # and https://docs.github.com/en/actions/reference/runners/github-hosted-runners
-# on 2026-07-25.  Keep the two sets disjoint: a label may be supported or
-# retired, never both.
+# on 2026-11-08.  Keep the two sets disjoint: a label may be supported or
+# retired, never both.  Preview labels (xcode-27*) are left out on purpose: a
+# label this table does not know fails closed, and a preview image can go away
+# without a retirement notice.
 # --------------------------------------------------------------------------
 SUPPORTED_LABELS: frozenset[str] = frozenset(
     {
         # Linux — x86_64
         "ubuntu-latest",
+        "ubuntu-26.04",
         "ubuntu-24.04",
         "ubuntu-22.04",
+        "ubuntu-slim",
         # Linux — arm64
+        "ubuntu-26.04-arm",
         "ubuntu-24.04-arm",
         "ubuntu-22.04-arm",
-        # macOS — Apple Silicon (arm64)
+        # macOS — Apple Silicon (arm64); -xlarge is the larger runner
         "macos-latest",
         "macos-26",
+        "macos-26-xlarge",
         "macos-15",
-        "macos-14",
-        # macOS — Intel (x86_64)
+        "macos-15-xlarge",
+        # macOS — Intel (x86_64); -large is the larger runner
+        "macos-latest-large",
         "macos-26-intel",
+        "macos-26-large",
         "macos-15-intel",
-        # Windows
+        "macos-15-large",
+        # Windows — x64
         "windows-latest",
         "windows-2025",
+        "windows-2025-vs2026",
         "windows-2022",
+        # Windows — arm64
+        "windows-11-arm",
+        "windows-11-vs2026-arm",
     }
 )
 
 #: Labels GitHub has withdrawn, mapped to what a build should use instead.
 #: A job naming one of these does not fail fast — it waits for a runner that
 #: will never arrive, which is why the replacement matters more than the
-#: diagnosis.
+#: diagnosis.  The replacements are pinned images: a ``*-latest`` label is
+#: what :func:`check_floating_labels` reports.
 RETIRED_LABELS: dict[str, str] = {
+    # Every macOS 14 image was retired on 2026-11-02 (runner-images README).
+    "macos-14": "macos-15 or macos-26 (Apple Silicon arm64)",
+    "macos-14-xlarge": "macos-15-xlarge or macos-26-xlarge (Apple Silicon arm64)",
+    "macos-14-large": "macos-15-intel or macos-26-intel (Intel x86_64)",
     "macos-13": "macos-15-intel (Intel x86_64) or macos-15 (Apple Silicon arm64)",
     "macos-12": "macos-15-intel (Intel x86_64) or macos-15 (Apple Silicon arm64)",
     "macos-11": "macos-15-intel (Intel x86_64) or macos-15 (Apple Silicon arm64)",
-    "ubuntu-20.04": "ubuntu-24.04 or ubuntu-latest",
-    "ubuntu-18.04": "ubuntu-24.04 or ubuntu-latest",
-    "windows-2019": "windows-2025 or windows-latest",
-    "windows-2016": "windows-2025 or windows-latest",
+    "ubuntu-20.04": "ubuntu-26.04 or ubuntu-24.04",
+    "ubuntu-18.04": "ubuntu-26.04 or ubuntu-24.04",
+    "windows-2019": "windows-2025 or windows-2025-vs2026",
+    "windows-2016": "windows-2025 or windows-2025-vs2026",
+}
+
+#: The image each floating label resolved to on 2026-11-08, read from the
+#: ``Runner Image`` group of the job logs on workflow runs 42503992041,
+#: 42503992064 and 42503992236 (pull request #434, head a30e848): eight
+#: ``ubuntu-latest`` jobs, two ``macos-latest`` and three ``windows-latest``,
+#: every one on the image named here.  Advisory: the remedy names it so that a
+#: pin made today changes nothing.  Re-read a recent job log before trusting
+#: it later.
+FLOATING_LABEL_IMAGE: dict[str, str] = {
+    "ubuntu-latest": "ubuntu-26.04",
+    "macos-latest": "macos-26",
+    "macos-latest-large": "macos-26-intel",
+    "windows-latest": "windows-2025-vs2026",
 }
 
 #: Actions that create or update a GitHub Release.  The step-security fork is
@@ -279,6 +345,7 @@ class Report:
     findings: list[Finding] = field(default_factory=list)
     labels_checked: int = 0
     labels_unresolved: list[str] = field(default_factory=list)
+    labels_floating_bound: list[str] = field(default_factory=list)
     payloads_checked: int = 0
     expressions_checked: int = 0
     windows_commands_checked: int = 0
@@ -289,6 +356,7 @@ class Report:
     gate_required_jobs_checked: int = 0
     skip_chains_checked: int = 0
     job_timeouts_checked: int = 0
+    build_targets_checked: int = 0
 
     @property
     def ok(self) -> bool:
@@ -349,8 +417,16 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
     label the workflow will really ask for.  ``exclude`` is not consulted —
     removing combinations can only shrink the set, never introduce a label.
 
-    Returns ``None`` when no literal value can be recovered, so the caller can
-    report the reference as unresolved instead of assuming it is fine.
+    ``key`` may be dotted (``cfg.os`` for ``${{ matrix.cfg.os }}``): the first
+    part names the dimension and the rest is followed through each entry's
+    mappings.
+
+    Returns ``None`` when no literal value can be recovered, or when an entry
+    that sets the key does not hold a literal there (a nested mapping, a
+    list, an expression's output), so the caller reports the reference as
+    unresolved instead of assuming it is fine.  A partial answer would be
+    worse than none: the labels it left out would go unchecked under a count
+    that says they were read.
     """
     strategy = job.get("strategy")
     if not isinstance(strategy, dict):
@@ -359,16 +435,36 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
     if not isinstance(matrix, dict):
         return None
 
-    values: list[str] = []
-    dimension = matrix.get(key)
-    if isinstance(dimension, list):
-        values.extend(str(v) for v in dimension if isinstance(v, (str, int, float)))
+    head, *rest = key.split(".")
 
+    def literal(value: Any) -> Optional[str]:
+        for part in rest:
+            if not isinstance(value, dict):
+                return None
+            value = value.get(part)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return None
+        return str(value)
+
+    values: list[str] = []
+    dimension = matrix.get(head)
+    entries: list[Any] = []
+    if isinstance(dimension, list):
+        entries.extend(dimension)
+    elif dimension is not None:
+        return None  # `os: ${{ fromJSON(...) }}`: decided on the runner
     include = matrix.get("include")
     if isinstance(include, list):
-        for entry in include:
-            if isinstance(entry, dict) and isinstance(entry.get(key), (str, int, float)):
-                values.append(str(entry[key]))
+        entries.extend(
+            entry[head] for entry in include if isinstance(entry, dict) and head in entry
+        )
+    elif include is not None:
+        return None
+    for entry in entries:
+        value = literal(entry)
+        if value is None:
+            return None
+        values.append(value)
 
     if not values:
         return None
@@ -379,22 +475,37 @@ def _matrix_values(job: dict[str, Any], key: str) -> Optional[list[str]]:
 def _resolve_runs_on(raw: Any, job: dict[str, Any]) -> tuple[list[str], list[str]]:
     """Expand a ``runs-on:`` value into concrete labels.
 
-    Returns ``(resolved, unresolved)``.  ``unresolved`` holds expressions this
-    checker could not evaluate; the caller reports them rather than treating
-    them as verified.
+    Returns ``(resolved, unresolved)``.  ``unresolved`` holds every value this
+    checker could not turn into literal labels -- an expression it cannot
+    evaluate, or a form it does not read -- and :func:`check_runner_labels`
+    makes each a finding.  Nothing is dropped: until 2026-12-04 a mapping
+    whose ``labels`` was a string (``{group: g, labels: ubuntu-latest}``, which
+    GitHub accepts) landed in neither list, so its label was checked by
+    nothing and reported by nothing.
+
+    A job with no ``runs-on`` at all (a reusable-workflow call) asks for no
+    runner and resolves to nothing.
     """
     candidates: list[str] = []
+    resolved: list[str] = []
+    unresolved: list[str] = []
     if isinstance(raw, str):
         candidates = [raw]
     elif isinstance(raw, list):
         candidates = [str(v) for v in raw]
     elif isinstance(raw, dict):
-        # `runs-on: {group: ..., labels: [...]}` — self-hosted runner groups.
+        # `runs-on: {group: ..., labels: ...}` — runner groups.  `labels` is a
+        # label or a list of them; a group with none names no image at all.
         labels = raw.get("labels")
-        candidates = [str(v) for v in labels] if isinstance(labels, list) else []
+        if isinstance(labels, str):
+            candidates = [labels]
+        elif isinstance(labels, list) and labels:
+            candidates = [str(v) for v in labels]
+        else:
+            unresolved.append(str(raw))
+    elif raw is not None:
+        unresolved.append(str(raw))
 
-    resolved: list[str] = []
-    unresolved: list[str] = []
     for candidate in candidates:
         match = _EXPRESSION.fullmatch(candidate.strip())
         if match is None:
@@ -421,7 +532,29 @@ def check_runner_labels(path: Path, document: Any, report: Report) -> None:
         resolved, unresolved = _resolve_runs_on(job.get("runs-on"), job)
 
         for label in unresolved:
+            # Fail closed.  This was printed with a "?" and passed, so the
+            # two rules that read a label -- that the image exists, and
+            # (check_floating_labels) that it does not float -- held only the
+            # jobs whose `runs-on` this checker happened to understand.
             report.labels_unresolved.append(f"{path.name}:{job_id}: {label}")
+            report.findings.append(
+                Finding(
+                    workflow=path.name,
+                    location=f"job '{job_id}'",
+                    message=(
+                        f"runs-on value {label!r} cannot be resolved to literal runner "
+                        "labels, so nothing checks that the image exists or that the "
+                        "label does not float"
+                    ),
+                    remedy=(
+                        "write the label itself, or `${{ matrix.<key> }}` over values the "
+                        "matrix lists literally (a dimension list or `include` entries). "
+                        "A conditional expression, a `fromJSON(...)` matrix and a runner "
+                        "group with no `labels` are decided on the runner, where this "
+                        "check cannot read them."
+                    ),
+                )
+            )
 
         for label in resolved:
             report.labels_checked += 1
@@ -452,6 +585,68 @@ def check_runner_labels(path: Path, document: Any, report: Report) -> None:
                         ),
                     )
                 )
+
+
+def _is_floating(label: str) -> bool:
+    """``ubuntu-latest``, ``macos-latest-large``, ...: a label GitHub re-points."""
+    return "-latest" in label
+
+
+def check_floating_labels(
+    path: Path, document: Any, report: Report, required: Collection[str]
+) -> None:
+    """A ``*-latest`` label is a finding unless the ``main`` ruleset holds it.
+
+    GitHub moves a floating label between images on its own schedule: on this
+    repository ``ubuntu-latest`` served Ubuntu 24.04 (gcc 13.3, clang 18) until
+    2026-10 and Ubuntu 26.04 (gcc 15.2, clang 21.1) from 2026-11, and ``main``
+    at the signed v5.0.0 commit stopped passing its own CI across that move
+    (CHANGELOG, 2026-11-06).  A pinned label moves only by a commit.
+
+    The one authority that may hold a label floating is the ruleset's list of
+    required status checks, ``required``: those are job names, and a matrix
+    job whose ``name:`` renders ``${{ matrix.os }}`` puts the label into its
+    context.  Pinning that label renames a required context, which only an
+    administrator can do, so such a label is tolerated and listed in
+    ``report.labels_floating_bound`` -- and the moment the snapshot stops
+    naming the context, it is a finding here.  A name this checker cannot
+    render holds nothing: a job whose contexts cannot be read fails closed.
+    """
+    for job_id, job in _iter_jobs(document):
+        # What cannot be resolved cannot be shown not to float.  It is not
+        # passed over: check_runner_labels, which the sweep runs on the same
+        # job, makes every unresolved value a finding.
+        resolved, _reported_by_check_runner_labels = _resolve_runs_on(job.get("runs-on"), job)
+        floating = [label for label in dict.fromkeys(resolved) if _is_floating(label)]
+        if not floating:
+            continue
+        names, _unrendered = job_contexts(job_id, job)
+        for label in floating:
+            bound = sorted(name for name in names if label in name and name in required)
+            if bound:
+                report.labels_floating_bound.append(
+                    f"{path.name}:{job_id}: {label} is in {len(bound)} required "
+                    f"context(s), e.g. {bound[0]!r}"
+                )
+                continue
+            image = FLOATING_LABEL_IMAGE.get(label)
+            today = f" ({image} on 2026-11-08)" if image else ""
+            report.findings.append(
+                Finding(
+                    workflow=path.name,
+                    location=f"job '{job_id}'",
+                    message=(
+                        f"runner label {label!r} floats: GitHub re-points it to a new "
+                        "image without a commit here"
+                    ),
+                    remedy=(
+                        f"pin it to the image it resolves to today{today}; the Runner "
+                        "Image group of any recent job log names it.  A floating label "
+                        "is held only where the main ruleset requires a job name that "
+                        "contains it (.github/required-status-checks.json)."
+                    ),
+                )
+            )
 
 
 def _iter_command_strings(document: Any) -> Iterator[tuple[str, str]]:
@@ -1679,14 +1874,453 @@ def check_job_timeouts(path: Path, document: Any, report: Report) -> None:
         )
 
 
+#: Commands that declare a build target, and which argument is its name.
+_CMAKE_TARGET_COMMANDS = {"add_executable": 0, "add_library": 0, "add_custom_target": 0}
+
+#: Targets a generated build system defines without the tree naming them.
+#: Read from ``cmake --build <dir> --target help`` on this tree under Ninja
+#: and under Unix Makefiles (CMake 3.28.3 and 4.5.1, 2026-12-05): these four
+#: are in both lists.  A Visual Studio spelling (``ALL_BUILD``, ``INSTALL``)
+#: is absent because no run here measured one; a workflow that needs it adds
+#: it with the measurement.
+_CMAKE_GENERATED_TARGETS = frozenset({"all", "clean", "install", "test"})
+
+_CMAKE_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CMAKE_BRACKET_OPEN_RE = re.compile(r"\[(=*)\[")
+_CMAKE_REFERENCE_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
+
+#: A shell word that ends a ``--target`` list without being an option: a
+#: redirection (``2>&1``, ``>log``) or a lone ``&``.
+_SHELL_REDIRECTION_RE = re.compile(r"^(?:\d*[<>]|&)")
+
+#: What ``${{ ... }}`` is replaced by before a ``run:`` block is tokenized,
+#: so that an expression is one shell word whatever spaces it was written
+#: with.  The delimiter cannot occur in a workflow: YAML has no NUL.
+_EXPRESSION_WORD = "\x00{}\x00"
+_EXPRESSION_WORD_RE = re.compile(r"\x00([^\x00]*)\x00")
+
+
+def _skip_cmake_comment(text: str, index: int) -> int:
+    """The offset just past the comment that starts at ``text[index] == '#'``."""
+    bracket = _CMAKE_BRACKET_OPEN_RE.match(text, index + 1)
+    if bracket:
+        closer = "]" + bracket.group(1) + "]"
+        end = text.find(closer, bracket.end())
+        return len(text) if end < 0 else end + len(closer)
+    end = text.find("\n", index)
+    return len(text) if end < 0 else end
+
+
+def _cmake_arguments(text: str, index: int) -> tuple[list[str], int]:
+    """The arguments of a command whose ``(`` is just before ``index``, and
+    the offset just past its closing ``)``.
+
+    Quoted, bracket and unquoted arguments, comments between them, and the
+    nested parentheses an ``if()`` condition uses (kept as arguments of their
+    own).  Variable references are left as written.
+    """
+    arguments: list[str] = []
+    current: Optional[str] = None
+    depth = 0
+    length = len(text)
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None:
+            arguments.append(current)
+            current = None
+
+    while index < length:
+        char = text[index]
+        opens_bracket = char == "[" and current is None
+        bracket = _CMAKE_BRACKET_OPEN_RE.match(text, index) if opens_bracket else None
+        if char == "#":
+            flush()
+            index = _skip_cmake_comment(text, index)
+        elif char == '"':
+            end = index + 1
+            while end < length and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            current = (current or "") + text[index + 1 : end]
+            index = end + 1
+        elif bracket:
+            closer = "]" + bracket.group(1) + "]"
+            end = text.find(closer, bracket.end())
+            end = length if end < 0 else end
+            arguments.append(text[bracket.end() : end])
+            index = end + len(closer)
+        elif char in " \t\r\n;":
+            flush()
+            index += 1
+        elif char == "(":
+            flush()
+            depth += 1
+            arguments.append("(")
+            index += 1
+        elif char == ")":
+            flush()
+            index += 1
+            if depth == 0:
+                return arguments, index
+            depth -= 1
+            arguments.append(")")
+        elif char == "\\" and index + 1 < length:
+            current = (current or "") + text[index : index + 2]
+            index += 2
+        else:
+            current = (current or "") + char
+            index += 1
+    flush()
+    return arguments, index
+
+
+def cmake_invocations(text: str) -> list[tuple[str, list[str]]]:
+    """``(command, arguments)`` for every command a CMake file invokes, in
+    order, the command name lower-cased (CMake matches it without case)."""
+    found: list[tuple[str, list[str]]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] == "#":
+            index = _skip_cmake_comment(text, index)
+            continue
+        name = _CMAKE_IDENTIFIER_RE.match(text, index)
+        if not name:
+            index += 1
+            continue
+        index = name.end()
+        while index < length and text[index] in " \t":
+            index += 1
+        if index < length and text[index] == "(":
+            arguments, index = _cmake_arguments(text, index + 1)
+            found.append((name.group(0).lower(), arguments))
+    return found
+
+
+def _cmake_tree_files(root: Path) -> list[Path]:
+    """The top-level ``CMakeLists.txt`` and every one it reaches through an
+    ``add_subdirectory`` with a literal directory."""
+    files: list[Path] = []
+    pending = [root / "CMakeLists.txt"]
+    while pending:
+        path = pending.pop(0)
+        if path in files or not path.is_file():
+            continue
+        files.append(path)
+        for command, arguments in cmake_invocations(path.read_text(encoding="utf-8")):
+            if command == "add_subdirectory" and arguments and "${" not in arguments[0]:
+                pending.append(path.parent / arguments[0] / "CMakeLists.txt")
+    return files
+
+
+def _cmake_list_values(invocations: Sequence[tuple[str, list[str]]]) -> dict[str, list[str]]:
+    """``{variable: values}`` for every ``set(NAME a b c)`` and
+    ``list(APPEND NAME a b c)`` whose values are all literal.  A variable set
+    in more than one place holds every value it is given anywhere: a name is
+    being looked up, not a configuration evaluated."""
+    values: dict[str, list[str]] = {}
+    for command, arguments in invocations:
+        if command == "set" and len(arguments) >= 2:
+            name, items = arguments[0], arguments[1:]
+        elif command == "list" and len(arguments) >= 3 and arguments[0] == "APPEND":
+            name, items = arguments[1], arguments[2:]
+        else:
+            continue
+        for keyword in ("CACHE", "PARENT_SCOPE"):
+            if keyword in items:
+                items = items[: items.index(keyword)]
+        if items and not any("${" in item or "$<" in item for item in items):
+            values.setdefault(name, []).extend(items)
+    return values
+
+
+def _foreach_items(arguments: Sequence[str], lists: dict[str, list[str]]) -> Optional[list[str]]:
+    """Every value a ``foreach`` gives its variable, or ``None`` where one of
+    them cannot be read from the files (a ``RANGE``, ``ZIP_LISTS``, a list no
+    ``set`` spells out)."""
+
+    def literal(argument: str) -> Optional[list[str]]:
+        whole = _CMAKE_REFERENCE_RE.fullmatch(argument)
+        if whole:
+            return lists.get(whole.group(1))
+        return None if "${" in argument else [argument]
+
+    rest = list(arguments[1:])
+    if rest[:1] == ["RANGE"]:
+        return None
+    mode = "ITEMS"
+    if rest[:1] == ["IN"]:
+        rest, mode = rest[1:], ""
+    items: list[str] = []
+    for argument in rest:
+        if not mode or (arguments[1:2] == ["IN"] and argument in ("LISTS", "ITEMS")):
+            if argument not in ("LISTS", "ITEMS"):
+                return None
+            mode = argument
+            continue
+        found = lists.get(argument) if mode == "LISTS" else literal(argument)
+        if found is None:
+            return None
+        items.extend(found)
+    return items
+
+
+@dataclass
+class CmakeTargets:
+    """What a static read of the tree's CMake files says can be built."""
+
+    #: Every target name some file declares, under any option.
+    declared: set[str] = field(default_factory=set)
+    #: ``file: name`` for each declaration whose name could not be read.
+    unreadable: list[str] = field(default_factory=list)
+
+
+def cmake_declared_targets(root: Path) -> CmakeTargets:
+    """Every build target the CMake tree under ``root`` can declare.
+
+    Read from the files, with no configure: ``add_executable``,
+    ``add_library`` and ``add_custom_target``; every macro or function that
+    passes one of its own parameters to those as the name (``add_ama_test``,
+    ``add_fuzz_target``), found by reading its body and applied wherever it is
+    called; and the names a ``foreach`` over literal items or over a list a
+    ``set`` spells out gives them.
+
+    The answer is the union over every option: a target declared under
+    ``if(AMA_BUILD_FUZZ)`` is in it whether or not a build enables that.  So
+    this decides "does the tree define such a target at all", and not "does
+    this job's configure produce it".
+
+    A declaration whose name cannot be read is listed in ``unreadable`` and
+    is not in ``declared``.  A workflow that names such a target is then
+    reported, which is the direction to be wrong in.
+    """
+    targets = CmakeTargets()
+    files = _cmake_tree_files(root)
+    parsed = {path: cmake_invocations(path.read_text(encoding="utf-8")) for path in files}
+    everything = [call for path in files for call in parsed[path]]
+    lists = _cmake_list_values(everything)
+
+    # Which commands declare a target, and in which argument.  A macro that
+    # calls another such macro is one too, so repeat until nothing is added.
+    definers = dict(_CMAKE_TARGET_COMMANDS)
+    changed = True
+    while changed:
+        changed = False
+        parameters: Optional[list[str]] = None
+        owner = ""
+        for command, arguments in everything:
+            if command in ("macro", "function") and arguments:
+                owner, parameters = arguments[0].lower(), list(arguments[1:])
+            elif command in ("endmacro", "endfunction"):
+                parameters = None
+            elif parameters is not None and command in definers and owner not in definers:
+                position = definers[command]
+                reference = arguments[position] if position < len(arguments) else ""
+                whole = _CMAKE_REFERENCE_RE.fullmatch(reference)
+                if whole and whole.group(1) in parameters:
+                    definers[owner] = parameters.index(whole.group(1))
+                    changed = True
+
+    for path in files:
+        loops: list[tuple[str, Optional[list[str]]]] = []
+        parameters = None
+        for command, arguments in parsed[path]:
+            if command in ("macro", "function") and arguments:
+                parameters = list(arguments[1:])
+            elif command in ("endmacro", "endfunction"):
+                parameters = None
+            elif command == "foreach" and arguments:
+                loops.append((arguments[0], _foreach_items(arguments, lists)))
+            elif command == "endforeach":
+                if loops:
+                    loops.pop()
+            elif command in definers and definers[command] < len(arguments):
+                names = [arguments[definers[command]]]
+                for variable, items in loops:
+                    reference = "${" + variable + "}"
+                    if items is not None and any(reference in name for name in names):
+                        names = [name.replace(reference, item) for name in names for item in items]
+                for name in names:
+                    references = _CMAKE_REFERENCE_RE.findall(name)
+                    if not references and "$" not in name:
+                        targets.declared.add(name)
+                    elif parameters is None or not set(references) <= set(parameters):
+                        # Inside a macro, a name made of its parameters is
+                        # declared where the macro is called, and read there.
+                        targets.unreadable.append(f"{path.relative_to(root).as_posix()}: {name}")
+    return targets
+
+
+def _build_target_names(tokens: Sequence[str]) -> Optional[list[list[str]]]:
+    """The names after each ``--target`` of a ``cmake --build`` command, or
+    ``None`` when ``tokens`` is not one.
+
+    ``--target`` takes every following word up to the next option, which is
+    how one command builds three targets.  ``-t`` is its short form.
+    """
+    for position, token in enumerate(tokens):
+        if _basename(token) in ("cmake", "cmake.exe") and "--build" in tokens[position + 1 :]:
+            break
+    else:
+        return None
+    groups: list[list[str]] = []
+    names: Optional[list[str]] = None
+    for token in tokens[position + 1 :]:
+        if token in ("--target", "-t"):
+            names = []
+            groups.append(names)
+        elif token.startswith("-") or _SHELL_REDIRECTION_RE.match(token):
+            names = None
+        elif names is not None:
+            names.append(token)
+    return groups
+
+
+def check_cmake_build_targets(path: Path, document: Any, report: Report) -> None:
+    """Every target a ``cmake --build ... --target`` names is one the tree
+    declares.
+
+    Why this exists
+    ---------------
+    On 2026-12-05 the benchmark job's harness step was edited to build the
+    shared library as well, and the edit named it ``ama_cryptography``.  The
+    target is ``ama_cryptography_shared``.  The configure succeeded, the build
+    stopped at ``No rule to make target 'ama_cryptography'``, and the step
+    that was the subject of the commit ran nothing on either architecture
+    (job 145771639598).  Nothing before CI could say so: the name is the
+    library's own, it is in the tree a thousand times, and it is a build
+    target nowhere.
+
+    What is checked, and what is not
+    --------------------------------
+    A literal name must be a target :func:`cmake_declared_targets` reads from
+    the CMake files, or one of the four every generated build system defines.
+    ``${{ matrix.x }}`` is every value the job's matrix gives it.  A name this
+    cannot resolve -- a shell variable, any other expression -- is a finding,
+    not a pass: nothing here is verified by being unreadable.  A ``--target``
+    with no name after it is a finding too.
+
+    The declared set is the union over every CMake option, so a target that
+    exists only under an option this job does not enable is not caught here.
+    :func:`check_cmake_gated_binaries` holds that for the binaries a job runs.
+    """
+    repo_root = path.resolve().parent.parent.parent
+    declared: Optional[CmakeTargets] = None
+
+    for job_id, job in _iter_jobs(document):
+        for _, index, step in _iter_steps({"jobs": {job_id: job}}):
+            run = step.get("run")
+            if not isinstance(run, str) or "--build" not in run:
+                continue
+            words = _EXPRESSION.sub(
+                lambda match: _EXPRESSION_WORD.format("".join(match.group("inner").split())), run
+            )
+            for tokens in _commands(words):
+                groups = _build_target_names(tokens)
+                if not groups:
+                    continue
+                if declared is None:
+                    declared = cmake_declared_targets(repo_root)
+                location = f"jobs.{job_id}.steps[{index}]"
+                for names in groups:
+                    if not names:
+                        report.findings.append(
+                            Finding(
+                                workflow=path.name,
+                                location=location,
+                                message="`cmake --build ... --target` names no target",
+                                remedy="name the targets, or drop `--target` to build `all`.",
+                            )
+                        )
+                    for name in names:
+                        _judge_build_target(path, location, job, name, declared, report)
+
+
+def _judge_build_target(
+    path: Path,
+    location: str,
+    job: dict[str, Any],
+    name: str,
+    declared: CmakeTargets,
+    report: Report,
+) -> None:
+    """One ``--target`` word: resolve it, and report it unless every value it
+    can take is a target."""
+    shown = _EXPRESSION_WORD_RE.sub(lambda match: "${{ " + match.group(1) + " }}", name)
+    expression = _EXPRESSION_WORD_RE.fullmatch(name)
+    candidates: Optional[list[str]]
+    if expression and expression.group(1).startswith("matrix."):
+        candidates = _matrix_values(job, expression.group(1)[len("matrix.") :])
+    elif "\x00" in name or "$" in name or "`" in name:
+        candidates = None
+    else:
+        candidates = [name]
+    if candidates is None:
+        report.findings.append(
+            Finding(
+                workflow=path.name,
+                location=location,
+                message=(
+                    f"`cmake --build ... --target {shown}` names a target that "
+                    f"cannot be read from the workflow"
+                ),
+                remedy=(
+                    "name the target literally, or through a `matrix` dimension "
+                    "whose values are literal. An unreadable name is not verified."
+                ),
+            )
+        )
+        return
+    for candidate in candidates:
+        report.build_targets_checked += 1
+        if candidate in declared.declared or candidate in _CMAKE_GENERATED_TARGETS:
+            continue
+        near = sorted(
+            target for target in declared.declared if candidate in target or target in candidate
+        )
+        hint = f" Declared with a similar name: {', '.join(near[:6])}." if near else ""
+        unreadable = (
+            f" ({len(declared.unreadable)} declaration(s) could not be read: "
+            f"{'; '.join(declared.unreadable[:4])}.)"
+            if declared.unreadable
+            else ""
+        )
+        report.findings.append(
+            Finding(
+                workflow=path.name,
+                location=location,
+                message=(
+                    f"`cmake --build ... --target {candidate}` names a target no "
+                    f"CMake file in this tree declares{unreadable}"
+                ),
+                remedy=(
+                    "name a target that add_executable, add_library or "
+                    "add_custom_target (directly or through the tree's macros) "
+                    f"declares.{hint} The build stops at the first unknown "
+                    "target and runs nothing after it."
+                ),
+            )
+        )
+
+
 #: Non-vacuity floor (H7): the repository ships 14 workflow files.  Pinned so a
 #: deleted or wrong-path workflow set cannot leave the sweep reporting PASS over
 #: nothing -- the same zero-input vacuity the aggregating-gate audit carried.
 MIN_WORKFLOWS = 14
 
 
-def sweep(workflows_dir: Path) -> Report:
-    """Run every check across every workflow file."""
+def sweep(workflows_dir: Path, required: Collection[str] | None = None) -> Report:
+    """Run every check across every workflow file.
+
+    ``required`` is the ruleset's required-status-check list that
+    :func:`check_floating_labels` consults.  By default it is read from the
+    snapshot beside the workflow directory
+    (``.github/required-status-checks.json``); a directory with no snapshot
+    gets an empty list, so every floating label in it is a finding.
+    """
+    if required is None:
+        snapshot = workflows_dir.parent / "required-status-checks.json"
+        required = load_snapshot(snapshot) if snapshot.is_file() else []
     report = Report()
     paths = sorted(workflows_dir.glob("*.yml")) + sorted(workflows_dir.glob("*.yaml"))
     for path in paths:
@@ -1703,6 +2337,7 @@ def sweep(workflows_dir: Path) -> Report:
             )
             continue
         check_runner_labels(path, document, report)
+        check_floating_labels(path, document, report, required)
         check_inline_python(path, document, report)
         check_windows_quoting(path, document, report)
         check_shell_parseable(path, document, report)
@@ -1714,6 +2349,7 @@ def sweep(workflows_dir: Path) -> Report:
         check_gate_jobs_run_their_payload(path, document, report)
         check_skip_propagation(path, document, report)
         check_job_timeouts(path, document, report)
+        check_cmake_build_targets(path, document, report)
 
     # Non-vacuity floor (H7): an empty (or near-empty) workflow directory left
     # this sweep with no findings and reporting PASS -- the same zero-input
@@ -1752,7 +2388,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = sweep(args.workflows_dir)
 
     print(
-        f"Checked {report.labels_checked} runner label(s), "
+        f"Checked {report.labels_checked} runner label(s) "
+        f"({len(report.labels_floating_bound)} floating, held by the main ruleset), "
         f"{report.payloads_checked} inline python payload(s), "
         f"{report.windows_commands_checked} Windows command string(s), "
         f"{report.release_steps_checked} release-publishing step(s), "
@@ -1762,14 +2399,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"{report.pytest_steps_checked} pytest invocation(s), "
         f"{report.gate_required_jobs_checked} gate-required job(s), "
         f"{report.skip_chains_checked} job(s) below a conditional job, "
-        f"{report.job_timeouts_checked} job timeout(s)."
+        f"{report.job_timeouts_checked} job timeout(s), "
+        f"{report.build_targets_checked} cmake build target(s)."
     )
     if report.labels_unresolved:
-        # Reported, never counted as verified.  Silence here would read as
-        # "all labels checked" when some were not.
+        # Never counted as verified, and each is a finding below.
         print("\nRunner labels this checker could not resolve statically:")
         for entry in report.labels_unresolved:
             print(f"  ?  {entry}")
+    if report.labels_floating_bound:
+        # Tolerated, not verified as pinned: each one is a required context's
+        # name, and pinning it is the administrator's ruleset edit plus this
+        # tree's matrix edit in one change.
+        print("\nFloating runner labels the main ruleset holds (pin with the ruleset):")
+        for entry in report.labels_floating_bound:
+            print(f"  ~  {entry}")
 
     if report.ok:
         print("\nWORKFLOW COMMAND CHECK PASSED.")

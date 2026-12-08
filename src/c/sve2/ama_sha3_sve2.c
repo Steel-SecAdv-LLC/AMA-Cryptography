@@ -18,12 +18,15 @@
  * length".  They survived the commit that deleted the last intrinsic and
  * documented its removal 55 lines below, so the file contradicted itself.
  *
- * The dispatcher still installs this permutation over the genuinely
- * vectorised `ama_keccak_f1600_neon` whenever `dispatch_info.sha3 >=
+ * The dispatcher installs this permutation whenever `dispatch_info.sha3 >=
  * AMA_IMPL_SVE2`, and `ama_print_dispatch_info` reports the SHA-3 row as
  * "ARM SVE2".  That wiring is unchanged here — this comment describes it
  * rather than hiding it, so a reader benchmarking the SHA-3 row on an SVE2
- * part knows what they are measuring.
+ * part knows what they are measuring.  (Until 2026-12-05 this said it is
+ * installed "over the genuinely vectorised `ama_keccak_f1600_neon`".  That
+ * kernel is no longer a default on any host: it measured 2.4 to 3.2 times
+ * slower than the portable permutation on the Neoverse cores CI runs on,
+ * and the tier below this one is the scalar baseline.)
  *
  * Wired surface (`src/c/dispatch/ama_dispatch.c`):
  *   - `ama_keccak_f1600_sve2` — single-state permutation.
@@ -45,6 +48,7 @@
  * AI Co-Architects: Eris + | Eden ~ | Devin * | Claude @
  */
 
+#include "../internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
 #include "ama_cryptography.h"
 #include <stdint.h>
 #include <stddef.h>

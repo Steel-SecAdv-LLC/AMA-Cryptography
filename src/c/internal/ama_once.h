@@ -57,14 +57,43 @@
 
     typedef void (*ama_once_fn)(void);
 
+    /* The initialiser's address crosses InitOnceExecuteOnce's PVOID parameter
+     * through a union, not through a cast: ISO C defines no conversion
+     * between a function pointer and an object pointer (C11 6.3.2.3), and
+     * -Wpedantic said so at every call site of a MinGW build and at the
+     * trampoline of every file that has one, until 2026-12-05.  Both
+     * members are one machine word on every Windows target, and reading
+     * the other member reinterprets that word (C11 6.5.2.3), which is what
+     * the cast did.
+     *
+     * It is a union held in a register and not an object whose address is
+     * passed, on purpose.  The first form of this change passed `&local`:
+     * that made every function a call site is inlined into -- the public
+     * exit of every scrubbed entry point among them -- a stack-protector
+     * frame with a canary, a saved register and an alignment slot nothing
+     * writes, and tests/c/test_stack_wipe_coverage.c failed on the slot
+     * ("8 unwritten") under Wine before it was pushed. */
+    typedef union {
+        ama_once_fn fn;
+        PVOID pv;
+    } ama_once_arg;
+
+    static inline PVOID ama_once_arg_of(ama_once_fn fn) {
+        ama_once_arg arg;
+        arg.fn = fn;
+        return arg.pv;
+    }
+
     static BOOL CALLBACK ama_once_trampoline(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+        ama_once_arg arg;
         (void)once; (void)ctx;
-        ((ama_once_fn)param)();
+        arg.pv = param;
+        arg.fn();
         return TRUE;
     }
 
     #define AMA_CALL_ONCE(flag, fn) \
-        InitOnceExecuteOnce(&(flag), ama_once_trampoline, (PVOID)(fn), NULL)
+        InitOnceExecuteOnce(&(flag), ama_once_trampoline, ama_once_arg_of(fn), NULL)
 
 #else
     /* POSIX (Linux, macOS, BSDs): pthread_once */

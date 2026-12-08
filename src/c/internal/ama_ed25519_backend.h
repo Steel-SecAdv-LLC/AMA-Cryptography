@@ -31,7 +31,10 @@
 
 #include <stdint.h>
 
-#if defined(__GNUC__) || defined(__clang__)
+/* ELF and Mach-O visibility; a PE object has none (MinGW: "visibility
+ * attribute not supported in this configuration"), and a DLL exports only
+ * what is marked for export. */
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 #define AMA_ED25519_BACKEND_HIDDEN __attribute__((visibility("hidden")))
 #else
 #define AMA_ED25519_BACKEND_HIDDEN

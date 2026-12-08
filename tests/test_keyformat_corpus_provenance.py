@@ -179,6 +179,187 @@ def test_an_emptied_negative_corpus_is_caught(
 
 
 # ---------------------------------------------------------------------------
+# Issue #440: the positive half, and each record's own class
+# ---------------------------------------------------------------------------
+PQ_CORPORA = ["rfc9881_ml_dsa.json", "lamps_ml_kem.json"]
+
+
+def _rewrite(scratch: Path, filename: str, change: Any) -> list[dict[str, Any]]:
+    """Apply ``change`` to a scratch corpus's records; return them as written."""
+    path = scratch / filename
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data["records"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+    records: list[dict[str, Any]] = data["records"]
+    return records
+
+
+def _vendored(filename: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = json.loads((CORPUS / filename).read_text(encoding="utf-8"))[
+        "records"
+    ]
+    return records
+
+
+@pytest.mark.parametrize("filename", PQ_CORPORA)
+def test_a_corpus_with_no_valid_records_is_caught(
+    tool: ModuleType, scratch: Path, filename: str
+) -> None:
+    """The issue's mutation, exactly: every ``valid`` relabelled
+    ``inconsistent``, with payloads, record count, labels, sections and
+    provenance untouched.  The offline gate required the negative class and
+    never the positive one, and the upstream comparison did not read ``kind``.
+    Both now fail, and each says what moved."""
+
+    def relabel(records: list[dict[str, Any]]) -> None:
+        for record in records:
+            record["kind"] = "inconsistent"
+
+    mutated = _rewrite(scratch, filename, relabel)
+    assert len(mutated) == tool.EXPECTED_JSON[filename]["records"]
+    problems = [p for p in tool.verify_offline(scratch) if p.startswith(filename)]
+    assert any("carries no 'valid' records" in p for p in problems), problems
+    assert any("class composition" in p for p in problems), problems
+    relabelled = [p for p in problems if "kind is 'inconsistent', but its section" in p]
+    assert len(relabelled) == tool.EXPECTED_JSON[filename]["classes"]["valid"], problems
+
+    upstream = tool.compare_records(filename, mutated, _vendored(filename))
+    assert len(upstream) == tool.EXPECTED_JSON[filename]["classes"]["valid"], upstream
+    assert all("has kind='inconsistent'" in p and "makes it 'valid'" in p for p in upstream)
+
+
+@pytest.mark.parametrize("filename", PQ_CORPORA)
+def test_one_record_moved_between_the_classes_is_caught(
+    tool: ModuleType, scratch: Path, filename: str
+) -> None:
+    """Both classes still present, record count unchanged, one valid key now
+    tested as a bad one.  Class presence alone cannot see it."""
+
+    def relabel(records: list[dict[str, Any]]) -> None:
+        next(r for r in records if r["kind"] == "valid")["kind"] = "inconsistent"
+
+    mutated = _rewrite(scratch, filename, relabel)
+    problems = [p for p in tool.verify_offline(scratch) if p.startswith(filename)]
+    assert not any("carries no" in p for p in problems), problems
+    assert sum("kind is 'inconsistent', but its section" in p for p in problems) == 1, problems
+    assert any("class composition" in p for p in problems), problems
+    assert len(tool.compare_records(filename, mutated, _vendored(filename))) == 1
+
+
+@pytest.mark.parametrize("filename", PQ_CORPORA)
+def test_a_record_moved_with_its_heading_is_caught_by_the_count(
+    tool: ModuleType, scratch: Path, filename: str
+) -> None:
+    """A move made consistently -- heading, ``kind`` and ``arm`` together --
+    passes the per-record check, which only compares a record with itself.
+    The pinned composition is what refuses it offline; upstream refuses it
+    because no such record is published under that heading."""
+    bad_section = next(r["section"] for r in _vendored(filename) if r["kind"] == "inconsistent")
+
+    def move(records: list[dict[str, Any]]) -> None:
+        record = next(r for r in records if r["kind"] == "valid" and r["label"] == "PRIVATE KEY")
+        record.update(section=bad_section, kind="inconsistent", arm="unknown")
+
+    mutated = _rewrite(scratch, filename, move)
+    problems = [p for p in tool.verify_offline(scratch) if p.startswith(filename)]
+    assert len(problems) == 1 and "class composition" in problems[0], problems
+    upstream = tool.compare_records(filename, mutated, _vendored(filename))
+    assert any("is not in the upstream document" in p for p in upstream), upstream
+    assert any("upstream publishes" in p for p in upstream), upstream
+
+
+@pytest.mark.parametrize("filename", PQ_CORPORA)
+def test_a_relabelled_arm_is_caught(tool: ModuleType, scratch: Path, filename: str) -> None:
+    """``arm`` tells the round-trip test which CHOICE arm to re-emit, and was
+    compared by neither gate."""
+
+    def relabel(records: list[dict[str, Any]]) -> None:
+        next(r for r in records if r["arm"] == "seed")["arm"] = "expandedKey"
+
+    mutated = _rewrite(scratch, filename, relabel)
+    problems = [p for p in tool.verify_offline(scratch) if p.startswith(filename)]
+    assert len(problems) == 1 and "arm is 'expandedKey', but its section" in problems[0], problems
+    upstream = tool.compare_records(filename, mutated, _vendored(filename))
+    assert len(upstream) == 1 and "has arm='expandedKey'" in upstream[0], upstream
+
+
+def test_a_record_whose_heading_cannot_be_classified_is_reported_not_raised(
+    tool: ModuleType, scratch: Path
+) -> None:
+    def blank(records: list[dict[str, Any]]) -> None:
+        next(r for r in records if r["arm"] == "seed")["section"] = "C.9.  Nothing"
+
+    _rewrite(scratch, "rfc9881_ml_dsa.json", blank)
+    problems = tool.verify_offline(scratch)
+    assert any("cannot classify" in p for p in problems), problems
+
+
+def test_the_pinned_composition_is_the_vendored_one(tool: ModuleType) -> None:
+    """``classes`` is a pin, so it is held to the corpus it pins: every class
+    counted, both present, and the two summing to the record count."""
+    for filename, spec in tool.EXPECTED_JSON.items():
+        assert spec["needs_negative"] == ("classes" in spec), filename
+        if not spec["needs_negative"]:
+            continue
+        counted: dict[str, int] = {}
+        for record in _vendored(filename):
+            counted[record["kind"]] = counted.get(record["kind"], 0) + 1
+        assert counted == spec["classes"], filename
+        assert set(counted) == {"valid", "inconsistent"} and min(counted.values()) > 0
+        assert sum(counted.values()) == spec["records"]
+
+
+@pytest.mark.parametrize("filename", sorted(set(PQ_CORPORA) | {"rfc8554_hss_lms.json"}))
+def test_the_upstream_comparison_counts_and_reads_every_field(
+    tool: ModuleType, filename: str
+) -> None:
+    """Identical record lists agree in any order; a record carried twice, one
+    dropped, and a change to a field the old key never read each do not."""
+    vendored = _vendored(filename)
+    assert tool.compare_records(filename, vendored, vendored) == []
+    assert tool.compare_records(filename, vendored[::-1], vendored) == []
+
+    twice = tool.compare_records(filename, [*vendored, vendored[0]], vendored)
+    assert len(twice) == 1 and "more often than it is published" in twice[0], twice
+    dropped = tool.compare_records(filename, vendored[1:], vendored)
+    assert len(dropped) == 1 and "upstream publishes" in dropped[0], dropped
+
+    changed = [dict(r) for r in vendored]
+    field = "arm" if "arm" in changed[0] else "case"
+    changed[0][field] = "tampered"
+    problems = tool.compare_records(filename, changed, vendored)
+    assert len(problems) == 1 and f"has {field}='tampered'" in problems[0], problems
+
+
+def test_verify_upstream_applies_the_comparison_to_what_it_fetched(
+    tool: ModuleType, scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end, with the documents stood in for by the vendored records:
+    a clean corpus agrees, and the issue's relabelling is reported.  Without
+    this, ``compare_records`` could be right and ``verify_upstream`` not call
+    it."""
+
+    def published(filename: str) -> dict[str, Any]:
+        data: dict[str, Any] = json.loads((CORPUS / filename).read_text(encoding="utf-8"))
+        return data
+
+    monkeypatch.setattr(tool, "build_pq", published)
+    monkeypatch.setattr(tool, "build_okp", lambda: published("rfc8410_okp.json"))
+    monkeypatch.setattr(tool, "build_rfc9500_ec", lambda: published("rfc9500_ec.json"))
+    monkeypatch.setattr(tool, "build_rfc8554_hss_lms", lambda: published("rfc8554_hss_lms.json"))
+    assert tool.verify_upstream(scratch) == []
+
+    def relabel(records: list[dict[str, Any]]) -> None:
+        for record in records:
+            record["kind"] = "inconsistent"
+
+    _rewrite(scratch, "lamps_ml_kem.json", relabel)
+    problems = tool.verify_upstream(scratch)
+    assert len(problems) == tool.EXPECTED_JSON["lamps_ml_kem.json"]["classes"]["valid"], problems
+    assert all(p.startswith("lamps_ml_kem.json") and "has kind=" in p for p in problems)
+
+
+# ---------------------------------------------------------------------------
 # The tool's own expectations must stay tied to what is on disk
 # ---------------------------------------------------------------------------
 def test_every_expected_json_file_is_actually_produced(tool: ModuleType) -> None:

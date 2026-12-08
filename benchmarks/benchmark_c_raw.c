@@ -743,10 +743,13 @@ static bench_result_t bench_kyber_decaps(int iters, int warmup) {
  * two timings are directly comparable without re-entering the dispatch
  * indirection.
  *
- * Wired today only on SVE2; on AVX2/NEON hosts the slot is NULL and
- * the "(scalar)" and "(dispatch)" rows both measure the same compiler
- * auto-vectorised loop, which is intentional — it confirms the
- * autovectorizer is delivering on those tiers.
+ * Wired on AArch64 (NEON kernels since 2026-12-05, SVE2 ones above them);
+ * on an x86-64 host the slot is NULL and the "(scalar)" and "(dispatch)"
+ * rows both measure the same compiler auto-vectorised loop, which is
+ * intentional — it confirms the autovectorizer is delivering there.  On
+ * AArch64 the "(scalar)" row is this file's own loop, which the compiler
+ * may vectorise; the library's inline loop is compiled without the SIMD
+ * register file there and is not what that row times.
  *
  * IMPORTANT: a single poly_add over 256 int16_t is ~hundreds of
  * picoseconds on a modern core, so per-iteration `now_ns()` overhead
@@ -1862,10 +1865,10 @@ int main(int argc, char **argv) {
     BENCH_ROW(bench_kyber_decaps(iters_slow, warmup));
 
     /* --- ML-KEM-1024 poly helpers (scalar vs dispatched) ---
-     * Surfaces the SVE2 kyber_poly_{add,sub,reduce} win (if any) on
-     * ARMv9 hardware.  On AVX2/NEON hosts the dispatch slot is NULL
-     * and both rows time the same compiler auto-vectorised loop —
-     * the comparison is a no-op there.  Run as `iters_fast` because
+     * Surfaces the SVE2 or NEON kyber_poly_{add,sub,reduce} kernels
+     * on AArch64.  On x86-64 the dispatch slot is NULL and both rows
+     * time the same compiler auto-vectorised loop — the comparison
+     * is a no-op there.  Run as `iters_fast` because
      * each sample averages BENCH_INNER_LOOP=256 helper calls (the
      * single helper is sub-nanosecond on a modern core, well below
      * clock_gettime resolution). */

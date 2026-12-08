@@ -118,7 +118,7 @@ def test_real_tree_selects_a_substantial_file_set(tool_module: ModuleType) -> No
     selected = tool_module.selected_files(REPO_ROOT)
     assert len(selected) > 250, f"only {len(selected)} files selected"
     styles = {style for _, style in selected}
-    assert styles == {"hash", "c"}
+    assert styles == {"hash", "c", "semi"}
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +188,65 @@ def test_stale_shape_is_flagged(
     as non-compliant, with a reason naming what is wrong."""
     style = "c" if name.endswith((".c", ".h")) else "hash"
     assert tool_module.diagnose(body, style) == expected
+
+
+def test_assembly_sources_are_selected_and_held(tool_module: ModuleType, tmp_path: Path) -> None:
+    """A MASM source is tracked source: it is selected, and held to the header.
+
+    Until 2026-12-05 no rule selected ``.asm``.  The tree had two such files,
+    one of them the stack wipe of the Windows wheels under ``src/c``, and each
+    carried a header only because its author wrote one: delete it, and the
+    gate still reported every file clean.
+    """
+    selected = dict(tool_module.selected_files(REPO_ROOT))
+    assert selected["src/c/ama_stack_wipe_win64.asm"] == "semi"
+    assert selected["tests/c/residue_win64.asm"] == "semi"
+
+    canonical = (
+        "; Copyright (C) 2025-2026 Steel Security Advisors LLC\n"
+        "; SPDX-License-Identifier: Apache-2.0\n"
+        ";\n"
+        "; a routine\n"
+        ".code\n"
+        "END\n"
+    )
+    assert tool_module.diagnose(canonical, "semi") is None
+    assert tool_module.diagnose(".code\nEND\n", "semi") == "missing license header"
+    assert (
+        tool_module.diagnose(
+            "; Copyright 2025-2026 Steel Security Advisors LLC\n.code\nEND\n", "semi"
+        )
+        == "non-canonical license header"
+    )
+    residue = canonical.replace(".code\n", "; SPDX-License-Identifier: MIT\n.code\n")
+    assert (tool_module.diagnose(residue, "semi") or "").startswith("residual license text")
+
+    # End to end, on a git tree: flagged, rewritten in place, then clean, with
+    # the stale text gone and the code where it was.
+    root = _git_tree(
+        tmp_path / "masm",
+        {
+            "wipe.asm": "; Copyright 2025-2026 Steel Security Advisors LLC\n"
+            "; Licensed under the Apache License, Version 2.0\n"
+            ";\n"
+            "; what the file is\n"
+            ".code\n"
+            "END\n",
+            "bare.asm": ".code\nEND\n",
+        },
+    )
+    assert tool_module.main(["--check", "--root", str(root)]) == 1
+    assert tool_module.main(["--apply", "--root", str(root)]) == 0
+    assert tool_module.main(["--check", "--root", str(root)]) == 0
+    assert (root / "wipe.asm").read_text(encoding="utf-8") == (
+        "; Copyright (C) 2025-2026 Steel Security Advisors LLC\n"
+        "; SPDX-License-Identifier: Apache-2.0\n"
+        ";\n"
+        "; what the file is\n"
+        ".code\n"
+        "END\n"
+    )
+    assert (root / "bare.asm").read_text(encoding="utf-8").endswith(".code\nEND\n")
 
 
 def test_synthetic_tree_is_flagged_then_fixed(tool_module: ModuleType, tmp_path: Path) -> None:

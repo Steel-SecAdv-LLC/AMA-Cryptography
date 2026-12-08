@@ -795,8 +795,17 @@ RETIRED_CLAIMS: tuple[tuple[re.Pattern[str], str], ...] = (
         "for the SECRET digit (CPUID-gated by ama_has_avx2()).",
     ),
     (
+        re.compile(r"\bDouble[-\s]Helix\s+KDF\b", re.IGNORECASE),
+        "there is no Double-Helix KDF, experimental or otherwise. "
+        "ama_cryptography/double_helix_engine.py derives no key and says so "
+        "under its NON-CRYPTOGRAPHIC MODULE heading; the hybrid combiner is "
+        "HKDF-SHA3-256 and the package has no other (INVARIANT-19). "
+        "hybrid_combiner.py's docstring named one as the alternative it had "
+        "declined until 2026-12.",
+    ),
+    (
         re.compile(r"ClusterFuzzLite[^.\n]{0,80}\bOSS-Fuzz'?s infrastructure", re.IGNORECASE),
-        "ClusterFuzzLite runs on GitHub-hosted runners (runs-on: ubuntu-latest in "
+        "ClusterFuzzLite runs on GitHub-hosted runners (runs-on: ubuntu-26.04 in "
         ".github/workflows/clusterfuzzlite.yml), building in OSS-Fuzz's base-builder "
         "image; the project is not onboarded to OSS-Fuzz.",
     ),

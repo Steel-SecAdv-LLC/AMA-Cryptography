@@ -579,6 +579,12 @@ class TestAnUnoptimizedLibraryIsNotAMeasurement:
         historical failure, an unoptimized archive, and a probe that answered
         for its own translation unit reads 1 there.  The ``-O2`` row is the
         non-vacuity control.
+
+        ``src/c/ama_cpuid.c`` is linked into the same relocatable object
+        because ``ama_consttime.c`` does not link alone: its stack wipe reads
+        ``ama_regs_wipe_level()`` there.  With one unit the probe could not be
+        built, both rows read ``None``, and that is the answer this function
+        also gives for a library that exports no probe at all.
         """
         import shutil
         import subprocess
@@ -594,8 +600,10 @@ class TestAnUnoptimizedLibraryIsNotAMeasurement:
                 "-DAMA_TESTING_MODE",
                 f"-I{REPO_ROOT / 'include'}",
                 f"-I{REPO_ROOT / 'src' / 'c'}",
-                "-c",
+                "-r",
+                "-nostdlib",
                 str(REPO_ROOT / "src" / "c" / "ama_consttime.c"),
+                str(REPO_ROOT / "src" / "c" / "ama_cpuid.c"),
                 "-o",
                 str(obj),
             ],
@@ -704,6 +712,10 @@ class TestCalibration:
             # The private-key PEM / JWK codec, and BIP32's private child step.
             "base64",
             "secp256k1-seckey",
+            # HKDF over SHA3-256 and HMAC-SHA-2; the hardware AEAD tiers
+            # (AES-NI + PCLMULQDQ GCM, AVX2 ChaCha20 x8), unpinned and pinned.
+            "hkdf",
+            "aead-bulk",
         }
     )
 
@@ -922,6 +934,8 @@ ENTRY_POINTS: dict[str, str] = {
     # Decode is the side that reads secret CHARACTERS; the driver round-trips.
     "base64": "ama_base64_decode",
     "secp256k1-seckey": "ama_secp256k1_seckey_tweak_add",
+    "hkdf": "ama_hkdf_sha256",
+    "aead-bulk": "ama_aes256_gcm_encrypt",
 }
 
 
@@ -1000,6 +1014,17 @@ class TestEveryTargetMeasuresItsEntryPoint:
 #: fail a correct implementation; the taint target is its blocking instrument.
 TAINT_ONLY_ENTRY_POINTS: dict[str, str] = {
     "slhdsa-sign": "ama_slhdsa_sign",
+    # Rejection sampling (FIPS 204 Algorithm 7) varies the work per key and
+    # message; ExpandA from rho varies key generation's.
+    "ml-dsa-sign": "ama_ml_dsa_sign_ctx",
+    # SampleNTT rejection-samples A from rho, which derives from the seed.
+    "ml-kem-keygen": "ama_kyber_keypair_from_seed",
+    # Binding factors hash the group public key, the image of the secret, and
+    # feed the variable-time public-point multiply.
+    "frost-sign": "ama_frost_round2_sign",
+    # A union of the secret-taking entry points no other driver reached; the
+    # private-key check is the one its sweep found branching on a secret.
+    "api-surface": "ama_ml_kem_privkey_check",
 }
 
 
@@ -1077,8 +1102,352 @@ class TestTheSlhDsaTaintTarget:
         assert "ama_nistp_ecdh" in _calls(driver)
         assert driver.index("TAINT(sk") < driver.index("ama_nistp_ecdh(")
 
+    def test_the_nistp_taint_driver_runs_all_three_curves(self, tool: ModuleType) -> None:
+        """Each curve has its own limb count, reduction and MULX kernels.
+
+        The driver ran P-256 alone while CONSTANT_TIME_VERIFICATION.md
+        credited it with P-384 and P-521.  Measured 2026-12-04 with a
+        key-dependent branch planted in nistp_mont_mul for six limbs only,
+        then nine only: the P-256 driver passed both libraries, this one
+        fails both.
+        """
+        driver = _strip_c_comments(tool._TAINT_DRIVERS["nistp-ecdsa"])
+        runs = re.findall(r"run_curve\((AMA_NIST_CURVE_P\d+), (\d+), (\d+)\)", driver)
+        assert runs == [
+            ("AMA_NIST_CURVE_P256", "32", "32"),
+            ("AMA_NIST_CURVE_P384", "48", "48"),
+            ("AMA_NIST_CURVE_P521", "66", "64"),
+        ]
+        body = driver[driver.index("static int run_curve(") : driver.index("int main(void)")]
+        assert "TAINT(sk, n);" in body
+        for call in (
+            "ama_nistp_pubkey_from_privkey(curve, sk, pk)",
+            "ama_nistp_ecdsa_sign_raw(curve, digest, digest_len, sk, sig)",
+            "ama_nistp_ecdh(curve, sk, peer_pk, shared)",
+        ):
+            assert body.index("TAINT(sk, n);") < body.index(call), call
+        # The shared secret and the private key stay tainted to the end.
+        assert set(re.findall(r"UNTAINT\(([^,]+),", body)) == {"&rc", "sig"}
+
+    def test_the_ml_dsa_taint_driver_runs_every_parameter_set_and_both_signers(
+        self, tool: ModuleType
+    ) -> None:
+        """eta, gamma1, gamma2 and (k, l) select different code per set.
+
+        The driver ran ML-DSA-65's deterministic signer alone.  Measured
+        2026-12-04 with a branch on a secret coefficient planted in
+        dil_polyeta_pack's eta = 2 arm for k = 4 only, then k = 8 only: the
+        ML-DSA-65 driver passed both libraries, this one fails both.  The
+        hedged signer (FIPS 204 sec. 3.4) is what the approved-mode API calls.
+        """
+        driver = _strip_c_comments(tool._TAINT_DRIVERS["ml-dsa-sign"])
+        sets = re.findall(r"run_set\((AMA_ML_DSA_\d+),", driver)
+        assert sets == ["AMA_ML_DSA_44", "AMA_ML_DSA_65", "AMA_ML_DSA_87"]
+        body = driver[driver.index("static int run_set(") : driver.index("int main(void)")]
+        order = [
+            body.index("TAINT(xi, sizeof xi);"),
+            body.index("ama_ml_dsa_keypair_from_seed(ps, xi, pk, sk)"),
+            body.index("ama_ml_dsa_sign_ctx(ps, sig, &len"),
+            body.index("ama_ml_dsa_sign_hedged(ps, sig, &len"),
+        ]
+        assert order == sorted(order)
+        # The secret key is never untainted: only what FIPS 204 publishes.
+        assert set(re.findall(r"UNTAINT\(([^,]+),", body)) == {"&rc", "pk", "sig"}
+
 
 #: A spelled-out or numeric count, as prose states one ("the other thirteen").
+_PROFILE = """\
+# callgrind format
+version: 1
+creator: callgrind-3.22.0
+events: Ir
+fl=(1) driver.c
+fn=(1) main
+12 40
+cfn=(2) ama_chacha20poly1305_encrypt
+calls=1 0
+12 9000
+fn=(2)
+30 100
+cfn=(3) ama_chacha20_block_x8_avx2
+calls=1 0
+31 8000
+fn=(3)
+40 8000
+fn=(4) walk'2
+50 7
+"""
+
+
+class TestTheKernelATargetNamesMustHaveRun:
+    """The dispatcher confirming a pin says what it wired, not what ran.
+
+    ``aead-bulk`` named the AVX2 and NEON ChaCha20 x8 kernels and ran
+    256-byte messages, which never enter them; its count and taint lanes
+    passed over the scalar cipher (Copilot review, 2026-11-08).  Each lane now
+    reads which functions executed and refuses a run that missed a kernel its
+    target and pin name.  Measured 2026-11-10 on the real drivers and library
+    (x86-64, Valgrind 3.22): as dispatched and pinned to aes-gcm-aesni, both
+    lanes pass; with the two drivers put back to 256 bytes, both exit 2 naming
+    ``ama_chacha20_block_x8_avx2``.  These tests hold the decision; CI's own
+    runs of the target are what execute it against the library.
+    """
+
+    def test_a_profile_names_what_ran(self, tool: ModuleType, tmp_path: Path) -> None:
+        profile = tmp_path / "callgrind.out"
+        profile.write_text(_PROFILE, encoding="utf-8")
+        # Subjects and callees both, each name once however often it recurs,
+        # and a recursion level is not another function.
+        assert tool.executed_functions(profile) == {
+            "main",
+            "ama_chacha20poly1305_encrypt",
+            "ama_chacha20_block_x8_avx2",
+            "walk",
+        }
+
+    def test_which_kernels_a_run_must_reach(self, tool: ModuleType) -> None:
+        assert tool.required_kernels("ecdsa", None, "x86_64") == ()
+        assert tool.required_kernels("ecdsa", "kyber-ntt-avx2", "x86_64") == ()
+        assert tool.required_kernels("aead-bulk", None, "x86_64") == ("ama_chacha20_block_x8_avx2",)
+        # A target that names kernels, on an ISA it names none for.
+        assert tool.required_kernels("aead-bulk", None, "riscv64") == ()
+        # A pin nothing was named for is not "nothing to check".
+        assert tool.required_kernels("aead-bulk", "chacha20-avx2x8", "x86_64") is None
+        for target, rows in tool._REQUIRED_KERNELS.items():
+            assert target in tool._DRIVERS or target in tool._TAINT_DRIVERS
+            assert None in rows, f"{target} names no kernel for the dispatched run"
+
+    @pytest.mark.parametrize(
+        ("pin", "executed", "refused"),
+        [
+            (None, {"main", "ama_chacha20_block_x8_avx2"}, None),
+            (None, {"main", "ama_chacha20poly1305_encrypt"}, "did not execute"),
+            (None, None, "could not be read"),
+            ("aes-gcm-aesni", {"ama_aes256_gcm_encrypt_avx2"}, "ama_aes256_gcm_decrypt_avx2"),
+            (
+                "aes-gcm-aesni",
+                {"ama_aes256_gcm_encrypt_avx2", "ama_aes256_gcm_decrypt_avx2"},
+                None,
+            ),
+            ("chacha20-avx2x8", {"ama_chacha20_block_x8_avx2"}, "none for --dispatch-only"),
+        ],
+    )
+    def test_the_refusal(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        pin: Optional[str],
+        executed: Optional[set[str]],
+        refused: Optional[str],
+    ) -> None:
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        monkeypatch.setattr(tool, "_DISPATCH_ONLY", pin)
+        verdict = tool._kernels_refusal("aead-bulk", executed)
+        if refused is None:
+            assert verdict is None
+        else:
+            assert verdict is not None and refused in verdict
+        # A target that names no kernel is never refused, read or not.
+        assert tool._kernels_refusal("ecdsa", None) is None
+
+    @pytest.mark.parametrize(("ran", "expected"), [(True, 0), (False, 2)])
+    def test_the_count_lane_reads_the_profile_of_its_own_measurement(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        ran: bool,
+        expected: int,
+    ) -> None:
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        counts: dict[str, Optional[dict[str, int]]] = {k: _m(5_000_000) for k in tool.KEY_CLASSES}
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+
+        def _measured(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            kernel = "ama_chacha20_block_x8_avx2" if ran else "chacha20_block_scalar"
+            (workdir / "callgrind.out").write_text(
+                f"fn=(1) main\n1 1\ncfn=(2) {kernel}\ncalls=1 0\n1 1\n", encoding="utf-8"
+            )
+            return counts[key_class]
+
+        monkeypatch.setattr(tool, "_measure", _measured)
+        argv = ["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-bulk"]
+        assert tool.main(argv) == expected
+        if not ran:
+            assert "did not execute: ama_chacha20_block_x8_avx2" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(("ran", "expected"), [(True, 0), (False, 2)])
+    def test_the_taint_lane_replays_the_driver_to_see_what_ran(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        ran: bool,
+        expected: int,
+    ) -> None:
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        # The canary (TestTheTaintCanary) is the instrument's own precondition;
+        # this test is about the replay, so the instrument is taken as working.
+        monkeypatch.setattr(tool, "taint_canary_reports", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "_run_taint", lambda *a, **k: (0, ""))
+        replays: list[Path] = []
+
+        def _replayed(driver: Path, workdir: Path) -> set[str]:
+            replays.append(driver)
+            return {"main", "ama_chacha20_block_x8_avx2"} if ran else {"main"}
+
+        monkeypatch.setattr(tool, "_replay_functions", _replayed)
+        argv = ["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-bulk", "--taint"]
+        assert tool.main(argv) == expected
+        assert len(replays) == 1
+        if not ran:
+            assert "did not execute: ama_chacha20_block_x8_avx2" in capsys.readouterr().err
+        # A target that names no kernel costs no second run.
+        replays.clear()
+        argv[argv.index("aead-bulk")] = "x25519"
+        assert tool.main(argv) == 0 and not replays
+
+    @pytest.mark.parametrize(
+        ("target", "executed", "refused"),
+        [
+            ("x25519", {"main", "ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"}, None),
+            # The portable ladder: what ran before the flag existed.
+            ("x25519", {"main", "fe64_mul_purec_wrapper"}, "did not execute"),
+            ("x25519", {"main", "ama_x25519_fe64_mul_mulx"}, "ama_x25519_fe64_sq_mulx"),
+            ("x25519", None, "could not be read"),
+            ("nistp-ecdsa", {"main", "ama_nistp_mont_mul4_mulx"}, None),
+            ("nistp-ecdsa", {"main", "nistp_mont_mul"}, "ama_nistp_mont_mul4_mulx"),
+            # A target with no MULX kernel cannot be "measured under ADX".
+            ("kyber-decaps", {"main"}, "names none in _ASSUME_ADX_KERNELS"),
+        ],
+    )
+    def test_assume_adx_is_held_to_the_mulx_kernels(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        target: str,
+        executed: Optional[set[str]],
+        refused: Optional[str],
+    ) -> None:
+        """The library confirming AMA_TESTING_ASSUME_ADX=1 says what CPUID
+        reported, not which code ran.  Under the flag a run must have executed
+        the MULX+ADX kernels its target names, or it measured the portable
+        path it was meant to replace."""
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        monkeypatch.setattr(tool, "_DISPATCH_ONLY", None)
+        monkeypatch.setattr(tool, "_ASSUME_ADX", True)
+        assert tool.needs_function_record(target)
+        verdict = tool._kernels_refusal(target, executed)
+        if refused is None:
+            assert verdict is None
+        else:
+            assert verdict is not None and refused in verdict
+        # Without the flag none of these targets is asked which kernel ran.
+        monkeypatch.setattr(tool, "_ASSUME_ADX", False)
+        assert not tool.needs_function_record(target)
+        assert tool._kernels_refusal(target, executed) is None
+
+    def test_every_assume_adx_row_names_a_target_and_functions_of_the_tree(
+        self, tool: ModuleType
+    ) -> None:
+        sources = "\n".join(
+            path.read_text(encoding="utf-8") for path in (REPO_ROOT / "src" / "c").rglob("*.c")
+        )
+        for target, kernels in tool._ASSUME_ADX_KERNELS.items():
+            assert target in tool._DRIVERS and target in tool._TAINT_DRIVERS, target
+            assert kernels, target
+            for kernel in kernels:
+                assert re.search(rf"^void {kernel}\(", sources, re.M), kernel
+        # Every --assume-adx run of this tool the workflow makes has a row:
+        # one without would be INCONCLUSIVE in CI.
+        workflow = (REPO_ROOT / ".github" / "workflows" / "dudect.yml").read_text(encoding="utf-8")
+        flagged: set[str] = set()
+        for loop in re.finditer(r"for target in ([^;]*); do\n(.*?)\n\s*done\b", workflow, re.S):
+            body = loop.group(2).replace("\\\n", " ")
+            if "check_ghash_constant_time.py" in body and "--assume-adx" in body:
+                flagged.update(loop.group(1).split())
+        for line in workflow.replace("\\\n", " ").splitlines():
+            if "check_ghash_constant_time.py" in line and "--assume-adx" in line:
+                named = re.search(r"--target ([a-z0-9-]+)", line)
+                if named:
+                    flagged.add(named.group(1))
+        assert flagged == set(tool._ASSUME_ADX_KERNELS), flagged
+
+    @pytest.mark.parametrize("taint", [False, True], ids=["count", "taint"])
+    @pytest.mark.parametrize(("ran", "expected"), [(True, 0), (False, 2)])
+    def test_both_lanes_refuse_an_assume_adx_run_that_missed_its_kernel(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        taint: bool,
+        ran: bool,
+        expected: int,
+    ) -> None:
+        """Through ``main``: the library has confirmed the flag in both runs.
+        The one whose function record holds no MULX kernel is INCONCLUSIVE."""
+        monkeypatch.setattr(tool, "host_isa", lambda: "x86_64")
+        # main() assigns both; registering them here restores them afterwards.
+        monkeypatch.setattr(tool, "_ASSUME_ADX", False)
+        monkeypatch.setattr(tool, "_DISPATCH_ONLY", None)
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        monkeypatch.setattr(
+            tool, "_dispatch_wiring", lambda driver: [f"[AMA] {tool._ASSUME_ADX_HONOURED}"]
+        )
+        kernels = (
+            {"ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"}
+            if ran
+            else {"fe64_mul_purec_wrapper"}
+        )
+        counts: dict[str, Optional[dict[str, int]]] = {k: _m(5_000_000) for k in tool.KEY_CLASSES}
+
+        def _measured(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            calls = "".join(
+                f"cfn=({i}) {name}\ncalls=1 0\n1 1\n" for i, name in enumerate(sorted(kernels), 2)
+            )
+            (workdir / "callgrind.out").write_text(f"fn=(1) main\n1 1\n{calls}", encoding="utf-8")
+            return counts[key_class]
+
+        monkeypatch.setattr(tool, "_measure", _measured)
+        monkeypatch.setattr(tool, "taint_canary_reports", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "_run_taint", lambda *a, **k: (0, ""))
+        monkeypatch.setattr(tool, "_replay_functions", lambda driver, workdir: {"main"} | kernels)
+        argv = ["--lib", str(lib), "--include", str(tmp_path), "--target", "x25519"]
+        argv += ["--assume-adx"] + (["--taint"] if taint else [])
+        assert tool.main(argv) == expected
+        if not ran:
+            err = capsys.readouterr().err
+            assert "did not execute: ama_x25519_fe64_mul_mulx, ama_x25519_fe64_sq_mulx" in err
+
+
 _COUNT_WORD = (
     r"(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
     r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:-[a-z]+)?|\d+)"
@@ -1116,3 +1485,645 @@ class TestTheInventoryCountLivesInTheToolOnly:
             "the count lives in THRESHOLDS / _DOCUMENTED_TARGET_COUNT only:\n  "
             + "\n  ".join(offenders)
         )
+
+
+class TestTheTaintCanary:
+    """The Memcheck lane's positive control.
+
+    A clean taint run is a zero count, and a zero count is also what a broken
+    instrument produces -- a TAINT macro that marks nothing, a Valgrind that
+    tracks no definedness.  The lane therefore refuses a clean verdict unless
+    the canary, a branch on a value the library derived from a tainted byte,
+    was reported first.  Measured on this tree (2026-11-22): with TAINT
+    redefined as a no-op the canary reports 0 and the run exits 2; restored,
+    it reports 1 and the run proceeds.
+    """
+
+    def test_the_canary_branches_on_a_library_value_derived_from_a_tainted_byte(
+        self, tool: ModuleType
+    ) -> None:
+        body = _strip_c_comments(tool._TAINT_CANARY[len(tool._TAINT_PRELUDE) :])
+        assert tool._TAINT_CANARY.startswith(tool._TAINT_PRELUDE)
+        assert "TAINT(secret, sizeof secret);" in body
+        assert re.search(r"if \(ama_consttime_memcmp\(secret,", body)
+
+    @pytest.mark.parametrize("reports", [0, None])
+    def test_a_silent_canary_is_inconclusive_not_passing(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        reports: Optional[int],
+    ) -> None:
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "taint_canary_reports", lambda *a, **k: reports)
+        ran: list[Path] = []
+
+        def _clean_run(driver: Path, workdir: Path) -> tuple[int, str]:
+            ran.append(driver)
+            return 0, ""
+
+        monkeypatch.setattr(tool, "_run_taint", _clean_run)
+        rc = tool.main(
+            ["--lib", str(lib), "--include", str(tmp_path), "--target", "consttime", "--taint"]
+        )
+        assert rc == 2
+        assert ran == [], "the driver was run as if the instrument could see"
+
+    def test_a_reported_canary_lets_a_clean_run_pass(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "taint_canary_reports", lambda *a, **k: 1)
+        monkeypatch.setattr(tool, "_run_taint", lambda d, w: (0, ""))
+        rc = tool.main(
+            ["--lib", str(lib), "--include", str(tmp_path), "--target", "consttime", "--taint"]
+        )
+        assert rc == 0
+
+
+class TestMemcheckCanTranslateWhatItMeasures:
+    """The Memcheck run must not stop on code Valgrind cannot translate.
+
+    Valgrind's AArch64 back end can spill a 128-bit register only into the
+    first 4,096 bytes of its register block.  At its default of fifty guest
+    instructions a superblock, Memcheck with origin tracking needed more for
+    clang 18.1.3's ``ama_dilithium_invntt_neon`` and aborted (dudect.yml
+    ``secret-operand-check-arm64``, job 145903748599 on ``f2275a3``): the
+    gate's instrument stopped, and two targets were INCONCLUSIVE for a reason
+    that was not in the library.  The run bounds the superblock on that
+    architecture; these hold the bound in the command line, hold the x86-64
+    command line as it was, and hold the abort to a message that names it.
+
+    What they are, by section 6.4: the two command-line tests are PINs of the
+    command line (each fails when ``valgrind_translation_args`` is emptied or
+    made unconditional).  Whether Valgrind translates the library under the
+    bound is not something a test on this host can show: the AArch64 lane
+    that failed is that measurement.
+    """
+
+    @staticmethod
+    def _argv_of_one_run(
+        tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isa: str
+    ) -> list[str]:
+        seen: list[list[str]] = []
+
+        def _run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+            seen.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(tool, "host_isa", lambda: isa)
+        monkeypatch.setattr(tool.subprocess, "run", _run)
+        assert tool._run_taint(tmp_path / "driver", tmp_path) == (0, "")
+        assert len(seen) == 1
+        return seen[0]
+
+    def test_the_aarch64_run_bounds_the_superblock(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        argv = self._argv_of_one_run(tool, monkeypatch, tmp_path, "aarch64")
+        bound = f"--vex-guest-max-insns={tool._VALGRIND_AARCH64_GUEST_MAX_INSNS}"
+        assert argv.count(bound) == 1
+        # An option after the client program is the client's argument, not
+        # Valgrind's: the bound has to come before the driver to mean anything.
+        assert argv.index(bound) < argv.index(str(tmp_path / "driver"))
+        assert argv[-1] == str(tmp_path / "driver")
+
+    def test_the_x86_64_command_line_is_the_one_its_figures_were_measured_under(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        argv = self._argv_of_one_run(tool, monkeypatch, tmp_path, "x86_64")
+        assert argv == [
+            "valgrind",
+            "--tool=memcheck",
+            "-q",
+            "--undef-value-errors=yes",
+            "--track-origins=yes",
+            "--error-exitcode=99",
+            "--num-callers=12",
+            f"--log-file={tmp_path / 'memcheck.log'}",
+            str(tmp_path / "driver"),
+        ]
+
+    def test_the_bound_only_removes_what_the_aarch64_run_adds(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The two command lines differ by the bound and by nothing else.
+
+        Origin tracking is what fills the spill area, and turning it off
+        would also have made the abort go away, along with the origins the
+        reports are read by.
+        """
+        arm = self._argv_of_one_run(tool, monkeypatch, tmp_path, "aarch64")
+        x86 = self._argv_of_one_run(tool, monkeypatch, tmp_path, "x86_64")
+        assert [a for a in arm if not a.startswith("--vex-guest-max-insns=")] == x86
+
+    def test_the_bound_is_a_length_valgrind_accepts_below_its_default(
+        self, tool: ModuleType
+    ) -> None:
+        """RANGE: ``--vex-guest-max-insns`` takes 1 to 100 and defaults to 50."""
+        assert 1 <= tool._VALGRIND_AARCH64_GUEST_MAX_INSNS < 50
+        assert tool.valgrind_translation_args("aarch64") == [
+            f"--vex-guest-max-insns={tool._VALGRIND_AARCH64_GUEST_MAX_INSNS}"
+        ]
+        assert tool.valgrind_translation_args("x86_64") == []
+
+    def test_the_canary_runs_under_the_same_command_line(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The positive control is evidence only for the command line it ran.
+
+        If the canary were run some other way, a bound that blinded Memcheck
+        would leave the canary reported and the driver's clean run accepted.
+        """
+        ran: list[Path] = []
+
+        def _taint(driver: Path, workdir: Path) -> tuple[int, str]:
+            ran.append(driver)
+            return 1, ""
+
+        monkeypatch.setattr(tool, "build_driver", lambda *a, **k: (tmp_path / "canary-driver", ""))
+        monkeypatch.setattr(tool, "_run_taint", _taint)
+        assert tool.taint_canary_reports(tmp_path / "lib.a", tmp_path, "cc", tmp_path) == 1
+        assert ran == [tmp_path / "canary-driver"]
+
+    def test_a_back_end_abort_is_named_and_is_not_a_verdict(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The log of job 145903748599, and what the run says about it."""
+        (tmp_path / "memcheck.log").write_text(
+            "\nvex: priv/host_arm64_defs.c:2829 (genSpill_ARM64): "
+            "Assertion `offsetB < 4096' failed.\n"
+            "vex storage: T total 186303400 bytes allocated\n\n"
+            "valgrind: the 'impossible' happened:\n   LibVEX called failure_exit().\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""),
+        )
+        assert tool._run_taint(tmp_path / "driver", tmp_path) is None
+        said = capsys.readouterr().err
+        assert "did not run to completion" in said
+        assert "Valgrind stopping, not the driver" in said
+        assert "_VALGRIND_AARCH64_GUEST_MAX_INSNS" in said
+
+    def test_another_failed_run_is_not_called_a_back_end_abort(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Non-vacuity of the one above: the name is for that abort only."""
+        (tmp_path / "memcheck.log").write_text(
+            "==1== Process terminating with default action of signal 11 (SIGSEGV)\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=139, stdout="", stderr=""),
+        )
+        assert tool._run_taint(tmp_path / "driver", tmp_path) is None
+        said = capsys.readouterr().err
+        assert "did not run to completion" in said
+        assert "Valgrind stopping" not in said
+
+
+#: A driver with no library in it, for the instrument alone.  Its two classes
+#: read 32 bytes four times, each read after 128 KiB of other traffic has
+#: emptied the simulated first-level cache, so every read misses once for
+#: each 64-byte line the 32 bytes touch.  Built plain, class 'A' reads
+#: ``good`` and every other class reads ``bad``, forty bytes further up the
+#: same frame: the shape ``argon2id-verify`` had.  Built with ``ONE_BUFFER``
+#: both classes read ``good`` and the rejecting ones find one byte of it
+#: changed: the shape it has now.  ``lead`` and ``trail`` keep the two
+#: buffers 256 bytes from anything else the frame holds, so nothing but the
+#: reads touches their lines.  A third argument prints where ``good`` is.
+_ADDRESS_CONTROL = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t arena[1 << 17];
+static volatile unsigned sink;
+
+__attribute__((noinline)) static void churn(void) {
+    for (size_t i = 0; i < sizeof arena; i += 64)
+        arena[i] = (uint8_t)(arena[i] + 1u);
+}
+
+__attribute__((noinline)) static unsigned read32(const volatile uint8_t *p) {
+    unsigned a = 0;
+    for (int i = 0; i < 32; i++)
+        a += p[i];
+    return a;
+}
+
+int main(int argc, char **argv) {
+    struct {
+        uint8_t lead[256];
+        uint8_t good[32];
+        uint8_t gap[8];
+        uint8_t bad[32];
+        uint8_t trail[256];
+    } frame;
+    unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
+
+    memset(&frame, 0x5a, sizeof frame);
+    if (argc > 2) {
+        printf("%lu\n", (unsigned long)((uintptr_t)frame.good % 64u));
+        return 0;
+    }
+#ifdef ONE_BUFFER
+    frame.good[0] = (uint8_t)(frame.good[0] ^ flip);
+    const uint8_t *tag = frame.good;
+#else
+    frame.bad[0] = (uint8_t)(frame.bad[0] ^ 1u);
+    uintptr_t sel = (uintptr_t)0 - (uintptr_t)flip;
+    const uint8_t *tag =
+        (const uint8_t *)(((uintptr_t)frame.good & ~sel) | ((uintptr_t)frame.bad & sel));
+#endif
+    for (int i = 0; i < 4; i++) {
+        churn();
+        sink = sink ^ read32(tag);
+    }
+    return 0;
+}
+"""
+
+
+class TestTheVerdictDoesNotDependOnWhereTheStackStarts:
+    """The miss counts are taken at four starts of the stack, not at the one
+    the runner's environment happens to give.
+
+    ``argon2id-verify`` passed on ``f2275a3`` and failed on ``3a7bd9a``
+    (dudect.yml ``Scalar AES-GCM instruction-count invariance``, job
+    145941029524): D1 misses 2,601 for the accepting class and 2,605 for the
+    other seven, instructions and data references equal, reproduced in
+    reverse order.  Neither the library nor the driver had changed.  The
+    driver handed the accepting class one 32-byte stack array and the others
+    its neighbour, and a process's stack starts below its environment
+    strings: on one archive, 0, 16, 32 and 48 added bytes of environment gave
+    PASS, FAIL by 24, FAIL by 24, PASS.  The gate had been measuring one of
+    those four and reporting it as the property.
+
+    Two things hold it now.  The gate measures all four and any breach is
+    the verdict; and the four drivers that gave their classes different
+    objects give them one.  The tests below hold the first, with a control
+    that needs no library; the structural test holds the two shapes the
+    second has had, and says that is all it knows.
+    """
+
+    @staticmethod
+    def _stub_build(tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        lib = tmp_path / "libama_cryptography_test.a"
+        lib.write_bytes(b"")
+        monkeypatch.setattr(tool.shutil, "which", lambda _name: "/usr/bin/stub")
+        monkeypatch.setattr(
+            tool.subprocess,
+            "run",
+            lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(tool, "_library_is_optimized", lambda *a, **k: 1)
+        return lib
+
+    def test_the_offsets_are_the_places_a_frame_can_sit_in_a_cache_line(
+        self, tool: ModuleType
+    ) -> None:
+        """RANGE.  Sixteen bytes is the stack's alignment, the line is 64."""
+        lines = {int(flag.rsplit(",", 1)[1]) for flag in tool._CACHE_GEOMETRY}
+        assert lines == {64}, lines
+        assert tool._STACK_OFFSETS[0] == 0, "the first sweep is the one with nothing added"
+        assert sorted(offset % 64 for offset in tool._STACK_OFFSETS) == [0, 16, 32, 48]
+        assert len(set(tool._STACK_OFFSETS)) == len(tool._STACK_OFFSETS)
+
+    def test_the_driver_is_started_that_many_bytes_lower(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """What ``_measure`` hands Valgrind carries the padding, at every
+        offset: empty at 0, so only one entry's length ever moves."""
+        seen: list[dict[str, str]] = []
+
+        def _capture(argv: list[str], **kwargs: object) -> SimpleNamespace:
+            env = kwargs["env"]
+            assert isinstance(env, dict)
+            seen.append(env)
+            return _fake_proc(0)
+
+        monkeypatch.setattr(tool.subprocess, "run", _capture)
+        monkeypatch.setenv(tool._STACK_PAD_VARIABLE, "left over from the caller")
+        for offset in tool._STACK_OFFSETS:
+            monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+            assert tool._measure(tmp_path / "driver", "A", tmp_path) is not None
+        assert [len(env[tool._STACK_PAD_VARIABLE]) for env in seen] == list(tool._STACK_OFFSETS)
+        assert len({len(env) for env in seen}) == 1, "the number of entries moved as well"
+
+    def test_every_class_is_measured_at_every_offset(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+        seen: list[tuple[int, str]] = []
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            seen.append((tool._STACK_OFFSET, key_class))
+            return _m(11_628_800)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-verify"])
+        assert rc == 0
+        for offset in tool._STACK_OFFSETS:
+            assert {k for o, k in seen if o == offset} == set(tool.KEY_CLASSES), offset
+        assert tool._STACK_OFFSET == 0, "the offset outlived the run that set it"
+
+    @pytest.mark.parametrize("where", [16, 32, 48])
+    def test_a_delta_at_one_offset_is_the_verdict(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        where: int,
+    ) -> None:
+        """The CI failure, as the gate must now see it wherever it lies: one
+        class four misses apart at one start of the stack and equal at the
+        others, with nothing else different."""
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            apart = tool._STACK_OFFSET == where and key_class == tool.KEY_CLASSES[0]
+            return _m(1_405_805, d_refs=543_305, d1=2_601 if apart else 2_605, lld=1_973)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(
+            ["--lib", str(lib), "--include", str(tmp_path), "--target", "argon2id-verify"]
+        )
+        captured = capsys.readouterr()
+        assert rc == 1, captured.out + captured.err
+        assert "D1 misses by 4" in captured.err
+        assert f"stack started {where} bytes lower" in captured.err
+        before = ", ".join(f"+{o}" for o in tool._STACK_OFFSETS if o < where)
+        assert f"at {before} the same classes measured equal" in captured.err
+        assert tool._STACK_OFFSET == 0
+
+    def test_a_sweep_that_could_not_be_taken_is_not_a_pass(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Three clean sweeps do not answer for a fourth that did not run."""
+        lib = self._stub_build(tool, monkeypatch, tmp_path)
+        last = tool._STACK_OFFSETS[-1]
+
+        def _stub(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, int]]:
+            return None if tool._STACK_OFFSET == last else _m(11_628_800)
+
+        monkeypatch.setattr(tool, "_measure", _stub)
+        rc = tool.main(["--lib", str(lib), "--include", str(tmp_path), "--target", "aead-verify"])
+        captured = capsys.readouterr()
+        assert rc == 2, captured.out + captured.err
+        assert "PASSED" not in captured.out
+        assert f"stack started {last} bytes lower" in captured.err
+        assert tool._STACK_OFFSET == 0
+
+    def test_a_pass_says_how_many_starts_it_is_a_pass_at(
+        self,
+        tool: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        counts: dict[str, Optional[dict[str, int]]] = {k: _m(11_628_800) for k in tool.KEY_CLASSES}
+        assert _run_main(tool, monkeypatch, tmp_path, counts, target="aead-verify") == 0
+        out = capsys.readouterr().out
+        assert f"at each of {len(tool._STACK_OFFSETS)} starts of the stack" in out
+        for offset in tool._STACK_OFFSETS:
+            assert re.search(rf"^  \+{offset}\s+0\s+0\s+0\s+0$", out, re.MULTILINE), out
+
+    def test_no_count_driver_chooses_between_two_objects_by_class(self, tool: ModuleType) -> None:
+        """RANGE.  The two shapes a class-chosen address has had here: a
+        conditional between two named objects, and a pointer merged from two
+        by mask (which has no branch and is two addresses all the same).
+        A third shape would pass this; the sweep above is what would see it,
+        at the alignments where it shows."""
+        chosen = re.compile(r"\?\s*&?[A-Za-z_]\w*\s*:\s*&?[A-Za-z_]\w*\s*[;,)]")
+        merged = re.compile(r"\(uintptr_t\)\s*&?[A-Za-z_]\w*\s*&")
+        offenders = [
+            name
+            for name, source in tool._DRIVERS.items()
+            if chosen.search(_strip_c_comments(source)) or merged.search(_strip_c_comments(source))
+        ]
+        assert not offenders, offenders
+        assert chosen.search("const uint8_t *tag = (fill == 0x41u) ? tag_good : tag_bad;")
+        assert chosen.search("const ama_agent_binding_t *b = (fill == 0x41u) ? &good : &bad;")
+        assert chosen.search("memcpy(stage, (fill == 0x41u) ? ct : ct_bad, sizeof stage);")
+        assert merged.search("((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));")
+
+    @pytest.mark.requires_memcheck
+    def test_the_sweep_sees_two_buffers_and_clears_one(
+        self, tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The control, under the real instrument.  A driver that reads one
+        of two stack buffers by class is seen at one of the four starts at
+        least, with its instruction and data-reference counts equal at all of
+        them; the same driver reading one buffer is equal everywhere; and the
+        four starts are four different places in a line."""
+        import shutil
+        import subprocess
+
+        if shutil.which("valgrind") is None or shutil.which("cc") is None:
+            pytest.skip("valgrind or a C compiler is not installed")
+        source = tmp_path / "control.c"
+        source.write_text(_ADDRESS_CONTROL, encoding="utf-8")
+        built = {}
+        for name, define in (("two", []), ("one", ["-DONE_BUFFER"])):
+            built[name] = tmp_path / f"control-{name}"
+            subprocess.run(["cc", "-O2", *define, "-o", str(built[name]), str(source)], check=True)
+
+        def deltas(driver: Path) -> dict[int, dict[str, int]]:
+            found = {}
+            for offset in tool._STACK_OFFSETS:
+                monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+                accept = tool._measure(driver, tool.KEY_CLASSES[0], tmp_path)
+                reject = tool._measure(driver, tool.KEY_CLASSES[1], tmp_path)
+                assert accept is not None and reject is not None, offset
+                found[offset] = {name: abs(accept[name] - reject[name]) for name in accept}
+            return found
+
+        two = deltas(built["two"])
+        assert all(d["I refs"] == 0 and d["D refs"] == 0 for d in two.values()), two
+        assert any(d["D1 misses"] for d in two.values()), two
+        one = deltas(built["one"])
+        assert all(not any(d.values()) for d in one.values()), one
+
+        places = set()
+        for offset in tool._STACK_OFFSETS:
+            monkeypatch.setattr(tool, "_STACK_OFFSET", offset)
+            proc = subprocess.run(
+                ["valgrind", "-q", "--tool=none", str(built["two"]), "A", "where"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=tool._driver_env(),
+            )
+            places.add(int(proc.stdout.strip()))
+        assert len(places) == len(tool._STACK_OFFSETS), places
+
+
+# A stand-in for the two library calls the secp256k1-scalarmult count driver
+# makes, compiled at -O0, where neither compiler turns arithmetic into a
+# branch: what is left to count is the driver's own code.
+_SCALAR_STUB = r"""
+#include <stddef.h>
+#include <stdint.h>
+int ama_secp256k1_point_mul(const uint8_t k[32], const uint8_t x[32], const uint8_t y[32],
+                            uint8_t ox[32], uint8_t oy[32]) {
+    for (int i = 0; i < 32; i++) {
+        ox[i] = (uint8_t)(k[i] ^ x[i]);
+        oy[i] = (uint8_t)(k[i] ^ y[i]);
+    }
+    return 0;
+}
+void ama_consttime_copy(int condition, void *dst, const void *src, size_t len) {
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    uint8_t mask = (uint8_t)(0u - ((unsigned)condition & 1u));
+    for (size_t i = 0; i < len; i++)
+        d[i] = (uint8_t)(d[i] ^ ((d[i] ^ s[i]) & mask));
+}
+"""
+
+_DRIVER_COMPILERS = ("gcc", "clang")
+
+
+class TestADriverDoesNotSelectItsOwnSecret:
+    """The secp256k1-scalarmult driver chose between two scalars with a mask
+    it wrote as arithmetic.  gcc compiled that without a branch and clang 18.1
+    with one, in the driver's ``main``, so ``--cc clang`` failed a target
+    whose library was clean: I refs by 1, D refs by 1, on either archive.  The
+    driver now has ``ama_consttime_copy`` do the selecting."""
+
+    def test_no_count_driver_selects_with_a_mask_of_its_own(self, tool: ModuleType) -> None:
+        """RANGE: the shape that was compiled to a branch, ``(a & m) | (b &
+        ~m)`` in a driver's own text.  It says nothing of a select written
+        another way; the test below is the measurement."""
+        masked = re.compile(r"&\s*(?:\(\s*\w+\s*\)\s*)?~")
+        offenders = [
+            name
+            for name, source in tool._DRIVERS.items()
+            if masked.search(_strip_c_comments(source))
+        ]
+        assert not offenders, offenders
+        assert masked.search("k[i] = (uint8_t)((k_high[i] & mask) | (k_low[i] & (uint8_t)~mask));")
+        assert masked.search("out = (a & m) | (b & ~m);")
+
+    @pytest.mark.requires_memcheck
+    def test_the_scalar_driver_counts_the_same_under_each_compiler(
+        self, tool: ModuleType, tmp_path: Path
+    ) -> None:
+        """The driver's text, compiled by each of gcc and clang as the gate
+        compiles it and linked to the stub above, retires the same
+        instructions and makes the same data references for all eight
+        classes.  Measured 2026-12-06 on x86-64: with the masked select
+        restored this fails under clang 18.1 (245,901 against 245,900
+        instructions) and passes under gcc 13.3, so it is a PIN where the
+        compiler makes the branch and SMOKE where it does not."""
+        import os
+        import shutil
+        import subprocess
+
+        if shutil.which("valgrind") is None:
+            pytest.skip("valgrind is not installed")
+        present = [cc for cc in _DRIVER_COMPILERS if shutil.which(cc) is not None]
+        if os.environ.get("AMA_CI_REQUIRE_MEMCHECK", "").lower() in ("true", "1", "yes"):
+            assert present == list(_DRIVER_COMPILERS), present
+        if not present:
+            pytest.skip("neither gcc nor clang is installed")
+        for cc in present:
+            workdir = tmp_path / cc
+            workdir.mkdir()
+            (workdir / "stub.c").write_text(_SCALAR_STUB, encoding="utf-8")
+            subprocess.run(
+                [cc, "-O0", "-c", str(workdir / "stub.c"), "-o", str(workdir / "stub.o")],
+                check=True,
+            )
+            stub = workdir / "libstub.a"
+            subprocess.run(["ar", "rcs", str(stub), str(workdir / "stub.o")], check=True)
+            driver, why = tool.build_driver(
+                tool._DRIVERS["secp256k1-scalarmult"], stub, REPO_ROOT / "include", cc, workdir
+            )
+            assert driver is not None, why
+            counts = {}
+            for key_class in tool.KEY_CLASSES:
+                measured = tool._measure(driver, key_class, workdir)
+                assert measured is not None, (cc, key_class)
+                counts[key_class] = (measured["I refs"], measured["D refs"])
+            assert len(set(counts.values())) == 1, (cc, counts)
+
+    def test_both_compilers_are_installed_where_the_test_must_run(self) -> None:
+        """The test above asks for both compilers when AMA_CI_REQUIRE_MEMCHECK
+        is set, and each of the two jobs that set it installs clang by name
+        rather than counting on the runner image (INVARIANT-47)."""
+        ci = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        dudect = yaml.safe_load(DUDECT_WORKFLOW.read_text(encoding="utf-8"))
+        for steps in (
+            ci["jobs"]["security-checks"]["steps"],
+            dudect["jobs"]["secret-operand-check-arm64"]["steps"],
+        ):
+            installs = [
+                str(s.get("run", ""))
+                for s in steps
+                if ".github/scripts/apt-install.sh" in str(s.get("run", ""))
+            ]
+            named = [
+                line.split()
+                for run in installs
+                for line in run.splitlines()
+                if "apt-install.sh" in line
+            ]
+            assert any("clang" in words and "valgrind" in words for words in named), installs
+
+
+def test_the_address_control_runs_where_valgrind_is_provisioned() -> None:
+    """The control above skips without valgrind, and the two jobs that install
+    it and set AMA_CI_REQUIRE_MEMCHECK, one per architecture, both name this
+    module, so its skip there is a failure (INVARIANT-47)."""
+    ci = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    dudect = yaml.safe_load(DUDECT_WORKFLOW.read_text(encoding="utf-8"))
+    for steps in (
+        ci["jobs"]["security-checks"]["steps"],
+        dudect["jobs"]["secret-operand-check-arm64"]["steps"],
+    ):
+        step = next(s for s in steps if "-m requires_memcheck" in str(s.get("run", "")))
+        assert "tests/test_ghash_constant_time_gate.py" in step["run"], step["run"]
+        assert str((step.get("env") or {}).get("AMA_CI_REQUIRE_MEMCHECK")) == "1"

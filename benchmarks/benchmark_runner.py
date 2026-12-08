@@ -51,7 +51,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Sequence, cast
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -1807,6 +1807,61 @@ def _native_build_configuration() -> str:
         return f"{BUILD_CONFIGURATION_NOT_RECORDED}: {type(exc).__name__}: {exc}"
 
 
+def unmet_build_options(configuration: str, required: "Sequence[str]") -> "list[str]":
+    """The ``NAME=VALUE`` options in ``required`` that ``configuration`` does not record.
+
+    ``configuration`` is the provenance's "Build configuration" value: the
+    configure line of the CMake tree whose library has the measured object's
+    digest (:func:`_cmake_build_configuration`), or a sentence beginning
+    :data:`BUILD_CONFIGURATION_NOT_RECORDED`.  A floor is a statement about
+    one build, so a run that must be comparable with its baseline names the
+    options that build has, and ``main`` refuses to measure a library that is
+    not recorded as carrying them.
+
+    An option is met only by a whole ``-DNAME=VALUE`` argument of that line.
+    A configuration that is not recorded meets nothing: "could not establish
+    how this was built" is not "built as required".
+    """
+    recorded = _configure_arguments(configuration)
+    if recorded is None:
+        return list(required)
+    return [option for option in required if f"-D{option}" not in recorded]
+
+
+def _configure_arguments(configuration: str) -> "Optional[set[str]]":
+    """The ``-D`` arguments of a recorded configure line, or None if it has none.
+
+    :func:`_describe_cmake_tree` writes ``<compiler>; cmake <arguments> (from
+    <tree>)``, each argument quoted for a shell and the tree's path as it is.
+    Only the run of ``-D`` words that follows ``cmake`` is the configure
+    line.  This used to split the whole value and look anywhere in it, so the
+    path was read as arguments too: with ``AMA_ENABLE_NATIVE_ARCH=ON`` in the
+    cache and a build directory named ``probe -DAMA_ENABLE_NATIVE_ARCH=OFF
+    extra``, the OFF requirement was met by the directory's name (review of
+    3a7bd9a).  The words are read one at a time and the reading stops at
+    the first that is not an argument, so nothing in the path is parsed at
+    all.  A value this cannot take apart, or one with no arguments where
+    they belong, records nothing.
+    """
+    if configuration.startswith(BUILD_CONFIGURATION_NOT_RECORDED):
+        return None
+    compiler, separator, line = configuration.partition("; cmake ")
+    if not separator or not compiler.strip():
+        return None
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    arguments: set[str] = set()
+    try:
+        for word in lexer:
+            if not word.startswith("-D"):
+                break
+            arguments.add(word)
+    except ValueError:
+        return None
+    return arguments or None
+
+
 #: The dispatcher's own initialisation report, captured in the MEASURING
 #: process by :func:`capture_dispatch_report` before the first benchmark runs.
 #: ``None`` means nothing captured it (a direct call from a test, or an
@@ -2156,6 +2211,17 @@ def main() -> int:
         help="Fail if any selected baseline_value is zero.",
     )
     parser.add_argument(
+        "--require-build-option",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help=(
+            "Refuse to measure unless the loaded library's recorded CMake "
+            "configuration carries -DNAME=VALUE (repeatable).  A library whose "
+            "configuration is not recorded is refused too."
+        ),
+    )
+    parser.add_argument(
         "--markdown",
         type=Path,
         help="Path to write markdown report with tables and charts",
@@ -2190,6 +2256,19 @@ def main() -> int:
     print("AMA CRYPTOGRAPHY - BENCHMARK REGRESSION DETECTION")
     print("=" * 60)
     print()
+
+    # Before the first figure: the baseline's floors describe one build, and
+    # which library the package loaded is a search order's answer.
+    if args.require_build_option:
+        configuration = _native_build_configuration()
+        unmet = unmet_build_options(configuration, args.require_build_option)
+        if unmet:
+            print("ERROR: the loaded native library is not the build this run requires.")
+            print(f"  required:            {' '.join('-D' + o for o in args.require_build_option)}")
+            print(f"  not recorded for it: {' '.join('-D' + o for o in unmet)}")
+            print(f"  native backend:      {_native_backend_summary()}")
+            print(f"  build configuration: {configuration}")
+            return 2
 
     # Load baseline
     try:

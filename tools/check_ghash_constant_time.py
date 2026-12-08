@@ -72,7 +72,7 @@ compiler that does perform the conversion, not as a signal this gate reproduces 
 today's toolchain; the operative measurement is the per-target limits below (all
 zero), which the gate DOES reproduce on both gcc 13 and clang 18.
 
-Per-target limits are set from measurement, not from headroom: all TWENTY-THREE
+Per-target limits are set from measurement, not from headroom: all TWENTY-FIVE
 targets measure a cross-class delta of exactly zero under both gcc 13 and
 clang 18 at -O3, with a same-class floor of exactly zero, and every limit is
 0.  `ecdsa` was the last holdout — it carried a limit of 64 for the DER
@@ -93,13 +93,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import NamedTuple, Optional, Sequence, Union
 
 #: Fallback limit for a target with no entry in :data:`THRESHOLDS`.  Zero,
 #: because that is what a deterministic instrument measures on code with no
@@ -278,9 +279,11 @@ KEY_CLASSES = ("A", "Z", "m", "q", "0", "~", "!", "5")
 #: secure-memzero        0 / 0               0 / 0                0
 #: base64                0 / 0               0 / 0                0
 #: secp256k1-seckey      0 / 0               0 / 0                0
+#: hkdf                  0 / 0               0 / 0                0
+#: aead-bulk             0 / 0               0 / 0                0
 #: ===============  =================  ===================  ===============
 #:
-#: All twenty-three are exactly zero, on both compilers, with a same-class floor of
+#: All twenty-five are exactly zero, on both compilers, with a same-class floor of
 #: exactly zero — which is what "deterministic instrument" has to mean.  Their
 #: limit is 0.  A single retired instruction of cross-class
 #: difference in any of them falsifies the property the target states, and
@@ -326,7 +329,7 @@ KEY_CLASSES = ("A", "Z", "m", "q", "0", "~", "!", "5")
 #: comparison saw at least one short DER signature so it cannot pass over
 #: full-length cases alone.
 #:
-#: `x25519-batch` is the thirteenth of the twenty-three, and it exists because a
+#: `x25519-batch` is the thirteenth of the twenty-five, and it exists because a
 #: lane can be
 #: informational only where something else blocks.  `tests/c/test_dudect.c`
 #: registers seven info-only wall-clock lanes, and each one that names a reason
@@ -368,7 +371,7 @@ KEY_CLASSES = ("A", "Z", "m", "q", "0", "~", "!", "5")
 #: report a 1,744-instruction / 1,024-data-reference cross-class delta and exit
 #: 1.  The mutation was reverted.
 THRESHOLDS = {
-    # Every one of the twenty-three is invariant by construction and measures
+    # Every one of the twenty-five is invariant by construction and measures
     # exactly zero on both compilers; see the table above.  `ecdsa` was the
     # last holdout at 64, for the DER length term, and reached zero the way
     # `nistp-ecdsa` did: by signing through a fixed-width entry point.
@@ -431,12 +434,17 @@ THRESHOLDS = {
     # Both added 2026-10-08 with their measurement in the table above.
     "base64": 0,
     "secp256k1-seckey": 0,
+    # HKDF (SHA3-256 and HMAC-SHA-2) and the hardware AEAD tiers (AES-NI
+    # GCM, AVX2 ChaCha20 x8), added 2026-11-08 with their taint drivers;
+    # measured in the table above.
+    "hkdf": 0,
+    "aead-bulk": 0,
 }
 
 #: The prose above states this inventory's size in five present-tense places
-#: ("all TWENTY-THREE", "All twenty-three are exactly zero", "the thirteenth
-#: of the twenty-three", "Every one of the twenty-three", "across all
-#: twenty-three targets" / "the inventory is twenty-three" below MISS_THRESHOLD) — past-tense
+#: ("all TWENTY-FIVE", "All twenty-five are exactly zero", "the thirteenth
+#: of the twenty-five", "Every one of the twenty-five", "across all
+#: twenty-five targets" / "the inventory is twenty-five" below MISS_THRESHOLD) — past-tense
 #: records such as "the other thirteen sat at 0" describe the inventory at
 #: the moment they were measured and stay as written.  The count drifted
 #: before this check existed: at one point the same dict was
@@ -450,7 +458,7 @@ THRESHOLDS = {
 #: seventeen" while the table held twenty — so they no longer state a count
 #: at all, and tests/test_ghash_constant_time_gate.py fails if a comment
 #: under src/c or include that names this tool states one again.
-_DOCUMENTED_TARGET_COUNT = 23
+_DOCUMENTED_TARGET_COUNT = 25
 if len(THRESHOLDS) != _DOCUMENTED_TARGET_COUNT:
     raise SystemExit(
         f"check_ghash_constant_time.py: THRESHOLDS holds {len(THRESHOLDS)} "
@@ -533,6 +541,20 @@ int main(int argc, char **argv) {
 """
 
 _REMEDY = {
+    "aead-bulk": (
+        "The AES-NI GCM kernel (src/c/ama_aes_gcm_aesni.c), the AVX2 ChaCha20\n"
+        "x8 kernel (src/c/avx2/ama_chacha20_avx2.c) and Poly1305 must process\n"
+        "every block the public lengths imply with no key-dependent branch or\n"
+        "index. Run with --dispatch-only aes-gcm-aesni to separate the GCM\n"
+        "kernel from ChaCha, and --taint to see the site."
+    ),
+    "hkdf": (
+        "src/c/ama_hkdf.c and the HMAC cores under it (ama_hmac_sha256.c,\n"
+        "ama_hmac_sha384.c, ama_sha512.c, ama_sha3.c) must process every block\n"
+        "the public lengths imply and nothing that depends on the key bytes. A\n"
+        "delta means a key-dependent early exit or a branch in a hash core;\n"
+        "run --taint on the same target to see the site."
+    ),
     "base64": (
         "src/c/ama_base64.c maps every 6-bit group and every character through\n"
         "masked range arithmetic (in_range, eq_mask) and folds every validity\n"
@@ -555,7 +577,11 @@ _REMEDY = {
         "whose predicate is a bit of the scalar; see\n"
         "src/c/internal/ama_ct_barrier.h. If only the cache-miss columns\n"
         "moved, check that the driver stages its scalar into one aligned\n"
-        "buffer rather than pointing at one of two constants."
+        "buffer rather than pointing at one of two constants. If I refs moved\n"
+        "by one and D refs by one the other way, look at the driver's own\n"
+        "main before the library: a select written there as arithmetic was\n"
+        "compiled to a branch by clang 18.1, which is why the driver now\n"
+        "leaves the selecting to ama_consttime_copy."
     ),
     "consttime-lookup": (
         "ama_consttime_lookup in src/c/ama_consttime.c must scan the whole\n"
@@ -1025,28 +1051,31 @@ void ama_test_force_aes_gcm_scalar(void);
  * iteration count below, that regression is a ~ITERS-instruction
  * cross-class delta, two orders of magnitude above the threshold.
  *
- * The driver itself must be class-symmetric: the tag pointer is
- * selected with mask arithmetic, and the per-call return codes are
+ * The driver itself must be class-symmetric, in what it executes and
+ * in WHERE its data is: one tag buffer serves both verdicts, its first
+ * byte XORed with the class bit, and the per-call return codes are
  * folded into an accumulator (compared against the class's expected
  * code, itself derived by mask arithmetic) so verifying correctness
- * adds no class-dependent branch inside the measured loops.
+ * adds no class-dependent branch inside the measured loops.  Until
+ * 2026-12-06 there were two tag buffers and a pointer chosen between
+ * them by mask: no branch, and still two addresses (_STACK_OFFSETS).
  *
  * 500 iterations: a one-instruction-per-call regression amplifies to a
  * 500-instruction cross-class delta, far above the measured same-class
- * floor, while keeping the 10-run check inside the ARM job's budget under
- * valgrind.  The amplification is no longer what carries the sensitivity —
+ * floor, while keeping the check (ten runs at each of four starts of the
+ * stack) inside the ARM job's budget under valgrind.  The amplification is
+ * no longer what carries the sensitivity —
  * this target's limit is 0, so a single retired instruction of cross-class
  * difference fails it — but it still separates a real per-call divergence
  * from anything that could enter the count once, outside the loops. */
 enum { ITERS = 500 };
 
 int main(int argc, char **argv) {
-    uint8_t key[32], nonce[12], aad[32], tag_good[16], tag_bad[16];
+    uint8_t key[32], nonce[12], aad[32], tag[16];
     unsigned cls = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
-    uintptr_t bit = (uintptr_t)(cls & 1u);
-    uintptr_t sel = (uintptr_t)0 - bit;
+    unsigned bit = cls & 1u;
     /* AMA_SUCCESS == 0, so expected = VERIFY_FAILED iff bit is set. */
-    unsigned expected = (unsigned)AMA_ERROR_VERIFY_FAILED & (unsigned)(0 - (int)bit);
+    unsigned expected = (unsigned)AMA_ERROR_VERIFY_FAILED & (0u - bit);
     unsigned acc = 0;
 
     for (unsigned i = 0; i < sizeof key; i++)
@@ -1058,34 +1087,24 @@ int main(int argc, char **argv) {
 
     /* --- ChaCha20-Poly1305 --- */
     if (ama_chacha20poly1305_encrypt(key, nonce, NULL, 0,
-                                     aad, sizeof aad, NULL, tag_good) != AMA_SUCCESS)
+                                     aad, sizeof aad, NULL, tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] ^= 0x01;
-    {
-        const uint8_t *tag_use = (const uint8_t *)(
-            ((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));
-        for (int i = 0; i < ITERS; i++) {
-            ama_error_t rc = ama_chacha20poly1305_decrypt(
-                key, nonce, NULL, 0, aad, sizeof aad, tag_use, NULL);
-            acc |= (unsigned)rc ^ expected;
-        }
+    tag[0] = (uint8_t)(tag[0] ^ bit);
+    for (int i = 0; i < ITERS; i++) {
+        ama_error_t rc = ama_chacha20poly1305_decrypt(
+            key, nonce, NULL, 0, aad, sizeof aad, tag, NULL);
+        acc |= (unsigned)rc ^ expected;
     }
 
     /* --- AES-256-GCM (scalar path forced above) --- */
     if (ama_aes256_gcm_encrypt(key, nonce, NULL, 0,
-                               aad, sizeof aad, NULL, tag_good) != AMA_SUCCESS)
+                               aad, sizeof aad, NULL, tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] ^= 0x01;
-    {
-        const uint8_t *tag_use = (const uint8_t *)(
-            ((uintptr_t)tag_good & ~sel) | ((uintptr_t)tag_bad & sel));
-        for (int i = 0; i < ITERS; i++) {
-            ama_error_t rc = ama_aes256_gcm_decrypt(
-                key, nonce, NULL, 0, aad, sizeof aad, tag_use, NULL);
-            acc |= (unsigned)rc ^ expected;
-        }
+    tag[0] = (uint8_t)(tag[0] ^ bit);
+    for (int i = 0; i < ITERS; i++) {
+        ama_error_t rc = ama_aes256_gcm_decrypt(
+            key, nonce, NULL, 0, aad, sizeof aad, tag, NULL);
+        acc |= (unsigned)rc ^ expected;
     }
 
     /* One check, after all measured loops: a wrong return code on any
@@ -1246,9 +1265,12 @@ _AGENT_BINDING_DRIVER = r"""
  * Both classes must reach the same code path length for the count to be
  * comparable, so the driver checks the return value only against a sink and
  * never branches on it — a driver for a constant-time check has to be
- * constant-time too. */
+ * constant-time too.  And both must reach the same ADDRESSES for the miss
+ * counts to be comparable, so there is one binding, spoiled in place for the
+ * rejecting classes (until 2026-12-06 there were two and a pointer chosen
+ * between them; _STACK_OFFSETS). */
 int main(int argc, char **argv) {
-    ama_agent_binding_t good, bad;
+    ama_agent_binding_t binding;
     uint8_t instance_id[AMA_AGENT_INSTANCE_ID_BYTES];
     uint8_t profile[AMA_ETHICAL_PROFILE_BYTES];
     uint8_t authority_key[32];
@@ -1263,26 +1285,26 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < (unsigned)sizeof authority_key; i++)
         authority_key[i] = (uint8_t)(0x11u + i * 31u);
 
-    if (ama_agent_binding_init(&good, AMA_AGENT_LIFETIME_PERSISTENT,
+    if (ama_agent_binding_init(&binding, AMA_AGENT_LIFETIME_PERSISTENT,
                                (uint8_t)(AMA_AGENT_CAP_DATA_SIGN |
                                          AMA_AGENT_CAP_PERSISTENCE |
                                          AMA_AGENT_CAP_SELF_REPLICATE),
                                instance_id, profile) != AMA_SUCCESS) return 1;
-    if (ama_agent_binding_authorize(&good, authority_key,
+    if (ama_agent_binding_authorize(&binding, authority_key,
                                     sizeof authority_key) != AMA_SUCCESS) return 1;
 
-    memcpy(&bad, &good, sizeof bad);
-    bad.authorization[0] = (uint8_t)(bad.authorization[0] ^ 0x01u);
-
     /* Class 'A' is the accepting binding; every other class is the rejecting
-     * one.  The selection is a branchless pointer choice made ONCE, outside
-     * the measured loop, so the driver contributes no per-class instructions
-     * of its own. */
-    const ama_agent_binding_t *b = (fill == 0x41u) ? &good : &bad;
+     * one: the same object, its first authorization byte XORed with 1.  The
+     * flip is arithmetic on the class byte, done ONCE, outside the measured
+     * loop, so the driver contributes no per-class instructions of its own
+     * and no per-class address. */
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
+    binding.authorization[0] = (uint8_t)(binding.authorization[0] ^ flip);
 
     static volatile unsigned sink;
     for (int i = 0; i < 2000; i++) {
-        ama_error_t rc = ama_agent_binding_check(b, authority_key,
+        ama_error_t rc = ama_agent_binding_check(&binding, authority_key,
                                                  sizeof authority_key);
         sink = sink ^ (unsigned)rc;
     }
@@ -1314,30 +1336,39 @@ _ARGON2ID_VERIFY_DRIVER = r"""
  *
  * Minimal Argon2 cost (t = 1, m = 8 KiB, p = 1), as the wall-clock lane uses:
  * the property is the compare-and-return after the derivation, which the cost
- * parameters do not change.  The whole driver retires 1,415,002 instructions
- * (gcc 13, the setup derivation and four verifies), and four calls amplify a
- * one-instruction divergence to four.  The return value goes to a sink and is
- * never branched on. */
+ * parameters do not change.  The whole driver retires about 1.4 million
+ * instructions (the setup derivation and four verifies), and four calls
+ * amplify a one-instruction divergence to four.  The return value goes to a
+ * sink and is never branched on.
+ *
+ * ONE TAG BUFFER, AND THAT IS LOAD-BEARING.  Until 2026-12-06 the accepting
+ * class was handed `tag_good` and the others `tag_bad`, two adjacent 32-byte
+ * arrays.  Each derivation walks 8 KiB and evicts them, so every verify
+ * misses on the tag again, and how many lines a tag spans depends on where
+ * the stack starts: the two classes then differed by 24 D1 misses at two of
+ * the four alignments a frame can take in a cache line and by none at the
+ * other two, with the instruction and data-reference counts identical.  CI
+ * took the measurement at whichever alignment the runner's environment
+ * gave it (_STACK_OFFSETS).  The classes now share one address. */
 int main(int argc, char **argv) {
     static const uint8_t password[16] = "dudect-arg2pass";
     static const uint8_t salt[16] = "dudect-arg2salt!";
-    uint8_t tag_good[32], tag_bad[32];
+    uint8_t tag[32];
     unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    unsigned differs = fill ^ 0x41u;
+    unsigned flip = (differs | (0u - differs)) >> 31;
 
     if (ama_argon2id_legacy(password, sizeof password, salt, sizeof salt,
-                            1, 8, 1, tag_good, sizeof tag_good) != AMA_SUCCESS)
+                            1, 8, 1, tag, sizeof tag) != AMA_SUCCESS)
         return 1;
-    memcpy(tag_bad, tag_good, sizeof tag_bad);
-    tag_bad[0] = (uint8_t)(tag_bad[0] ^ 0x01u);
-
-    /* Selected ONCE, outside the measured loop. */
-    const uint8_t *tag = (fill == 0x41u) ? tag_good : tag_bad;
+    /* Arithmetic on the class byte, ONCE, outside the measured loop. */
+    tag[0] = (uint8_t)(tag[0] ^ flip);
 
     static volatile unsigned sink;
     for (int i = 0; i < 4; i++) {
         ama_error_t rc = ama_argon2id_legacy_verify(password, sizeof password,
                                                     salt, sizeof salt, 1, 8, 1,
-                                                    tag, sizeof tag_good);
+                                                    tag, sizeof tag);
         sink = sink ^ (unsigned)rc;
     }
     return 0;
@@ -1399,13 +1430,20 @@ _KYBER_DECAPS_DRIVER = r"""
  * buffer first collapses it to zero.  This is the same defect
  * tools/check_dudect_class_staging.py enforces against in the wall-clock
  * harnesses; a driver for a constant-time check has to be constant-time
- * too — and since the miss metrics landed, an unstaged driver FAILS this
- * gate rather than merely misleading its reader. */
+ * too — and since the miss metrics landed, an unstaged driver can FAIL this
+ * gate rather than merely misleading its reader.
+ *
+ * (Corrected 2026-12-06.  That sentence said such a driver "FAILS this
+ * gate".  It fails where the two buffers split a cache line differently and
+ * passes where they do not, and the gate measured one alignment of the
+ * stack: three other drivers stayed unstaged and passed.  It measures four
+ * now (_STACK_OFFSETS).  This driver also read its staged copy FROM one of
+ * two static arrays, chosen by class; the copy is now made from the one
+ * ciphertext and spoiled in place by a mask.) */
 int main(int argc, char **argv) {
     static uint8_t pk[AMA_KYBER_1024_PUBLIC_KEY_BYTES];
     static uint8_t sk[AMA_KYBER_1024_SECRET_KEY_BYTES];
     static uint8_t ct[AMA_KYBER_1024_CIPHERTEXT_BYTES];
-    static uint8_t ct_bad[AMA_KYBER_1024_CIPHERTEXT_BYTES];
     static _Alignas(64) uint8_t stage[AMA_KYBER_1024_CIPHERTEXT_BYTES];
     uint8_t ss[AMA_KYBER_1024_SHARED_SECRET_BYTES];
     uint8_t d[32], z[32];
@@ -1421,11 +1459,13 @@ int main(int argc, char **argv) {
     if (ama_kyber_keypair_from_seed(d, z, pk, sk) != AMA_SUCCESS) return 1;
     if (ama_kyber_encapsulate(pk, sizeof pk, ct, &ct_len, ss, sizeof ss) != AMA_SUCCESS) return 1;
 
-    memcpy(ct_bad, ct, sizeof ct_bad);
-    ct_bad[0] = (uint8_t)(ct_bad[0] ^ 0xFFu);
-
-    /* Select ONCE, outside the measured loop, and stage into one buffer. */
-    memcpy(stage, (fill == 0x41u) ? ct : ct_bad, sizeof stage);
+    /* One staged ciphertext for both verdicts: its first byte is XORed with
+     * 0xFF for the rejecting classes and with 0 for the accepting one,
+     * ONCE, outside the measured loop. */
+    unsigned differs = fill ^ 0x41u;
+    unsigned spoil = 0xFFu & (0u - ((differs | (0u - differs)) >> 31));
+    memcpy(stage, ct, sizeof stage);
+    stage[0] = (uint8_t)(stage[0] ^ spoil);
 
     static volatile unsigned sink;
     for (int i = 0; i < 60; i++) {
@@ -1907,22 +1947,38 @@ int main(int argc, char **argv) {
     };
     unsigned cls = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
 
-    /* STAGE the scalar into one aligned buffer with a branchless select.
+    /* STAGE the scalar into one aligned buffer, and let the LIBRARY do the
+     * selecting.
      *
      * `const uint8_t *k = (cls & 1u) ? k_high : k_low;` measured a real,
      * class-correlated delta: I refs and D refs were byte-identical across all
      * eight classes (16,020,312 / 3,835,717), and the D1/LL miss counts split
      * exactly along the odd/even classes at 1,661 vs 1,660.  That is not the
      * library — it is this driver handing the ladder a different ADDRESS per
-     * class, so the two constants sit in different cache lines.  Selecting the
-     * bytes into a single aligned destination is the same staging
-     * `dudect_stage_select` performs in tests/c/test_dudect.c, and for the same
-     * reason: the measurement must vary the secret, not where the secret
-     * lives. */
+     * class, so the two constants sit in different cache lines.
+     *
+     * The first remedy was a select written here as arithmetic,
+     * `k[i] = (k_high[i] & mask) | (k_low[i] & ~mask)`, and this comment
+     * called it branchless.  It is, when gcc compiles the driver, which is
+     * what CI does.  clang 18.1 at -O2 vectorises the loop and then BRANCHES
+     * on the mask for its second half (a `jae` on the carry `neg` left): one
+     * instruction more and one data reference fewer for an odd class, in
+     * `main`.  With `--cc clang` this target therefore FAILED, on the gcc
+     * archive and on the clang one, "I refs by 1, D refs by 1", with a remedy
+     * that sends the reader to the ladder in src/c/ama_secp256k1.c — which
+     * was never at fault (measured 2026-12-06; docs/constant-time-testing.md,
+     * "Where a driver's stack starts").  A mask written as arithmetic is a
+     * select to the optimiser, in a driver as in the library.
+     *
+     * So the driver no longer selects.  It copies one constant and has
+     * ama_consttime_copy lay the other over it or not: a call into the
+     * library, which the driver's compiler cannot see through, to a routine
+     * the `consttime-copy` target and the secret-operand gate hold on its
+     * own.  tests/test_ghash_constant_time_gate.py compiles this text with
+     * every compiler the host has and counts it against a stub. */
     _Alignas(64) uint8_t k[32];
-    const uint8_t mask = (uint8_t)-(uint8_t)(cls & 1u);
-    for (unsigned i = 0; i < sizeof k; i++)
-        k[i] = (uint8_t)((k_high[i] & mask) | (k_low[i] & (uint8_t)~mask));
+    memcpy(k, k_low, sizeof k);
+    ama_consttime_copy((int)(cls & 1u), k, k_high, sizeof k);
 
     uint8_t out_x[32], out_y[32];
     static volatile uint8_t sink;
@@ -2362,46 +2418,61 @@ int main(void) {
 """,
     "nistp-ecdsa": _TAINT_PRELUDE
     + r"""
-/* Secret: the P-256 private key.  Same shape as the secp256k1 driver: key
- * derivation and two raw signatures under taint, only the public outputs
- * untainted.  ECDH then runs under the same tainted key: it is the one entry
- * point in ama_nistp.c that feeds a SECRET scalar to the variable-base
- * windowed multiplier (key derivation and signing use the fixed-base comb),
- * and its scalar-range verdict and at-infinity flag are branches that
- * nistp_jac_to_affine's comment says every secret-scalar caller
- * declassifies.  The shared secret is secret, so it is never untainted. */
-int main(void) {
-    uint8_t sk[32], pk[65], sig[64], digest[32];
-    uint8_t peer_sk[32], peer_pk[64], shared[32];
-    for (unsigned i = 0; i < sizeof sk; i++)
+/* Secret: the private key, on each of the three curves in turn.  Same shape
+ * as the secp256k1 driver: key derivation and two raw signatures under taint,
+ * only the public outputs untainted.  ECDH then runs under the same tainted
+ * key: it is the one entry point in ama_nistp.c that feeds a SECRET scalar to
+ * the variable-base windowed multiplier (key derivation and signing use the
+ * fixed-base comb), and its scalar-range verdict and at-infinity flag are
+ * branches that nistp_jac_to_affine's comment says every secret-scalar caller
+ * declassifies.  The shared secret is secret, so it is never untainted.
+ *
+ * All three curves, because each has its own field arithmetic (its own limb
+ * count, reduction and, on x86-64, MULX kernels): P-256 passing says nothing
+ * about P-384 or P-521.  This driver ran P-256 alone until 2026-12, while
+ * CONSTANT_TIME_VERIFICATION.md credited it with all three; the first runs
+ * of the other two under taint reported nothing (gcc 13.3, x86-64). */
+static int run_curve(ama_nist_curve_t curve, size_t n, size_t digest_len) {
+    uint8_t sk[66], pk[133], sig[132], digest[64];
+    uint8_t peer_sk[66], peer_pk[132], shared[66];
+    for (unsigned i = 0; i < n; i++)
         sk[i] = (uint8_t)(0x41u * 31u + i * 167u + i * i * 13u);
-    for (unsigned i = 0; i < sizeof peer_sk; i++)
+    for (unsigned i = 0; i < n; i++)
         peer_sk[i] = (uint8_t)(0x5Au + i * 29u);
+    if (curve == AMA_NIST_CURVE_P521) {
+        /* A P-521 scalar is 521 bits in 66 octets: only the low bit of the
+         * first octet is in range.  Set before the key is tainted. */
+        sk[0] &= 0x01u;
+        peer_sk[0] &= 0x01u;
+    }
     memset(digest, 0x11, sizeof digest);
     /* The peer key pair is public: derived before anything is tainted. */
-    if (ama_nistp_pubkey_from_privkey(
-            AMA_NIST_CURVE_P256, peer_sk, peer_pk)
-            != AMA_SUCCESS) return 1;
-    TAINT(sk, sizeof sk);
+    if (ama_nistp_pubkey_from_privkey(curve, peer_sk, peer_pk) != AMA_SUCCESS) return 1;
+    TAINT(sk, n);
     static volatile uint8_t sink;
     {
-        ama_error_t rc = ama_nistp_pubkey_from_privkey(AMA_NIST_CURVE_P256, sk, pk);
+        ama_error_t rc = ama_nistp_pubkey_from_privkey(curve, sk, pk);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
     }
     for (int i = 0; i < 2; i++) {
-        ama_error_t rc = ama_nistp_ecdsa_sign_raw(
-            AMA_NIST_CURVE_P256, digest, sizeof digest, sk, sig);
+        ama_error_t rc = ama_nistp_ecdsa_sign_raw(curve, digest, digest_len, sk, sig);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
-        UNTAINT(sig, sizeof sig);
+        UNTAINT(sig, 2 * n);
         sink = (uint8_t)(sink ^ sig[0]);
     }
     {
-        ama_error_t rc = ama_nistp_ecdh(AMA_NIST_CURVE_P256, sk, peer_pk, shared);
+        ama_error_t rc = ama_nistp_ecdh(curve, sk, peer_pk, shared);
         UNTAINT(&rc, sizeof rc);
         if (rc != AMA_SUCCESS) return 1;
     }
+    return 0;
+}
+int main(void) {
+    if (run_curve(AMA_NIST_CURVE_P256, 32, 32)) return 1;
+    if (run_curve(AMA_NIST_CURVE_P384, 48, 48)) return 1;
+    if (run_curve(AMA_NIST_CURVE_P521, 66, 64)) return 1;
     return 0;
 }
 """,
@@ -2524,6 +2595,465 @@ int main(void) {
     return 0;
 }
 """,
+    "aead-bulk": _TAINT_PRELUDE
+    + r"""
+/* Secret: the key and the plaintext, through AES-256-GCM and
+ * ChaCha20-Poly1305 encrypt and decrypt over 768 bytes, on the tier the
+ * dispatcher selects (AES-NI + PCLMULQDQ GCM and the AVX2 ChaCha20 x8 kernel
+ * on an x86-64 host under Valgrind; CI also pins aes-gcm-aesni).  768 bytes
+ * because chacha20_xor enters the x8 kernel only for 512 bytes or more
+ * (src/c/ama_chacha20poly1305.c): at 256 it never ran, so the kernel this
+ * target names was not measured; 768 runs it once and the scalar tail four
+ * times, and check_ct_operand.py requires the x8 kernel to consume taint.  The
+ * ciphertext and tag are public outputs; the recovered plaintext stays
+ * tainted. */
+int main(void) {
+    uint8_t key[32], nonce[12], aad[32], tag[16];
+    static uint8_t pt[768], ct[768], back[768];
+    for (unsigned i = 0; i < (unsigned)sizeof key; i++)
+        key[i] = (uint8_t)(0x5Eu * 31u + i * 167u + i * i * 13u);
+    for (unsigned i = 0; i < (unsigned)sizeof pt; i++) pt[i] = (uint8_t)(i * 7u + 1u);
+    memset(nonce, 0x24, sizeof nonce);
+    memset(aad, 0x7B, sizeof aad);
+    TAINT(key, sizeof key);
+    TAINT(pt, sizeof pt);
+    static volatile uint8_t sink;
+    ama_error_t rc = ama_aes256_gcm_encrypt(key, nonce, pt, sizeof pt, aad, sizeof aad, ct, tag);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(ct, sizeof ct);
+    UNTAINT(tag, sizeof tag);
+    rc = ama_aes256_gcm_decrypt(key, nonce, ct, sizeof ct, aad, sizeof aad, tag, back);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    sink = (uint8_t)(sink ^ back[1]);
+    rc = ama_chacha20poly1305_encrypt(key, nonce, pt, sizeof pt, aad, sizeof aad, ct, tag);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(ct, sizeof ct);
+    UNTAINT(tag, sizeof tag);
+    rc = ama_chacha20poly1305_decrypt(key, nonce, ct, sizeof ct, aad, sizeof aad, tag, back);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    sink = (uint8_t)(sink ^ back[1]);
+    return 0;
+}
+""",
+    "ml-dsa-sign": _TAINT_PRELUDE
+    + r"""
+/* Secret: the key-generation seed xi, hence every secret the key holds
+ * (rho', K, s1, s2, t0) and every signing intermediate, for each of the three
+ * parameter sets in turn.  Key generation and two signatures run under taint:
+ * the deterministic variant with an empty context, and the hedged variant
+ * (FIPS 204 sec. 3.4) under a context string.  The library declassifies
+ * exactly what FIPS 204 publishes or what decides only a discarded candidate:
+ * rho (the public key's first field), c~ (the signature's first field), the
+ * accepted attempt's hint bits, each per-attempt rejection decision (sec.
+ * 3.6.1 note 3) and each RejBoundedPoly accept bit (src/c/ama_dilithium.c,
+ * dil_eta_accept); z, r0, c*t0 and every coefficient stay tainted.
+ *
+ * All three sets, because they do not run the same code: eta is 2 for
+ * ML-DSA-44 and -87 and 4 for -65 (a different RejBoundedPoly accept rule and
+ * a different secret-key packing), gamma1 and gamma2 differ (a different z
+ * packing and a different Decompose), and (k, l) set every loop bound.  This
+ * driver ran ML-DSA-65's deterministic signer alone until 2026-12; the first
+ * runs of the other sets and of the hedged signer reported nothing (gcc
+ * 13.3, x86-64, AVX2 NTT). */
+static int run_set(ama_ml_dsa_param_set_t ps, uint8_t *pk, size_t pk_len,
+                   uint8_t *sk, uint8_t *sig, size_t sig_len) {
+    static const uint8_t message[48] = "AMA Cryptography ML-DSA taint driver.";
+    static const uint8_t ctx[32] = "AMA ML-DSA taint driver context";
+    static volatile uint8_t sink;
+    uint8_t xi[32];
+    for (unsigned i = 0; i < 32u; i++) xi[i] = (uint8_t)(0x5Au + 37u * i);
+    TAINT(xi, sizeof xi);
+    ama_error_t rc = ama_ml_dsa_keypair_from_seed(ps, xi, pk, sk);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(pk, pk_len);
+    size_t len = sig_len;
+    rc = ama_ml_dsa_sign_ctx(ps, sig, &len, message, sizeof message, NULL, 0, sk);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(sig, sig_len);
+    sink = (uint8_t)(sink ^ sig[0]);
+    len = sig_len;
+    rc = ama_ml_dsa_sign_hedged(ps, sig, &len, message, sizeof message, ctx, 31, sk);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(sig, sig_len);
+    sink = (uint8_t)(sink ^ sig[0]);
+    return 0;
+}
+int main(void) {
+    static uint8_t pk[AMA_ML_DSA_87_PUBLIC_KEY_BYTES], sk[AMA_ML_DSA_87_SECRET_KEY_BYTES];
+    static uint8_t sig[AMA_ML_DSA_87_SIGNATURE_BYTES];
+    if (run_set(AMA_ML_DSA_44, pk, AMA_ML_DSA_44_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_44_SIGNATURE_BYTES)) return 1;
+    if (run_set(AMA_ML_DSA_65, pk, AMA_ML_DSA_65_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_65_SIGNATURE_BYTES)) return 1;
+    if (run_set(AMA_ML_DSA_87, pk, AMA_ML_DSA_87_PUBLIC_KEY_BYTES, sk, sig,
+                AMA_ML_DSA_87_SIGNATURE_BYTES)) return 1;
+    return 0;
+}
+""",
+    "ml-kem-keygen": _TAINT_PRELUDE
+    + r"""
+/* AMA_TESTING_MODE seam (src/c/internal/ama_testing_exports.h). */
+ama_error_t ama_kyber_test_encapsulate_derand(ama_ml_kem_param_set_t ps,
+                                              const uint8_t *pk, size_t pk_len,
+                                              const uint8_t m[32],
+                                              uint8_t *ct, size_t *ct_len,
+                                              uint8_t *ss, size_t ss_len);
+/* Secret: the ML-KEM-1024 key-generation seeds d and z, then the
+ * encapsulation randomness m.  (kyber-decaps keeps the decapsulation key
+ * secret; this target covers the two other algorithms.)  rho, the
+ * encapsulation key's trailing field, is declassified at its computation
+ * because SampleNTT rejection-samples A from it; sigma, s, e, m and the
+ * shared secret stay tainted. */
+int main(void) {
+    static uint8_t pk[AMA_ML_KEM_1024_PUBLIC_KEY_BYTES], sk[AMA_ML_KEM_1024_SECRET_KEY_BYTES];
+    static uint8_t ct[AMA_ML_KEM_1024_CIPHERTEXT_BYTES];
+    uint8_t d[32], z[32], m[32], ss[32];
+    for (unsigned i = 0; i < 32u; i++) {
+        d[i] = (uint8_t)(0x11u + 3u * i);
+        z[i] = (uint8_t)(0x77u + i);
+        m[i] = (uint8_t)(0xA5u ^ (7u * i));
+    }
+    TAINT(d, sizeof d);
+    TAINT(z, sizeof z);
+    ama_error_t rc = ama_kyber_keypair_from_seed(d, z, pk, sk);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(pk, sizeof pk);
+    TAINT(m, sizeof m);
+    size_t ct_len = sizeof ct;
+    rc = ama_kyber_test_encapsulate_derand(AMA_ML_KEM_1024, pk, sizeof pk, m, ct, &ct_len,
+                                           ss, sizeof ss);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(ct, sizeof ct);
+    static volatile uint8_t sink;
+    sink = (uint8_t)(sink ^ ss[0]);
+    return 0;
+}
+""",
+    "hkdf": _TAINT_PRELUDE
+    + r"""
+/* Secret: the input keying material, through ama_hkdf (SHA3-256) and HKDF
+ * over HMAC-SHA-256/-384/-512, plus each HMAC called directly with a 300-byte
+ * secret KEY.  In HKDF the IKM is HMAC's message (Extract is keyed by the
+ * salt, Expand by the digest-sized PRK), so a long IKM never reached HMAC's
+ * longer-than-a-block key path (the key hashed first); the direct calls do,
+ * for every block size (64, 128 and 136 bytes).
+ *
+ * Then every public hash and XOF entry point over a 400-byte secret as its
+ * MESSAGE, one-shot and incremental.  Four hundred bytes is more than two
+ * blocks of the widest rate (SHAKE128's 168), so each absorb loop runs a
+ * second time on a state the first block made secret and the padded last
+ * block is XORed into one too, and the incremental calls split it at 77,
+ * inside a block of every rate.  Until 2026-12-05 no driver did: the hashes
+ * were reached as the KDFs and the signature schemes call them, and
+ * ama_sha3_512 only ever saw one block.  The compiler that builds the Linux
+ * wheels loaded that function's state two lanes at a time with MOVHPS,
+ * which Intel's list does not name, and the instruction met a secret only
+ * from the second block on (CMakeLists.txt, at the per-source options of
+ * src/c/ama_sha3.c). */
+#define RC_OK(call)                             \
+    do {                                        \
+        rc = (call);                            \
+        UNTAINT(&rc, sizeof rc);                \
+        if (rc != AMA_SUCCESS) return 1;        \
+    } while (0)
+int main(void) {
+    uint8_t ikm[64], okm[96], salt[32], info[24];
+    static uint8_t big[300];
+    for (unsigned i = 0; i < (unsigned)sizeof ikm; i++)
+        ikm[i] = (uint8_t)(0x41u * 31u + i * 167u + i * i * 13u);
+    for (unsigned i = 0; i < (unsigned)sizeof big; i++) big[i] = (uint8_t)(i * 151u);
+    memset(salt, 0x5A, sizeof salt);
+    memset(info, 0x0F, sizeof info);
+    TAINT(ikm, sizeof ikm);
+    TAINT(big, sizeof big);
+    ama_error_t rc;
+    rc = ama_hkdf(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm, sizeof okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hkdf_sha256(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm, sizeof okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hkdf_sha384(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm, sizeof okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hkdf_sha512(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm, sizeof okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hkdf_sha256(NULL, 0, big, sizeof big, NULL, 0, okm, 32);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    ama_hmac_sha256(big, sizeof big, info, sizeof info, okm);
+    rc = ama_hmac_sha3_256(big, sizeof big, info, sizeof info, okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hmac_sha384(big, sizeof big, info, sizeof info, okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    rc = ama_hmac_sha512(big, sizeof big, info, sizeof info, okm);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    {
+        static uint8_t msg[400];
+        uint8_t dg[64], xof[200];
+        ama_sha3_ctx ctx;
+        for (unsigned i = 0; i < (unsigned)sizeof msg; i++) msg[i] = (uint8_t)(i * 113u + 7u);
+        TAINT(msg, sizeof msg);
+        RC_OK(ama_sha3_256(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_384(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_512(msg, sizeof msg, dg));
+        RC_OK(ama_shake128(msg, sizeof msg, xof, sizeof xof));
+        RC_OK(ama_shake256(msg, sizeof msg, xof, sizeof xof));
+        ama_sha256(dg, msg, sizeof msg);
+        RC_OK(ama_sha384(msg, sizeof msg, dg));
+        RC_OK(ama_sha512(msg, sizeof msg, dg));
+        ama_ed25519_sha512(msg, sizeof msg, dg);
+        RC_OK(ama_ascon_hash256(msg, sizeof msg, dg));
+        RC_OK(ama_sha3_init(&ctx));
+        RC_OK(ama_sha3_update(&ctx, msg, 77));
+        RC_OK(ama_sha3_update(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_sha3_final(&ctx, dg));
+        RC_OK(ama_sha3_512_init(&ctx));
+        RC_OK(ama_sha3_512_update(&ctx, msg, 77));
+        RC_OK(ama_sha3_512_update(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_sha3_512_final(&ctx, dg));
+        RC_OK(ama_shake256_inc_init(&ctx));
+        RC_OK(ama_shake256_inc_absorb(&ctx, msg, 77));
+        RC_OK(ama_shake256_inc_absorb(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_shake256_inc_finalize(&ctx));
+        RC_OK(ama_shake256_inc_squeeze(&ctx, xof, sizeof xof));
+        RC_OK(ama_shake128_inc_init(&ctx));
+        RC_OK(ama_shake128_inc_absorb(&ctx, msg, 77));
+        RC_OK(ama_shake128_inc_absorb(&ctx, msg + 77, sizeof msg - 77));
+        RC_OK(ama_shake128_inc_finalize(&ctx));
+        RC_OK(ama_shake128_inc_squeeze(&ctx, xof, sizeof xof));
+        okm[1] = (uint8_t)(dg[0] ^ xof[0]);
+    }
+    static volatile uint8_t sink;
+    sink = (uint8_t)(sink ^ okm[0] ^ okm[1]);
+    return 0;
+}
+""",
+    "frost-sign": _TAINT_PRELUDE
+    + r"""
+/* Secret: the FROST group secret (hence every share) and each signer's nonce
+ * pair.  The group public key, the public halves of the shares and the
+ * round-1 commitments are public and untainted.  The library branches only
+ * on verdicts it returns (src/c/ama_frost.c; internal/ama_ct_declassify.h). */
+int main(void) {
+    uint8_t secret[32], gpk[32], shares[3 * AMA_FROST_SHARE_BYTES];
+    uint8_t nonce[2][AMA_FROST_NONCE_BYTES], comm[2 * AMA_FROST_COMMITMENT_BYTES];
+    uint8_t sig[AMA_FROST_SIG_SHARE_BYTES];
+    static const uint8_t idx[2] = {1, 2};
+    static const uint8_t message[32] = "AMA FROST taint driver message";
+    for (unsigned i = 0; i < 32u; i++) secret[i] = (uint8_t)(0x21u + 5u * i);
+    secret[31] &= 0x0F;
+    TAINT(secret, sizeof secret);
+    ama_error_t rc = ama_frost_keygen_trusted_dealer(2, 3, gpk, shares, secret);
+    UNTAINT(&rc, sizeof rc);
+    if (rc != AMA_SUCCESS) return 1;
+    UNTAINT(gpk, sizeof gpk);
+    for (int p = 0; p < 3; p++) UNTAINT(shares + p * AMA_FROST_SHARE_BYTES + 32, 32);
+    for (int p = 0; p < 2; p++) {
+        rc = ama_frost_round1_commit(nonce[p], comm + p * AMA_FROST_COMMITMENT_BYTES,
+                                     shares + p * AMA_FROST_SHARE_BYTES);
+        UNTAINT(&rc, sizeof rc);
+        if (rc != AMA_SUCCESS) return 1;
+        UNTAINT(comm + p * AMA_FROST_COMMITMENT_BYTES, AMA_FROST_COMMITMENT_BYTES);
+        TAINT(nonce[p], sizeof nonce[p]);
+    }
+    static volatile uint8_t sink;
+    for (int p = 0; p < 2; p++) {
+        rc = ama_frost_round2_sign(sig, message, sizeof message,
+                                   shares + p * AMA_FROST_SHARE_BYTES, idx[p], nonce[p],
+                                   comm, idx, 2, gpk);
+        UNTAINT(&rc, sizeof rc);
+        if (rc != AMA_SUCCESS) return 1;
+        UNTAINT(sig, sizeof sig);
+        sink = (uint8_t)(sink ^ sig[0]);
+    }
+    return 0;
+}
+""",
+    "api-surface": _TAINT_PRELUDE
+    + r"""
+/* Every public entry point that takes secret material and that no other
+ * taint driver reached (2026-11-22 sweep of include/ama_cryptography.h).
+ * Before the declassification points this driver relies on existed, six of
+ * these sections failed: Ascon-AEAD128 decrypt (1 report), the DER-encoding
+ * ECDSA signers -- P-256 hedged and _ex, secp256k1 -- (4 each), ML-DSA and
+ * ML-KEM pubkey_from_privkey / privkey_check (3 and 1 each), every one a
+ * branch on a value the call publishes (a returned verdict, or the r and s it
+ * encodes) that nothing declassified.  Each section taints only the secret
+ * half of its input; a public half (an ML-DSA rho or tr, an ML-KEM ek and
+ * H(ek)) is left defined because the library may branch on it. */
+#define RC(x)                                                     \
+    do {                                                          \
+        ama_error_t rc_ = (x);                                    \
+        UNTAINT(&rc_, sizeof rc_);                                \
+        if (rc_ != AMA_SUCCESS) return 1;                         \
+    } while (0)
+int main(void) {
+    static volatile uint8_t sink;
+    uint8_t key[64], out[256], salt[16], msg[48];
+    for (unsigned i = 0; i < (unsigned)sizeof key; i++) key[i] = (uint8_t)(0x31u + 7u * i);
+    memset(salt, 0x5A, sizeof salt);
+    memset(msg, 0x17, sizeof msg);
+
+    /* HMAC over a split message; PBKDF2 over both hashes (password secret). */
+    uint8_t pw[40];
+    memcpy(pw, key, sizeof pw);
+    TAINT(pw, sizeof pw);
+    ama_hmac_sha256_2(pw, sizeof pw, msg, 20, msg + 20, 28, out);
+    RC(ama_pbkdf2_hmac_sha256(pw, sizeof pw, salt, sizeof salt, 3, out, 70));
+    RC(ama_pbkdf2_hmac_sha512(pw, sizeof pw, salt, sizeof salt, 3, out, 130));
+    sink = (uint8_t)(sink ^ out[0]);
+
+    /* Ed25519 fixed-base multiple of a secret scalar. */
+    {
+        uint8_t sc[32];
+        memcpy(sc, key, 32);
+        sc[31] &= 0x0F;
+        TAINT(sc, sizeof sc);
+        RC(ama_ed25519_point_from_scalar(out, sc));
+        sink = (uint8_t)(sink ^ out[0]);
+    }
+
+    /* Ascon-AEAD128 decrypt under a secret key (verify-then-decrypt). */
+    {
+        uint8_t k[AMA_ASCON_AEAD128_KEY_LEN], n[AMA_ASCON_AEAD128_NONCE_LEN];
+        uint8_t ct[48], tag[AMA_ASCON_AEAD128_TAG_LEN], pt[48];
+        memcpy(k, key, sizeof k);
+        memset(n, 1, sizeof n);
+        RC(ama_ascon_aead128_encrypt(k, n, msg, sizeof msg, salt, sizeof salt, ct, tag));
+        TAINT(k, sizeof k);
+        RC(ama_ascon_aead128_decrypt(k, n, ct, sizeof ct, salt, sizeof salt, tag, pt));
+        sink = (uint8_t)(sink ^ pt[0]);
+    }
+
+    /* P-256: public key, and the three signers not reached elsewhere. */
+    {
+        uint8_t d[32], pk[AMA_NISTP_MAX_PUBKEY_BYTES + 1], sig[80], raw[64];
+        size_t sl = sizeof sig;
+        memcpy(d, key, 32);
+        d[0] &= 0x7F;
+        TAINT(d, sizeof d);
+        RC(ama_nistp_pubkey_from_privkey(AMA_NIST_CURVE_P256, d, pk));
+        RC(ama_nistp_ecdsa_sign_hedged(AMA_NIST_CURVE_P256, msg, 32, d, sig, &sl));
+        sl = sizeof sig;
+        RC(ama_nistp_ecdsa_sign_ex(AMA_NIST_CURVE_P256, msg, 32, d, sig, &sl, 0));
+        RC(ama_nistp_ecdsa_sign_raw_ex(AMA_NIST_CURVE_P256, msg, 32, d, raw, 0));
+        sink = (uint8_t)(sink ^ sig[0] ^ raw[0]);
+    }
+
+    /* secp256k1: compressed public key, and the DER signer. */
+    {
+        uint8_t d[32], pub[33], sig[AMA_SECP256K1_ECDSA_MAX_SIG_LEN];
+        size_t sl = sizeof sig;
+        memcpy(d, key, 32);
+        d[0] &= 0x7F;
+        TAINT(d, sizeof d);
+        RC(ama_secp256k1_pubkey_from_privkey(d, pub));
+        RC(ama_secp256k1_ecdsa_sign(sig, &sl, msg, d));
+        sink = (uint8_t)(sink ^ sig[0] ^ pub[0]);
+    }
+
+    /* AES-256 constant-time S-box, key schedule and block cipher. */
+    {
+        uint8_t k[32], rk[240], blk[16], x = key[3];
+        memcpy(k, key, sizeof k);
+        TAINT(k, sizeof k);
+        TAINT(&x, 1);
+        ama_aes256_key_expansion_consttime(k, rk);
+        ama_aes256_encrypt_block_consttime(rk, msg, blk);
+        sink = (uint8_t)(sink ^ blk[0] ^ ama_aes_sbox_consttime(x));
+    }
+
+    /* Agent binding: context derivation and the bound HKDF, authority key
+     * secret. */
+    {
+        ama_agent_binding_t b;
+        uint8_t id[AMA_AGENT_INSTANCE_ID_BYTES], prof[AMA_ETHICAL_PROFILE_BYTES];
+        uint8_t ak[32], ctx[AMA_AGENT_BINDING_CONTEXT_BYTES], okm[48];
+        memset(id, 0x5A, sizeof id);
+        memset(prof, 0xA5, sizeof prof);
+        memcpy(ak, key + 8, sizeof ak);
+        RC(ama_agent_binding_init(&b, AMA_AGENT_LIFETIME_PERSISTENT,
+                                  (uint8_t)AMA_AGENT_CAP_DATA_SIGN, id, prof));
+        RC(ama_agent_binding_authorize(&b, ak, sizeof ak));
+        TAINT(ak, sizeof ak);
+        RC(ama_agent_binding_context(&b, ak, sizeof ak, ctx));
+        RC(ama_hkdf_agent_bound(&b, ak, sizeof ak, salt, sizeof salt, key, 32, msg, 16, okm,
+                                sizeof okm));
+        sink = (uint8_t)(sink ^ ctx[0] ^ okm[0]);
+    }
+
+    /* ML-DSA-65: hedged signing, then the two private-key checks.  sk =
+     * rho || K || tr || s1 || s2 || t0; rho and tr are public. */
+    {
+        static uint8_t pk[AMA_ML_DSA_65_PUBLIC_KEY_BYTES], sk[AMA_ML_DSA_65_SECRET_KEY_BYTES];
+        static uint8_t sig[AMA_ML_DSA_65_SIGNATURE_BYTES];
+        size_t sl = sizeof sig;
+        uint8_t xi[32];
+        memcpy(xi, key, sizeof xi);
+        TAINT(xi, sizeof xi);
+        RC(ama_ml_dsa_keypair_from_seed(AMA_ML_DSA_65, xi, pk, sk));
+        UNTAINT(pk, sizeof pk);
+        RC(ama_ml_dsa_sign_hedged(AMA_ML_DSA_65, sig, &sl, msg, sizeof msg, NULL, 0, sk));
+        UNTAINT(sig, sizeof sig);
+        UNTAINT(sk, 32);
+        UNTAINT(sk + 64, 64);
+        RC(ama_ml_dsa_pubkey_from_privkey(AMA_ML_DSA_65, sk, pk));
+        RC(ama_ml_dsa_privkey_check(AMA_ML_DSA_65, sk));
+        sink = (uint8_t)(sink ^ pk[40] ^ sig[0]);
+    }
+
+    /* ML-KEM-1024 through the ml_kem_* API: keygen from seed, the two
+     * private-key checks, and decapsulation of a rejected ciphertext.
+     * dk = s || ek || H(ek) || z; s and z are secret. */
+    {
+        static uint8_t pk[AMA_ML_KEM_1024_PUBLIC_KEY_BYTES], sk[AMA_ML_KEM_1024_SECRET_KEY_BYTES];
+        static uint8_t ct[AMA_ML_KEM_1024_CIPHERTEXT_BYTES];
+        uint8_t ss[32], d[32], z[32];
+        size_t cl = sizeof ct;
+        memcpy(d, key, 32);
+        memcpy(z, key + 32, 32);
+        TAINT(d, sizeof d);
+        TAINT(z, sizeof z);
+        RC(ama_ml_kem_keypair_from_seed(AMA_ML_KEM_1024, d, z, pk, sizeof pk, sk, sizeof sk));
+        UNTAINT(pk, sizeof pk);
+        UNTAINT(sk + 1536, sizeof sk - 1536 - 32);
+        RC(ama_ml_kem_pubkey_from_privkey(AMA_ML_KEM_1024, sk, sizeof sk, pk, sizeof pk));
+        RC(ama_ml_kem_privkey_check(AMA_ML_KEM_1024, sk, sizeof sk));
+        RC(ama_ml_kem_encapsulate(AMA_ML_KEM_1024, pk, sizeof pk, ct, &cl, ss, sizeof ss));
+        UNTAINT(ct, sizeof ct);
+        ct[5] ^= 1u;
+        RC(ama_ml_kem_decapsulate(AMA_ML_KEM_1024, ct, cl, sk, sizeof sk, ss, sizeof ss));
+        sink = (uint8_t)(sink ^ ss[0]);
+    }
+
+    /* SLH-DSA-SHA2-256f key generation from a secret SK.seed and SK.prf. */
+    {
+        uint8_t pk[64], sk[128], sks[32], skp[32], pks[32];
+        memcpy(sks, key, 32);
+        memcpy(skp, key + 32, 32);
+        memset(pks, 3, sizeof pks);
+        TAINT(sks, sizeof sks);
+        TAINT(skp, sizeof skp);
+        RC(ama_slhdsa_keygen_from_seed(AMA_SLHDSA_SHA2_256F, sks, skp, pks, pk, sk));
+        sink = (uint8_t)(sink ^ pk[40]);
+    }
+    return 0;
+}
+""",
 }
 
 #: Targets that have a taint driver and NO instruction-count driver, each with
@@ -2535,6 +3065,42 @@ int main(void) {
 #: published -- and answers it without a threshold.  ``main`` refuses to run
 #: one of these without ``--taint`` rather than falling back to anything.
 _TAINT_ONLY: dict[str, str] = {
+    "api-surface": (
+        "A union of entry points that do different work on published values by "
+        "construction: ML-DSA key generation (RejBoundedPoly and ExpandA consume "
+        "a seed-dependent number of XOF bytes), DER signature encoding (its "
+        "length follows the leading zero octets of r and s), and PBKDF2, HMAC "
+        "and HKDF over lengths a count would conflate with the key. The taint "
+        "driver checks that nothing unpublished decides a branch or an address."
+    ),
+    "ml-dsa-sign": (
+        "ML-DSA signing is a rejection-sampling loop (FIPS 204 Algorithm 7): the "
+        "number of attempts, and so the instruction count, varies with the key "
+        "and message by construction, and key generation's RejBoundedPoly and "
+        "ExpandA consume a seed-dependent number of XOF bytes. FIPS 204 sec. "
+        "3.6.1 note 3 places that timing in the message, not the private key. "
+        "The taint driver checks that nothing else -- no coefficient, no "
+        "rejected candidate's value -- decides a branch or an address."
+    ),
+    "frost-sign": (
+        "FROST binding factors rho_i = H(i, msg, commitments, group public key) "
+        "are public, but the group public key is the image of the secret, so "
+        "every key class has different binding factors, and rho_i * E_i is "
+        "computed by the variable-time public-point multiply "
+        "(ama_ed25519_scalarmult_public): measured, the classes retire 69,544 "
+        "(gcc 13) and 85,028 (clang 18) different instructions with the "
+        "nonces and commitments held fixed, all of it in that public "
+        "arithmetic. The taint driver checks that no secret -- share or "
+        "nonce -- decides a branch or an address."
+    ),
+    "ml-kem-keygen": (
+        "ML-KEM key generation expands A by rejection sampling (SampleNTT, FIPS "
+        "203 Algorithm 7) from rho, which derives from the seed d, so two key "
+        "classes consume different numbers of XOF bytes and retire different "
+        "counts by construction; rho is published in the encapsulation key. "
+        "The taint driver checks that nothing else derived from d, z or the "
+        "encapsulation randomness m decides a branch or an address."
+    ),
     "slhdsa-sign": (
         "SLH-DSA signing does a different amount of work per (key, message) BY "
         "CONSTRUCTION: WOTS+ chain lengths are the base-w digits of the FORS "
@@ -2563,6 +3129,19 @@ _TAINT_REPORT_RE = re.compile(
 #: the dispatcher's own AMA_DISPATCH_ONLY contract, so a lane can state which
 #: implementation its numbers describe instead of inheriting the host's.
 _DISPATCH_ONLY: Optional[str] = None
+
+#: Select the MULX+ADX kernels Valgrind's CPUID hides (``--assume-adx``).
+#: Valgrind 3.22 executes ADCX/ADOX but reports CPUID ADX clear, so the X25519
+#: MULX ladder and the P-curve MULX Montgomery multiply -- what production runs
+#: on every ADX-capable x86-64 CPU -- were never selected under any Valgrind
+#: lane.  The AMA_TESTING_MODE archive honours AMA_TESTING_ASSUME_ADX=1 (see
+#: detect_x86_features in src/c/ama_cpuid.c); the run is trusted only when the
+#: library confirms it.
+_ASSUME_ADX: bool = False
+
+#: The library's confirmation, and its refusal, of AMA_TESTING_ASSUME_ADX=1.
+_ASSUME_ADX_HONOURED = "AMA_TESTING_ASSUME_ADX=1 honored"
+_ASSUME_ADX_REFUSED = "AMA_TESTING_ASSUME_ADX=1 refused"
 
 
 #: The dispatcher's own refusal line for an unrecognised AMA_DISPATCH_ONLY.
@@ -2593,6 +3172,16 @@ def _dispatch_pin_was_honoured(wiring: list[str]) -> Optional[str]:
     passed as "honoured", which is not what ``--dispatch-only``'s help says
     ("The run FAILS if the dispatcher does not report the pin as honoured").
     """
+    if _ASSUME_ADX:
+        for line in wiring:
+            if _ASSUME_ADX_REFUSED in line:
+                return line
+        if not any(_ASSUME_ADX_HONOURED in line for line in wiring):
+            return (
+                f"the library never reported {_ASSUME_ADX_HONOURED!r}: the archive "
+                f"is not an AMA_TESTING_MODE build, or the target never read CPUID, "
+                f"so the MULX+ADX kernels were not selected"
+            )
     if _DISPATCH_ONLY is None:
         return None
     for line in wiring:
@@ -2619,6 +3208,175 @@ def _dispatch_pin_was_honoured(wiring: list[str]) -> Optional[str]:
     )
 
 
+#: Kernels a target exists to measure: by dispatcher pin (``None`` is "as
+#: dispatched") and by ISA.  A run of such a target is INCONCLUSIVE unless
+#: every kernel named for its pin executed, in each lane by that lane's own
+#: evidence: callgrind's per-function record in the count lane, a callgrind
+#: replay of the same driver in the taint lane, and a site where the secret
+#: was consumed in ``tools/check_ct_operand.py``.
+#:
+#: The dispatcher confirming a pin (:func:`_dispatch_pin_was_honoured`) says
+#: which function it WIRED.  It says nothing about whether the workload
+#: reached it, and that is the gap this closes: ``aead-bulk`` ran 256-byte
+#: messages, below the 512 bytes at which ``chacha20_xor`` enters the x8
+#: kernel, so its count and taint lanes passed over the scalar ChaCha20 while
+#: naming the AVX2 and NEON kernels (Copilot review, 2026-11-08).  The operand
+#: gate was given the check then; these two lanes were not until 2026-11-10.
+#:
+#: As dispatched, only the ChaCha20 kernel is named on x86-64: which AES-GCM
+#: tier the dispatcher selects depends on the CPUID Valgrind reports (AES-NI
+#: here, VAES on a host and release that expose it), and the pinned run names
+#: that tier instead.  Measured 2026-11-10, x86-64 under Valgrind 3.22, both
+#: drivers: as dispatched ``ama_chacha20_block_x8_avx2`` and the two
+#: ``ama_aes256_gcm_*_avx2`` functions execute; pinned to ``aes-gcm-aesni``
+#: the two GCM functions do and no x8 ChaCha20 does, because every other slot
+#: is left at its scalar fallback.
+#:
+#: On AArch64 the NEON x8 entry point is two calls to the x4 kernel and
+#: consumes nothing itself (CI's first AArch64 operand run with the check,
+#: 4831936, found no site in ``ama_chacha20_block_x8_neon``), so the x4 kernel
+#: is the one named.
+_REQUIRED_KERNELS: dict[str, dict[Optional[str], dict[str, tuple[str, ...]]]] = {
+    "aead-bulk": {
+        None: {
+            "x86_64": ("ama_chacha20_block_x8_avx2",),
+            "aarch64": ("ama_chacha20_block_x4_neon",),
+        },
+        "aes-gcm-aesni": {
+            "x86_64": ("ama_aes256_gcm_encrypt_avx2", "ama_aes256_gcm_decrypt_avx2"),
+        },
+    },
+}
+
+#: The MULX+ADX kernels ``--assume-adx`` exists to select, by target.  A run
+#: under that flag is INCONCLUSIVE unless every kernel named for its target
+#: executed, by the same function record :data:`_REQUIRED_KERNELS` is held
+#: to, and a target with no row here cannot be run under the flag at all.
+#:
+#: The library's "AMA_TESTING_ASSUME_ADX=1 honored" line
+#: (:func:`_dispatch_pin_was_honoured`) is a statement about CPUID.  It says
+#: nothing about which code the workload then ran, and until 2026-12-04 it was
+#: all these two lanes asked: ``--target kyber-decaps --taint --assume-adx``,
+#: a target with no MULX kernel anywhere in its path, printed the honoured
+#: line and PASSED, where ``tools/check_ct_operand.py`` on the same target and
+#: flag is INCONCLUSIVE ("no MULX instruction consumed the secret").  So a
+#: change that stopped X25519 or P-256 from reaching its MULX kernel would
+#: have left both lanes green over the portable path.
+#:
+#: Measured 2026-12-04 (x86-64, Valgrind 3.22, gcc 13.3, both lanes' drivers,
+#: under callgrind): with the flag ``x25519`` executes both
+#: ``ama_x25519_fe64_*_mulx`` functions and ``nistp-ecdsa`` executes
+#: ``ama_nistp_mont_mul4_mulx``; without it neither target executes any
+#: function with "mulx" in its name.  The P-curve kernel is the four-limb
+#: Montgomery multiply, which is P-256's; P-384 and P-521 have no MULX kernel.
+_ASSUME_ADX_KERNELS: dict[str, tuple[str, ...]] = {
+    "x25519": ("ama_x25519_fe64_mul_mulx", "ama_x25519_fe64_sq_mulx"),
+    "nistp-ecdsa": ("ama_nistp_mont_mul4_mulx",),
+}
+
+
+def needs_function_record(target: str) -> bool:
+    """Whether a run of ``target`` is judged on which functions executed."""
+    return _ASSUME_ADX or required_kernels(target, _DISPATCH_ONLY, host_isa()) != ()
+
+
+def host_isa() -> str:
+    """This host's ISA as :data:`_REQUIRED_KERNELS` spells it."""
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "aarch64"
+    return machine
+
+
+def required_kernels(target: str, pin: Optional[str], isa: str) -> Optional[tuple[str, ...]]:
+    """The kernels a run of ``target`` under ``pin`` must reach on ``isa``.
+
+    ``()`` for a target that names none.  ``None`` for a target that names
+    kernels and has no row for this pin: such a run has stated which tier it
+    measures and nothing can say whether it reached it, so the caller must
+    refuse the run and not treat the missing row as nothing to check.
+    """
+    rows = _REQUIRED_KERNELS.get(target)
+    if rows is None:
+        return ()
+    if pin not in rows:
+        return None
+    return rows[pin].get(isa, ())
+
+
+_CALLGRIND_FUNCTION = re.compile(r"^c?fn=\(\d+\) (\S+)", re.MULTILINE)
+
+
+def executed_functions(profile: Path) -> set[str]:
+    """Every function a callgrind profile records as having run.
+
+    Callgrind writes a name once, where the function first appears as the
+    subject (``fn=``) or the callee (``cfn=``) of a cost line, and writes
+    neither for a function that never executed.  A ``'N`` suffix marks a
+    recursion level, not another function.
+    """
+    text = profile.read_text(encoding="utf-8", errors="replace")
+    return {name.split("'", 1)[0] for name in _CALLGRIND_FUNCTION.findall(text)}
+
+
+def _replay_functions(driver: Path, workdir: Path) -> Optional[set[str]]:
+    """The functions ``driver`` executes, from one more run under callgrind.
+
+    For the taint lane, whose own run is under Memcheck and records no
+    functions.  The driver, its arguments and its environment are the same,
+    and Memcheck's client requests are no-ops under any other tool, so the
+    replay takes the path the taint run took.
+    """
+    profile = workdir / "replay.callgrind.out"
+    proc = subprocess.run(
+        ["valgrind", "--tool=callgrind", f"--callgrind-out-file={profile}", str(driver)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_driver_env(),
+    )
+    if proc.returncode != 0 or not profile.is_file():
+        return None
+    return executed_functions(profile)
+
+
+def _kernels_refusal(target: str, executed: Optional[set[str]]) -> Optional[str]:
+    """Why this run did not measure the kernels it exists for, or ``None``."""
+    required = required_kernels(target, _DISPATCH_ONLY, host_isa())
+    if required is None:
+        return (
+            f"{target!r} names the kernels it measures, and none for "
+            f"--dispatch-only={_DISPATCH_ONLY!r}: add the row to _REQUIRED_KERNELS "
+            "with the kernel that pin selects."
+        )
+    if _ASSUME_ADX:
+        assumed = _ASSUME_ADX_KERNELS.get(target)
+        if assumed is None:
+            return (
+                f"--assume-adx selects the MULX+ADX kernels, and {target!r} names none in "
+                "_ASSUME_ADX_KERNELS: nothing can show this run measured one. Add the row "
+                "with the kernel the target reaches under the flag, or drop the flag."
+            )
+        required = required + assumed
+    if not required:
+        return None
+    if executed is None:
+        return (
+            "the function record of the run could not be read, so nothing shows which kernel ran."
+        )
+    missing = [kernel for kernel in required if kernel not in executed]
+    if missing:
+        return (
+            f"the kernel(s) this target exists to measure did not execute: "
+            f"{', '.join(missing)}. Either the workload no longer reaches them or the "
+            "dispatcher did not wire them, and the verdict would describe whatever ran "
+            "in their place."
+        )
+    return None
+
+
 def _driver_env() -> dict[str, str]:
     """The environment every driver invocation runs under.
 
@@ -2628,9 +3386,73 @@ def _driver_env() -> dict[str, str]:
     """
     env = dict(os.environ)
     env["AMA_DISPATCH_NO_AUTOTUNE"] = "1"
+    env[_STACK_PAD_VARIABLE] = "x" * _STACK_OFFSET
     if _DISPATCH_ONLY is not None:
         env["AMA_DISPATCH_ONLY"] = _DISPATCH_ONLY
+    if _ASSUME_ADX:
+        env["AMA_TESTING_ASSUME_ADX"] = "1"
     return env
+
+
+#: The longest run of guest instructions Valgrind translates as one
+#: superblock on an AArch64 host (``--vex-guest-max-insns``; its own default
+#: is 50), for the Memcheck run below and for the operand gate's tool run
+#: (tools/check_ct_operand.py ``run_tool``).
+#:
+#: Valgrind's AArch64 back end reaches a spilled 128-bit register with
+#: ``ADD x9, x21, #imm12``, so it can spill a vector only into the first 4,096
+#: bytes of its register block (VEX ``host_arm64_defs.c``, ``genSpill_ARM64``:
+#: ``vassert(offsetB < 4096)``; a 64-bit float may go to 32,768).  The guest
+#: state and its two shadows take the first 2,784 of those, which leaves 82
+#: vector slots, shared with every integer temporary, for one superblock.
+#: Memcheck with origin tracking keeps a value, a definedness shadow and an
+#: origin for each live vector, and a superblock of fifty NEON instructions
+#: that keeps most of the register file live does not fit: clang 18.1.3's
+#: ``ama_dilithium_invntt_neon`` aborted Valgrind 3.22 with that assertion
+#: (dudect.yml ``secret-operand-check-arm64``, job 145903748599 on
+#: ``f2275a3``), and the gate reported INCONCLUSIVE for ``ml-dsa-sign`` and
+#: ``api-surface`` because its instrument could not run, not because it saw
+#: anything.
+#:
+#: The bound changes how much Valgrind translates at a time and nothing
+#: about what either tool tracks: a shadow is propagated per IR statement and
+#: carried between superblocks in the shadow guest state, so a branch on a
+#: tainted value is reported at any superblock length, and the taint canary
+#: runs under this same command line and must still be reported.  How 12 was
+#: chosen is measured, and docs/constant-time-testing.md ("What Valgrind can
+#: translate on AArch64") records the method and the figures: of the lengths
+#: tried it is the longest at which the densest superblock of four AArch64
+#: builds of the whole library needs under half of those 82 slots.
+_VALGRIND_AARCH64_GUEST_MAX_INSNS = 12
+
+#: What Valgrind prints when a superblock needs a vector spill slot its
+#: AArch64 back end cannot address.  Matched so the failure is named for what
+#: it is: the instrument stopping, with the setting that governs it.
+_VEX_VECTOR_SPILL_ABORT = re.compile(r"genSpill_ARM64\): Assertion `offsetB < 4096' failed")
+
+
+def valgrind_translation_args(isa: str) -> list[str]:
+    """Options that decide whether Valgrind can translate the driver on ``isa``.
+
+    Empty on x86-64, whose back end addresses the whole spill area and whose
+    command lines are the ones every x86-64 figure in this tree was measured
+    under.
+    """
+    if isa == "aarch64":
+        return [f"--vex-guest-max-insns={_VALGRIND_AARCH64_GUEST_MAX_INSNS}"]
+    return []
+
+
+def vex_spill_abort_note(log: str) -> Optional[str]:
+    """What to say about a Valgrind log that holds the back end's abort, or None."""
+    if not _VEX_VECTOR_SPILL_ABORT.search(log):
+        return None
+    return (
+        "  That is Valgrind stopping, not the driver: a superblock needed a vector "
+        "spill slot its AArch64 back end cannot address.  Nothing was measured.  "
+        "_VALGRIND_AARCH64_GUEST_MAX_INSNS (tools/check_ghash_constant_time.py) bounds "
+        "the superblock; docs/constant-time-testing.md says how its value was measured."
+    )
 
 
 def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
@@ -2645,6 +3467,7 @@ def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
             "--track-origins=yes",
             "--error-exitcode=99",
             "--num-callers=12",
+            *valgrind_translation_args(host_isa()),
             f"--log-file={workdir / 'memcheck.log'}",
             str(driver),
         ],
@@ -2664,6 +3487,9 @@ def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
             "run to completion.\n" + log[-2000:],
             file=sys.stderr,
         )
+        note = vex_spill_abort_note(log)
+        if note is not None:
+            print(note, file=sys.stderr)
         return None
     reports = sum(1 for line in log.splitlines() if _TAINT_REPORT_RE.match(line))
     if proc.returncode == 99 and reports == 0:
@@ -2671,6 +3497,145 @@ def _run_taint(driver: Path, workdir: Path) -> Optional[tuple[int, str]]:
         # the log rather than a false clean.
         reports = 1
     return reports, log
+
+
+#: The taint lane's positive control.  A clean Memcheck run is evidence only
+#: if Memcheck would have reported a branch on the secret had there been one,
+#: and a zero count is exactly what a broken instrument produces: a TAINT
+#: macro that marks nothing, a Valgrind that tracks no definedness, a log that
+#: is written somewhere else.  So before a driver's clean run is accepted, this
+#: program -- the same prelude, the same compiler, the same library, the same
+#: Memcheck command line -- branches on a value the library derived from a
+#: tainted byte, and must be reported.  If it is not, the run is
+#: INCONCLUSIVE, never a pass.
+_TAINT_CANARY = _TAINT_PRELUDE + r"""
+int main(void) {
+    uint8_t secret[4] = {1, 2, 3, 4}, known[4] = {1, 2, 3, 4};
+    static volatile int sink;
+    TAINT(secret, sizeof secret);
+    if (ama_consttime_memcmp(secret, known, sizeof secret) != 0) sink++;
+    return 0;
+}
+"""
+
+
+def taint_canary_reports(lib: Path, include: Path, cc: str, workdir: Path) -> Optional[int]:
+    """Reports Memcheck makes on :data:`_TAINT_CANARY`, or None if it could not run."""
+    canary_dir = workdir / "canary"
+    canary_dir.mkdir(exist_ok=True)
+    driver, _ = build_driver(_TAINT_CANARY, lib, include, cc, canary_dir)
+    if driver is None:
+        return None
+    result = _run_taint(driver, canary_dir)
+    return None if result is None else result[0]
+
+
+_HKDF_DRIVER = r"""
+/* Generated by tools/check_ghash_constant_time.py — do not edit. */
+#include <stdint.h>
+#include <string.h>
+#include "ama_cryptography.h"
+
+/* HKDF with the INPUT KEYING MATERIAL as the class variable, through every
+ * construction the library ships: ama_hkdf (SHA3-256) and HKDF over
+ * HMAC-SHA-256/-384/-512.  The hybrid KEM combiner, the agent binding and
+ * every key schedule in ama_cryptography derive keys through these, and no
+ * deterministic instrument measured them on their own before.  Salt, info
+ * and lengths are FIXED: they feed the block count for a legitimate reason.
+ * A 300-byte IKM covers a multi-block HMAC message; HMAC's
+ * longer-than-a-block KEY path (the key hashed first) is reached by calling
+ * each HMAC directly with that 300-byte buffer as the key, since in HKDF the
+ * IKM is the message and the keys are the salt and the digest-sized PRK.
+ * Invariant by construction: cross-class delta 0, noise floor 0. */
+int main(int argc, char **argv) {
+    uint8_t ikm[64], okm[96], salt[32], info[24];
+    static uint8_t big[300];
+    unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    for (unsigned i = 0; i < (unsigned)sizeof ikm; i++)
+        ikm[i] = (uint8_t)(fill * 31u + i * 167u + i * i * 13u);
+    for (unsigned i = 0; i < (unsigned)sizeof big; i++)
+        big[i] = (uint8_t)(fill * 29u + i * 151u);
+    memset(salt, 0x5A, sizeof salt);
+    memset(info, 0x0F, sizeof info);
+
+    static volatile uint8_t sink;
+    for (int i = 0; i < 50; i++) {
+        if (ama_hkdf(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm, sizeof okm)
+            != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hkdf_sha256(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm,
+                            sizeof okm) != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hkdf_sha384(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm,
+                            sizeof okm) != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hkdf_sha512(salt, sizeof salt, ikm, sizeof ikm, info, sizeof info, okm,
+                            sizeof okm) != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hkdf_sha256(NULL, 0, big, sizeof big, NULL, 0, okm, 32) != AMA_SUCCESS)
+            return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        ama_hmac_sha256(big, sizeof big, info, sizeof info, okm);
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hmac_sha3_256(big, sizeof big, info, sizeof info, okm) != AMA_SUCCESS)
+            return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hmac_sha384(big, sizeof big, info, sizeof info, okm) != AMA_SUCCESS)
+            return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+        if (ama_hmac_sha512(big, sizeof big, info, sizeof info, okm) != AMA_SUCCESS)
+            return 1;
+        sink = (uint8_t)(sink ^ okm[0]);
+    }
+    return 0;
+}
+"""
+
+_AEAD_BULK_DRIVER = r"""
+/* Generated by tools/check_ghash_constant_time.py — do not edit. */
+#include <stdint.h>
+#include <string.h>
+#include "ama_cryptography.h"
+
+/* AES-256-GCM and ChaCha20-Poly1305 over a 768-byte message, encrypt and
+ * decrypt, with the KEY as the class variable, on whatever tier the
+ * dispatcher selects.  768: chacha20_xor enters the x8 kernel only at 512
+ * bytes or more, so a 256-byte message never ran it; 768 is one x8 call and
+ * four scalar-tail blocks.  On whatever tier the
+ * dispatcher selects.  The ghash and aead-verify targets force the scalar
+ * AES (ama_test_force_aes_gcm_scalar) and run no bulk ChaCha, so the AES-NI
+ * + PCLMULQDQ GCM kernel and the AVX2 ChaCha20 x8 kernel -- the code nearly
+ * every x86-64 host runs -- were measured by no deterministic instrument.
+ * CI runs this target as dispatched and again pinned with --dispatch-only
+ * aes-gcm-aesni, which the dispatcher must confirm.  Nonce, AAD and message
+ * are FIXED: the question is whether the key changes the instruction
+ * stream.  Cross-class delta 0. */
+int main(int argc, char **argv) {
+    uint8_t key[32], nonce[12], aad[32], tag[16];
+    static uint8_t pt[768], ct[768], back[768];
+    unsigned fill = (argc > 1) ? (unsigned)(unsigned char)argv[1][0] : 0x41u;
+    for (unsigned i = 0; i < (unsigned)sizeof key; i++)
+        key[i] = (uint8_t)(fill * 31u + i * 167u + i * i * 13u);
+    memset(nonce, 0x24, sizeof nonce);
+    memset(aad, 0x7B, sizeof aad);
+    for (unsigned i = 0; i < (unsigned)sizeof pt; i++) pt[i] = (uint8_t)(i * 7u + 1u);
+
+    static volatile uint8_t sink;
+    for (int i = 0; i < 100; i++) {
+        if (ama_aes256_gcm_encrypt(key, nonce, pt, sizeof pt, aad, sizeof aad, ct, tag)
+            != AMA_SUCCESS) return 1;
+        if (ama_aes256_gcm_decrypt(key, nonce, ct, sizeof ct, aad, sizeof aad, tag, back)
+            != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ back[0] ^ tag[0]);
+        if (ama_chacha20poly1305_encrypt(key, nonce, pt, sizeof pt, aad, sizeof aad, ct, tag)
+            != AMA_SUCCESS) return 1;
+        if (ama_chacha20poly1305_decrypt(key, nonce, ct, sizeof ct, aad, sizeof aad, tag, back)
+            != AMA_SUCCESS) return 1;
+        sink = (uint8_t)(sink ^ back[0] ^ tag[0]);
+    }
+    return 0;
+}
+"""
 
 
 _DRIVERS = {
@@ -2697,6 +3662,8 @@ _DRIVERS = {
     "secure-memzero": _SECURE_MEMZERO_DRIVER,
     "base64": _BASE64_DRIVER,
     "secp256k1-seckey": _SECP256K1_SECKEY_DRIVER,
+    "hkdf": _HKDF_DRIVER,
+    "aead-bulk": _AEAD_BULK_DRIVER,
 }
 
 
@@ -2744,11 +3711,60 @@ _COUNT_METRICS = ("I refs", "D refs")
 #: configuration out of CPUID, which makes every miss figure a property of the
 #: runner rather than of the code — and a number quoted as evidence that only
 #: reproduces on one CPU model is not evidence.  Pinning a plain 32 KiB 8-way
-#: L1 / 8 MiB 16-way LL makes the miss counts reproducible anywhere the tool
-#: runs.  The verdict never depended on the geometry (a delta between two
-#: classes on one host is a delta whatever the cache), but the published
-#: numbers do, and those are what a reader checks.
+#: L1 / 8 MiB 16-way LL takes the CPU out of the miss counts.  The verdict
+#: never depended on the geometry (a delta between two classes on one host is
+#: a delta whatever the cache), but the published numbers do, and those are
+#: what a reader checks.
+#:
+#: (Corrected 2026-12-06.  This said the pinning "makes the miss counts
+#: reproducible anywhere the tool runs".  It does not: they also move with
+#: where the driver's stack starts, which is the length of the environment
+#: and of the driver's path, and until that date the VERDICT moved with it
+#: for one target.  See _STACK_OFFSETS.)
 _CACHE_GEOMETRY = ("--I1=32768,8,64", "--D1=32768,8,64", "--LL=8388608,16,64")
+
+
+#: Where the driver's stack starts, SWEPT.  The geometry above is pinned so
+#: that a miss count is a property of the code and not of the runner's CPU.
+#: One thing was still the runner's: a process's stack begins below its
+#: environment and argument strings, so how many bytes of environment a job
+#: happens to have decides which bytes of the driver's frame share a 64-byte
+#: cache line.  A driver that hands its two classes two different stack
+#: buffers then has a miss count that depends on the class at some alignments
+#: and not at others, with the instruction and data-reference counts equal.
+#:
+#: Measured 2026-12-06.  ``argon2id-verify`` compared ``tag_good`` for one
+#: class and ``tag_bad`` for the others, two adjacent 32-byte arrays.  It
+#: passed on ``f2275a3`` and failed on ``3a7bd9a`` (dudect.yml ``Scalar
+#: AES-GCM instruction-count invariance``, job 145941029524: 2,601 D1 misses
+#: against 2,605, reproduced in reverse order), a commit that changed neither
+#: the library nor the driver.  On one host and one gcc 13.3 archive, 0, 16,
+#: 32 and 48 bytes of added environment gave PASS, FAIL by 24, FAIL by 24,
+#: PASS.  The other twenty-four targets were equal at all four, on that
+#: archive and on a clang 18.1 one, among them two more drivers of the same
+#: two-buffer shape (``aead-verify``, ``agent-binding``) and one that chose
+#: the source of its staging copy by class (``kyber-decaps``): confounded,
+#: and not visibly so.  All four now give both classes one object, changed in
+#: place by a mask.
+#:
+#: So every class is measured at each of these starts, and one breach at any
+#: of them is the verdict.  Sixteen bytes is the stack's alignment on x86-64
+#: and on AArch64, so the four values are the four positions a frame can take
+#: within a 64-byte line: whatever the runner's environment is, the same four
+#: alignments are measured, and the verdict no longer depends on it.  What
+#: this does not cover is the cache SET a line falls in, which is the stack's
+#: position modulo 4,096 against the heap's and the image's: that is sampled
+#: at four points of 256, not swept.
+_STACK_OFFSETS = (0, 16, 32, 48)
+
+#: The environment variable whose value is the padding.  It is set at every
+#: offset, empty at 0, so the environment has the same number of entries each
+#: time and only the length of one of them moves.
+_STACK_PAD_VARIABLE = "AMA_CT_STACK_PAD"
+
+#: The offset the next driver run starts at; main() walks _STACK_OFFSETS and
+#: _driver_env() reads it, as it reads the dispatch pin.
+_STACK_OFFSET = 0
 
 
 def _limit_for(metric: str, count_threshold: int) -> int:
@@ -2761,11 +3777,11 @@ def _limit_for(metric: str, count_threshold: int) -> int:
 
 
 #: Miss-count threshold.  Zero, and that is measured rather than aspirational:
-#: across all twenty-three targets at gcc 13 -O3 and clang 18 -O3, every
+#: across all twenty-five targets at gcc 13 -O3 and clang 18 -O3, every
 #: cross-class miss delta and every same-class noise floor is exactly 0.  (An
 #: earlier revision of this note said "all ten targets" and cited ecdsa as
 #: "the one target with a legitimate public-data spread ... 24 instructions
-#: and 8 data references".  Both were stale: the inventory is twenty-three, and
+#: and 8 data references".  Both were stale: the inventory is twenty-five, and
 #: ecdsa's spread went to zero when the target moved to
 #: `ama_secp256k1_ecdsa_sign_raw`.)  A non-zero delta here means the two
 #: classes walked different addresses, which is the finding this metric exists
@@ -2978,6 +3994,172 @@ def _measure(driver: Path, key_class: str, workdir: Path) -> Optional[dict[str, 
     return measured
 
 
+def build_driver(
+    source_text: str, lib: Path, include: Path, cc: str, workdir: Path
+) -> tuple[Optional[Path], str]:
+    """Compile a measurement driver against ``lib``; ``(path, "")`` or ``(None, why)``.
+
+    One function, shared with ``tools/check_ct_operand.py``, so that the
+    secret-operand gate links exactly the program the taint and count lanes
+    link: same flags, same rpath rule, same libraries.
+    """
+    source = workdir / "driver.c"
+    source.write_text(source_text, encoding="utf-8")
+    driver = workdir / "driver"
+    compile_cmd = [
+        cc,
+        "-O2",
+        str(source),
+        f"-I{include}",
+        "-o",
+        str(driver),
+        str(lib),
+        "-lpthread",
+        "-lm",
+    ]
+    # A shared library named on the command line links fine but is not
+    # found at load time without an rpath, which is how this check came to
+    # report PASS over a driver that never started.  The exit-status check
+    # in _measure() now catches that; embedding the rpath means
+    # the caller does not hit it in the first place.  CI passes the static
+    # archive, for which this is a no-op.
+    if ".so" in lib.name or lib.suffix in (".dylib", ".so"):
+        compile_cmd.append(f"-Wl,-rpath,{lib.resolve().parent}")
+    compiled = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
+    if compiled.returncode != 0:
+        return None, f"{' '.join(compile_cmd)}\n{compiled.stderr}"
+    return driver, ""
+
+
+class _Sweep(NamedTuple):
+    """One pass over every key class, at one start of the stack."""
+
+    measured: dict[str, dict[str, int]]
+    floors: dict[str, int]
+    drift: dict[str, int]
+    worst: dict[str, int]
+    breached: list[str]
+    confirm: Optional[dict[str, dict[str, int]]]
+    confirm_breached: list[str]
+
+
+def _sweep(driver: Path, workdir: Path, target: str, threshold: int) -> Union[_Sweep, int]:
+    """Measure every key class once at the current :data:`_STACK_OFFSET`.
+
+    Returns the measurements, or the exit status of a run that could not
+    produce them, having said why.  A breach is not decided here: the caller
+    reports it, with the offset it was taken at.
+    """
+    # Noise floor first: the same key twice.  If the environment cannot
+    # even reproduce itself to within the threshold, no verdict about a
+    # smaller effect would mean anything.
+    floor_a = _measure(driver, KEY_CLASSES[0], workdir)
+    floor_b = _measure(driver, KEY_CLASSES[0], workdir)
+    if floor_a is None or floor_b is None:
+        print(
+            "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no measurement.",
+            file=sys.stderr,
+        )
+        return 2
+    # The profile of the measurement just taken: what ran, not what was wired.
+    profile = workdir / "callgrind.out"
+    refusal = _kernels_refusal(target, executed_functions(profile) if profile.is_file() else None)
+    if refusal is not None:
+        print(f"CONSTANT-TIME CHECK INCONCLUSIVE — {refusal}", file=sys.stderr)
+        return 2
+    floors = {name: abs(floor_a[name] - floor_b[name]) for name in _METRICS}
+    for name, value in floors.items():
+        limit = threshold if name in _COUNT_METRICS else MISS_THRESHOLD
+        if value > limit:
+            print(
+                f"CONSTANT-TIME CHECK INCONCLUSIVE — the same key twice "
+                f"differed by {value} in {name!r}, above the {limit} "
+                f"threshold. The measurement cannot resolve the effect it "
+                f"is looking for.",
+                file=sys.stderr,
+            )
+            return 2
+
+    measured: dict[str, dict[str, int]] = {KEY_CLASSES[0]: floor_a}
+    for key_class in KEY_CLASSES[1:]:
+        one = _measure(driver, key_class, workdir)
+        if one is None:
+            print(
+                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
+                f"no measurement for key class {key_class!r}.",
+                file=sys.stderr,
+            )
+            return 2
+        measured[key_class] = one
+
+    # Close the floor at the END of the sweep as well as the start.
+    #
+    # The floor above establishes that the instrument could reproduce
+    # itself at the moment the sweep began.  It says nothing about the
+    # moment it ended, and the sweep is one process per class in strict
+    # order — so any one-time cost that falls away after the first few
+    # processes (a cache directory created on first use, a page-cache warm
+    # up, an ASLR layout that changes the simulated cache sets) lands
+    # entirely on the classes measured first and reads as a cross-class
+    # delta.  That is not hypothetical: on this tree, with every threshold
+    # at 0, a run of `--target aead-verify` reported 456 I refs of
+    # "key-dependent measurement" whose split followed the ORDER of
+    # measurement (the first three high, the last six low) and not the
+    # accept/reject split the driver actually varies — 1 false FAIL in 6
+    # runs, on a tree whose driver, compiled standalone and run 24 times,
+    # showed zero variance.
+    #
+    # Re-measuring class 0 last turns that from an invisible bias into a
+    # visible number: `drift` is the same-class difference across the whole
+    # sweep, printed in the report next to `floor`.
+    floor_c = _measure(driver, KEY_CLASSES[0], workdir)
+    if floor_c is None:
+        print(
+            "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no "
+            "closing floor measurement.",
+            file=sys.stderr,
+        )
+        return 2
+    drift = {name: abs(floor_c[name] - floor_a[name]) for name in _METRICS}
+
+    # Decide provisionally, then CONFIRM before failing.
+    #
+    # A real leak is deterministic under callgrind: the same driver, the
+    # same inputs and the same simulated cache produce the same counts, so
+    # it reproduces in any order.  An artefact of measurement order does
+    # not.  Only a breach pays for the second sweep, so a green run costs
+    # exactly what it did before.
+    baseline_1 = measured[KEY_CLASSES[0]]
+    worst_1 = {
+        name: max(abs(values[name] - baseline_1[name]) for values in measured.values())
+        for name in _METRICS
+    }
+    breached_1 = [name for name in _METRICS if worst_1[name] > _limit_for(name, threshold)]
+
+    confirm: Optional[dict[str, dict[str, int]]] = None
+    breached_2: list[str] = []
+    if breached_1:
+        confirm = {}
+        for key_class in reversed(KEY_CLASSES):
+            one = _measure(driver, key_class, workdir)
+            if one is None:
+                print(
+                    "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
+                    f"no confirmation measurement for key class {key_class!r}.",
+                    file=sys.stderr,
+                )
+                return 2
+            confirm[key_class] = one
+        baseline_2 = confirm[KEY_CLASSES[0]]
+        worst_2 = {
+            name: max(abs(values[name] - baseline_2[name]) for values in confirm.values())
+            for name in _METRICS
+        }
+        breached_2 = [name for name in _METRICS if worst_2[name] > _limit_for(name, threshold)]
+
+    return _Sweep(measured, floors, drift, worst_1, breached_1, confirm, breached_2)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -3020,6 +4202,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "if the dispatcher does not report the pin as honoured.",
     )
     parser.add_argument(
+        "--assume-adx",
+        action="store_true",
+        help="Select the MULX+ADX kernels (X25519 ladder, P-curve Montgomery "
+        "multiply) that Valgrind's CPUID hides, via the AMA_TESTING_MODE-only "
+        "AMA_TESTING_ASSUME_ADX=1. The run FAILS if the library does not "
+        "report the assumption as honoured.",
+    )
+    parser.add_argument(
         "--taint",
         action="store_true",
         help="Run the target's TAINT driver under Memcheck instead of the "
@@ -3040,8 +4230,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Apply the tier pin before any driver runs, so the callgrind path, the
     # taint path and the wiring probe all measure the same implementation.
-    global _DISPATCH_ONLY
+    global _DISPATCH_ONLY, _ASSUME_ADX
     _DISPATCH_ONLY = args.dispatch_only
+    _ASSUME_ADX = bool(args.assume_adx)
 
     if args.taint and args.target not in _TAINT_DRIVERS:
         print(
@@ -3078,37 +4269,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="ama-ghash-ct-") as tmp:
         workdir = Path(tmp)
-        source = workdir / "driver.c"
-        source.write_text(
+        driver, build_error = build_driver(
             _TAINT_DRIVERS[args.target] if args.taint else _DRIVERS[args.target],
-            encoding="utf-8",
-        )
-        driver = workdir / "driver"
-
-        compile_cmd = [
+            args.lib,
+            args.include,
             args.cc,
-            "-O2",
-            str(source),
-            f"-I{args.include}",
-            "-o",
-            str(driver),
-            str(args.lib),
-            "-lpthread",
-            "-lm",
-        ]
-        # A shared library named on the command line links fine but is not
-        # found at load time without an rpath, which is how this check came to
-        # report PASS over a driver that never started.  The exit-status check
-        # in _measure() now catches that; embedding the rpath means
-        # the caller does not hit it in the first place.  CI passes the static
-        # archive, for which this is a no-op.
-        if ".so" in args.lib.name or args.lib.suffix in (".dylib", ".so"):
-            compile_cmd.append(f"-Wl,-rpath,{args.lib.resolve().parent}")
-        compiled = subprocess.run(compile_cmd, capture_output=True, text=True, check=False)
-        if compiled.returncode != 0:
+            workdir,
+        )
+        if driver is None:
             print(
-                "CONSTANT-TIME CHECK INCONCLUSIVE — the driver did not build.\n"
-                f"{' '.join(compile_cmd)}\n{compiled.stderr}",
+                "CONSTANT-TIME CHECK INCONCLUSIVE — the driver did not build.\n" + build_error,
                 file=sys.stderr,
             )
             return 2
@@ -3169,15 +4339,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         refusal = _dispatch_pin_was_honoured(wiring)
         if refusal is not None:
             print(
-                f"CONSTANT-TIME CHECK INCONCLUSIVE — the dispatcher refused, or "
-                f"did not confirm, --dispatch-only={_DISPATCH_ONLY!r}, so this "
-                f"run could have measured the default wiring while claiming to "
-                f"measure that tier.\n  {refusal}",
+                f"CONSTANT-TIME CHECK INCONCLUSIVE — the library refused, or "
+                f"did not confirm, --dispatch-only={_DISPATCH_ONLY!r} / "
+                f"--assume-adx={_ASSUME_ADX}, so this run could have measured the "
+                f"default wiring while claiming to measure that tier.\n  {refusal}",
                 file=sys.stderr,
             )
             return 2
 
         if args.taint:
+            canary = taint_canary_reports(args.lib, args.include, args.cc, workdir)
+            if not canary:
+                print(
+                    "CONSTANT-TIME CHECK INCONCLUSIVE — the taint canary, which "
+                    "branches on a value the library derived from a tainted byte, "
+                    + (
+                        "could not be built or run"
+                        if canary is None
+                        else "was NOT reported by Memcheck"
+                    )
+                    + ". A clean run from an instrument that cannot see a planted "
+                    "branch clears nothing.",
+                    file=sys.stderr,
+                )
+                return 2
             taint = _run_taint(driver, workdir)
             if taint is None:
                 print(
@@ -3187,6 +4372,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
                 return 2
             reports, log = taint
+            refusal = (
+                _kernels_refusal(args.target, _replay_functions(driver, workdir))
+                if needs_function_record(args.target)
+                else None
+            )
+            if refusal is not None:
+                print(f"CONSTANT-TIME CHECK INCONCLUSIVE — {refusal}", file=sys.stderr)
+                return 2
             print(f"[{args.target}] secret-taint analysis under Memcheck:")
             for line in wiring:
                 print(f"  wiring: {line}")
@@ -3215,108 +4408,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             return 0
 
-        # Noise floor first: the same key twice.  If the environment cannot
-        # even reproduce itself to within the threshold, no verdict about a
-        # smaller effect would mean anything.
-        floor_a = _measure(driver, KEY_CLASSES[0], workdir)
-        floor_b = _measure(driver, KEY_CLASSES[0], workdir)
-        if floor_a is None or floor_b is None:
-            print(
-                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no measurement.",
-                file=sys.stderr,
-            )
-            return 2
-        floors = {name: abs(floor_a[name] - floor_b[name]) for name in _METRICS}
-        for name, value in floors.items():
-            limit = args.threshold if name in _COUNT_METRICS else MISS_THRESHOLD
-            if value > limit:
-                print(
-                    f"CONSTANT-TIME CHECK INCONCLUSIVE — the same key twice "
-                    f"differed by {value} in {name!r}, above the {limit} "
-                    f"threshold. The measurement cannot resolve the effect it "
-                    f"is looking for.",
-                    file=sys.stderr,
-                )
-                return 2
+        # The same sweep at each start of the stack (_STACK_OFFSETS).  It stops
+        # at the first breach: that sweep is the finding, and the offsets after
+        # it would only say whether it has company.
+        global _STACK_OFFSET
+        sweeps: dict[int, _Sweep] = {}
+        try:
+            for offset in _STACK_OFFSETS:
+                _STACK_OFFSET = offset
+                outcome = _sweep(driver, workdir, args.target, args.threshold)
+                if isinstance(outcome, int):
+                    if offset:
+                        print(
+                            f"  (that was the sweep with the stack started {offset} "
+                            "bytes lower)",
+                            file=sys.stderr,
+                        )
+                    return outcome
+                sweeps[offset] = outcome
+                if outcome.breached:
+                    break
+        finally:
+            _STACK_OFFSET = 0
 
-        measured: dict[str, dict[str, int]] = {KEY_CLASSES[0]: floor_a}
-        for key_class in KEY_CLASSES[1:]:
-            one = _measure(driver, key_class, workdir)
-            if one is None:
-                print(
-                    "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
-                    f"no measurement for key class {key_class!r}.",
-                    file=sys.stderr,
-                )
-                return 2
-            measured[key_class] = one
-
-        # Close the floor at the END of the sweep as well as the start.
-        #
-        # The floor above establishes that the instrument could reproduce
-        # itself at the moment the sweep began.  It says nothing about the
-        # moment it ended, and the sweep is one process per class in strict
-        # order — so any one-time cost that falls away after the first few
-        # processes (a cache directory created on first use, a page-cache warm
-        # up, an ASLR layout that changes the simulated cache sets) lands
-        # entirely on the classes measured first and reads as a cross-class
-        # delta.  That is not hypothetical: on this tree, with every threshold
-        # at 0, a run of `--target aead-verify` reported 456 I refs of
-        # "key-dependent measurement" whose split followed the ORDER of
-        # measurement (the first three high, the last six low) and not the
-        # accept/reject split the driver actually varies — 1 false FAIL in 6
-        # runs, on a tree whose driver, compiled standalone and run 24 times,
-        # showed zero variance.
-        #
-        # Re-measuring class 0 last turns that from an invisible bias into a
-        # visible number: `drift` is the same-class difference across the whole
-        # sweep, printed in the report next to `floor`.
-        floor_c = _measure(driver, KEY_CLASSES[0], workdir)
-        if floor_c is None:
-            print(
-                "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced no "
-                "closing floor measurement.",
-                file=sys.stderr,
-            )
-            return 2
-        drift = {name: abs(floor_c[name] - floor_a[name]) for name in _METRICS}
-
-        # Decide provisionally, then CONFIRM before failing.
-        #
-        # A real leak is deterministic under callgrind: the same driver, the
-        # same inputs and the same simulated cache produce the same counts, so
-        # it reproduces in any order.  An artefact of measurement order does
-        # not.  Only a breach pays for the second sweep, so a green run costs
-        # exactly what it did before.
-        baseline_1 = measured[KEY_CLASSES[0]]
-        worst_1 = {
-            name: max(abs(values[name] - baseline_1[name]) for values in measured.values())
-            for name in _METRICS
-        }
-        breached_1 = [name for name in _METRICS if worst_1[name] > _limit_for(name, args.threshold)]
-
-        confirm: Optional[dict[str, dict[str, int]]] = None
-        breached_2: list[str] = []
-        if breached_1:
-            confirm = {}
-            for key_class in reversed(KEY_CLASSES):
-                one = _measure(driver, key_class, workdir)
-                if one is None:
-                    print(
-                        "CONSTANT-TIME CHECK INCONCLUSIVE — callgrind produced "
-                        f"no confirmation measurement for key class {key_class!r}.",
-                        file=sys.stderr,
-                    )
-                    return 2
-                confirm[key_class] = one
-            baseline_2 = confirm[KEY_CLASSES[0]]
-            worst_2 = {
-                name: max(abs(values[name] - baseline_2[name]) for values in confirm.values())
-                for name in _METRICS
-            }
-            breached_2 = [
-                name for name in _METRICS if worst_2[name] > _limit_for(name, args.threshold)
-            ]
+    last = max(sweeps)
+    at = last if sweeps[last].breached else _STACK_OFFSETS[0]
+    table = sweeps[at]
+    measured, floors, drift = table.measured, table.floors, table.drift
+    worst_1, breached_1 = table.worst, table.breached
+    confirm, breached_2 = table.confirm, table.confirm_breached
+    clean_before = [offset for offset in sweeps if offset < at]
 
     print(f"[{args.target}] deterministic measurements by key class:")
     for line in wiring:
@@ -3326,6 +4447,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not wiring:
         print("  wiring: no dispatch table involved (scalar-only implementation)")
     print("  cache geometry: " + " ".join(flag.lstrip("-") for flag in _CACHE_GEOMETRY))
+    if at:
+        print(
+            f"  stack: this table is the sweep started {at} bytes lower; at "
+            + ", ".join(f"+{offset}" for offset in clean_before)
+            + " the classes measured equal"
+        )
     header = "  key    " + "".join(f"{name:>16s}" for name in _METRICS)
     print(header)
     for key_class, values in measured.items():
@@ -3337,6 +4464,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print("  drift  " + "".join(f"{drift[name]:>16,d}" for name in _METRICS))
     print("  worst  " + "".join(f"{worst[name]:>16,d}" for name in _METRICS))
     print("  limit  " + "".join(f"{_limit_for(name, args.threshold):>16,d}" for name in _METRICS))
+    print(
+        "  worst cross-class delta with the stack started this many bytes lower "
+        "(_STACK_OFFSETS):"
+    )
+    for offset, sweep in sweeps.items():
+        print(f"  +{offset:<6d}" + "".join(f"{sweep.worst[name]:>16,d}" for name in _METRICS))
 
     if confirm is not None:
         print("\n  confirmation sweep (classes measured in reverse order):")
@@ -3355,7 +4488,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # a clean tree is no longer told it has a leak.
         print(
             f"\n{args.target.upper()} CONSTANT-TIME CHECK INCONCLUSIVE — the two "
-            f"sweeps disagree.\n"
+            f"sweeps disagree" + (f" (stack started {at} bytes lower)" if at else "") + ".\n"
             f"  forward sweep breached: {', '.join(breached_1) or 'nothing'}\n"
             f"  reverse sweep breached: {', '.join(breached_2) or 'nothing'}\n"
             f"  same-class drift across the sweep: "
@@ -3382,6 +4515,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if "I refs" not in breached
                 else ""
             )
+            + (
+                f"It was taken with the stack started {at} bytes lower; at "
+                + ", ".join(f"+{offset}" for offset in clean_before)
+                + " the same classes measured equal.\n"
+                "A delta that comes and goes with the stack's alignment is two "
+                "classes reaching data at different ADDRESSES:\n"
+                "an index or a pointer derived from the secret in the library, "
+                "or a driver that hands its classes different buffers.\n"
+                if at
+                else ""
+            )
             + _REMEDY[args.target],
             file=sys.stderr,
         )
@@ -3389,7 +4533,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"\n{args.target.upper()} CONSTANT-TIME CHECK PASSED — instruction count, "
-        "data references and cache misses are all key-independent."
+        "data references and cache misses are all key-independent, at each of "
+        f"{len(sweeps)} starts of the stack."
     )
     return 0
 

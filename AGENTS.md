@@ -66,7 +66,7 @@ the SHA3-256 KAT, and `hybrid_combiner`'s test-only HKDF reference).
 | `src/c/dispatch/` | Runtime backend selection |
 | `include/` | Public C ABI; every exported symbol is declared here |
 | `ama_cryptography/` | Python package: crypto_api, key_management, posture, monitoring |
-| `tests/c/`, `tests/` | 97 C test suites, 292 Python test modules |
+| `tests/c/`, `tests/` | 113 C test suites, 300 Python test modules |
 | `tools/check_*.py` | Gate scripts that enforce the invariants |
 
 Design constraints governing all changes:
@@ -480,6 +480,187 @@ figure fails CI, and they were re-measured on the 5.0.0 tree on 2026-09-24 on
 an AVX-512 VBMI + VAES + VPCLMULQDQ VM matching the recorded host definition
 (method and per-run data in `docs/BENCHMARK_HISTORY.md`). CI still cannot
 re-measure them: no runner it has carries that ISA.
+
+Two items from the 2026-11-10 pass (CHANGELOG, same date), carried forward
+and unassigned. The first was a compiler and a lane that pass did not have,
+and what is left of it is narrower; the second is a gap in what a gate
+measures.
+
+The stack clearing of INVARIANT-6 is measured on Linux, x86-64 and AArch64,
+on macOS arm64 (corrected per section 6.6 on 2026-11-10: this sentence left
+macOS out, and the `C Library (macos-latest, ...)` jobs had been running both
+stack tests since the commit that added them), on the Windows x64 build
+a GNU compiler makes, which the gated MinGW job runs under Wine, and since
+2026-12-05 on the x64 library cl.exe makes, which is what the Windows wheels
+are (`C Library (MSVC x64) stack tests`; corrected per section 6.6: this
+paragraph said that build was measured by nothing, and until then it was).
+The port it asked for was made (`tests/c/residue_win64.asm`), and the
+assumption it recorded held. The first run on a cl.exe library failed all
+thirteen verdicts of `tests/c/test_stack_wipe_coverage.c`: the wipe left a
+return address 72 bytes under every depth and sixteen bytes at the top that
+nothing wrote. On that compiler the wipe is now assembly
+(`src/c/ama_stack_wipe_win64.asm`; CHANGELOG, 2026-12-05). The first run of
+`tests/c/test_stack_scrub.c` there passed 129 of 130 entry points and found
+the 130th, `ama_aes_sbox_consttime`, leaving its input in a frame the
+vectoriser made; the scan is no longer vectorised on cl.exe, and the run
+after that passed all 130. What is still
+measured by nothing is every other MSVC target: ARM64, 32-bit x86, clang in
+MSVC mode and an unoptimised build with run-time checks take the C form that
+failed on x64, the tests skip or do not build there, and no wheel is made
+for any of them. Each needs a runner of its kind and, where it has no inline
+assembly, a file of its own; until one is measured it is to be assumed to
+leave what x64 left.
+
+The registers of INVARIANT-6 are measured since 2026-12-05 by the same
+harness (CHANGELOG, same date; `tests/c/residue_regfile.h`): the whole vector
+and mask register file after each of its 130 entry points, on two sets of
+inputs, with GNU C on x86-64 and AArch64. It found the opt-in AVX-512 Keccak
+kernel leaving its state in `%zmm16-31` behind twenty-four entry points, and,
+the first time it was run on an `AMA_ENABLE_NATIVE_ARCH` build, three more
+defects there; all four are remediated. The same day CI ran it for the first
+time on a library that was not optimised (the strict-warning lanes) and it
+failed there on both compilers, and its first run on the Windows x64 build a
+GNU compiler makes failed too, under Wine: what clears those registers was
+three things a callee does, and an unoptimised compiler, a libc and a C
+runtime each left one undone. Every scrubbed entry point now clears them
+itself as it leaves (`AMA_REGS_WIPE()`; CHANGELOG, same date), and
+`tests/c/test_regs_wipe.c` drives that routine and the kernels' own clears
+directly. Asking for the level at every exit means the first CPU detection
+of a process can run there, with a secret-handling call's residue in the
+caller-saved registers: clang's `<cpuid.h>` read one of them with XCHG, the
+secret-operand gate's clang lane found it, and detection issues CPUID in a
+statement of its own on x86-64 (CHANGELOG, same date). CI measures `%zmm16-31` in one lane only, under Intel SDE
+(`AVX-512 SHA3 4-way KAT`, which also runs the exit as a Haswell; the exit
+as a Nehalem, the level that clears nothing, runs in a job of its own on
+Ubuntu 24.04, because Ubuntu 26.04's C runtime is built for x86-64-v3 and no
+process on that image can be a CPU without AVX), because no hosted runner is
+sure to have AVX-512; the SVE2 kernels
+were measured by hand under QEMU at 128, 256 and 512 bits, and in CI at
+whatever length a lane's CPU presents.
+What nothing measures, carried forward and unassigned: the registers of a
+library cl.exe builds. That compiler has no `zero_call_used_regs`, so no
+public exit of a Windows wheel clears a register, the harness's register
+check is GNU C inline assembly, and the rule that holds on the other
+platforms is to be assumed not to hold there until an exit that clears them
+exists and is measured. And the general registers are read only by the
+needle rows of `tests/c/test_register_residue.c`, which find the values they
+name and nothing else.
+
+The first call of a process, carried forward and unassigned on one platform
+(CHANGELOG, 2026-12-05). A call through a lazily bound slot runs the dynamic
+linker's trampoline, which stores the register file on dead stack deeper
+than an exit clears; on ELF the library is compiled `-fno-plt` so that none
+of its calls can, and `tests/c/test_first_call_residue.c` holds that on
+Linux, x86-64 (a PIN: five of its fourteen rows fail without the flag) and
+AArch64 (where the same removal failed no row under QEMU, so the rows are
+SMOKE there and only the control is evidence that the trampoline is seen;
+corrected per section 6.6 on 2026-12-05: those rows were first run where BTI
+is not enforced, and under a C runtime that carries the BTI note the test's
+two assembly functions died of SIGILL until each began with a landing pad,
+so the AArch64 QEMU lanes are where that is measured). Mach-O binds through
+`dyld` stubs, `-fno-plt` is an ELF option, and nothing measures what a first
+call leaves there; it needs the test's fork-and-compare run on a macOS host
+with a library built for a deployment target that still binds lazily. The
+same test holds what one-time initialisation leaves: six of its rows are
+entry points whose first call runs the dispatcher's set-up inside it, which
+leaves 615 to 646 non-zero bytes down to 25 to 29 KiB below the caller,
+under wipes of 8 KiB and less, and none of them may depend on the input
+(without `-fno-plt` two of those rows fail, on bytes the trampoline stored
+inside the set-up). That is with `AMA_DISPATCH_NO_AUTOTUNE` set, where the
+set-up is deterministic. With the auto-tuner running it leaves up to 2,700
+bytes that vary from run to run on one input (a process id and timings);
+the first `ama_hkdf` showed none that was stable on one input and different
+on the other in five runs of each, and no test can pin that with this
+design.
+
+The AArch64 benchmark floors, carried forward and unassigned (CHANGELOG,
+2026-12-05, "What CI found in the carry change" and "The vector code a build
+option took away on AArch64"). The hosted `ubuntu-24.04-arm` label holds two
+kinds of CPU: a Neoverse-N2, which gcc 13.3 names and on which
+`benchmarks/arm-baseline.json` was measured, and a Neoverse-V3, which it
+does not name (corrected per section 6.6 on 2026-12-05: this said "one it
+does not" before the lane's `lscpu` step had drawn one, job 145792650611).
+The V3 passes with every row 9.6% to 104.2% above the floors (jobs
+145495866875 and 145792650611), so there the regression gate fires that
+much later than its 15 to 25%. The floors do not describe the N2 either: on
+`b2b5001` (job 128658559911) that CPU measured `kyber_keygen` 53.1% above
+its floor, `dilithium_keygen` 26.9%, `ed25519_sign_expanded` 18.3% and
+`hkdf_derive` 16.9%, which is how a build option that cost ML-KEM a tenth
+of its throughput there passed every floor from 2026-11-08 until it was
+measured against `main`. What holds that
+class since is the AArch64 leg of the instruction-count lane, which
+compares head and merge-base at 2% on the CPU it drew. The floors
+themselves still need re-basing, and that needs what this pass did not
+have: several runs of the tree as it is now on each kind (the ML-KEM and
+ML-DSA rows moved again when their loops became NEON kernels and their
+transforms were rewritten, and every tree before that is the wrong one to
+measure), which one push gives one of, and a way for the gate to tell which kind it drew; the
+job prints `lscpu` and the driver's reading of `-march=native`, which is
+what such floors would be built from. Until then a pass of that lane is a
+pass against floors measured on an older tree on the N2. What the lane
+measures on either is the library setup.py builds, and since the same date
+the runner refuses any other (`--require-build-option`).
+
+The instruction-count gate measures eighteen operations, on x86-64 and,
+since 2026-12-05, on AArch64 (each leg native, each with its own
+acknowledgements file), none of them SLH-DSA, PBKDF2, Argon2id, FROST or a
+NIST curve. While the library's own
+hash calls still went through the stack-clearing entry points,
+SLH-DSA-SHAKE-128s key generation cost 24% more instructions (callgrind,
+gcc 14.2) and no gate moved. `tests/test_stack_scrub_surface.py` now fails
+on that cause; nothing measures the effect, for that operation or the others
+named here.
+
+The secret-select class of INVARIANT-12, carried forward and unassigned
+where no instrument reaches (CHANGELOG, 2026-12-05;
+`docs/constant-time-testing.md`, "The adversarial build"). A mask written as
+arithmetic is a select to the optimiser, and whether a select is emitted as
+a conditional move, a vector operation or a branch is the compiler's choice,
+made again by every version. Three configurations of one source held a
+branch on a secret that the gate's builds did not show, and two more
+findings were made by CI's compilers and two by the wheels' and by no
+other; one of those two, an unlisted instruction on SHA3-512's state from
+the second block of a secret message on, was in the 5.0.0 release commit as
+that compiler builds it, behind a path no driver took. What holds the
+property since: the gate on the runner's gcc and clang, on x86-64 and
+AArch64; a clang build with every select forced to a branch
+(`AMA_CT_ADVERSARIAL_CODEGEN`), on both; the gate on the shared library and
+on the testing archive the Linux wheels' compiler makes, built in the image
+the pinned cibuildwheel uses, on both; and a driver that hashes a
+multi-block secret through every public hash. What nothing measures: a
+target that needs `AMA_TESTING_MODE` on the object a wheel ships, under any
+compiler (those twelve are measured on an archive built without LTO); a
+secret-handling path no driver takes, which is what the SHA3-512 finding
+was, and for which the remedy is the driver; a library cl.exe builds
+(no taint instrument runs on Windows; the Windows wheels are its), a
+library Apple clang builds as executed code (the macOS wheels are its;
+upstream clang 18.1 with Apple tuning does not run the pass that made the
+AArch64 branches, which is a measurement of that compiler; it does keep a
+secret carry of two Montgomery products in NZCV through `MRS` and `MSR`,
+which Arm does not list, in the 5.0.0 source as in every tree before the
+value barrier there, and that is what the AArch64 clang archive's first run
+under the gate failed on, so the 5.0.0 macOS arm64 wheels are to be assumed
+to hold the pair until that library is read), and gcc with
+every conditional forced to a branch, for which no option was found. Until
+one is measured, a mask that passes here is to be read as passing under the
+compilers named, and a compiler bump in a lane or in the wheel image is a
+change to what this invariant rests on: the lane is re-run, not assumed.
+
+The count gate's stack alignments, carried forward and unassigned
+(CHANGELOG, 2026-12-06; `docs/constant-time-testing.md`, "Where a driver's
+stack starts"). `tools/check_ghash_constant_time.py` takes its cache-miss
+counts at four starts of the driver's stack, the four positions a frame can
+take in a 64-byte line, because until that date one target's verdict moved
+with the length of the runner's environment. What nothing measures: the
+cache set a line falls in, which is the stack's position modulo 4,096
+against the heap's and the image's (four of 256 positions are sampled), and
+a class-chosen static or heap address at any layout but the one the link
+gives. A miss delta that needs one of those is seen only where it happens
+to be measured. Nor does any CI step compile a count driver with a
+compiler other than gcc: one driver whose own choice between two scalars
+clang compiled to a branch on the class was found by hand (same entry),
+that driver is held under both compilers since, and the others were run
+under clang once.
 
 ---
 

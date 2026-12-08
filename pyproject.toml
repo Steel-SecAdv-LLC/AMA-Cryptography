@@ -33,8 +33,8 @@
 requires = [
     "setuptools>=84.2.1",
     "wheel>=0.48.0",
-    "cmake>=4.4.4",
-    "Cython>=3.3.0",
+    "cmake>=4.4.5",
+    "Cython>=3.3.2",
     "numpy>=1.24.0",
 ]
 build-backend = "setuptools.build_meta"
@@ -96,7 +96,7 @@ math = [
     # Not required for core cryptographic operations.
     # Install with: pip install "ama-cryptography[math]"
     "numpy>=1.24.0,<3.0.0",
-    "Cython>=3.3.0",
+    "Cython>=3.3.2",
 ]
 monitoring = [
     # NumPy for mathematical monitoring (equations, double_helix_engine)
@@ -219,7 +219,7 @@ dev = [
     # revises its stable style on calendar majors; ruff's default rule set
     # moves on minors).  Capped so one CI run measures one black and one ruff.
     "black>=26.10.1,<27",
-    "ruff>=0.17.3,<0.18",
+    "ruff>=0.17.6,<0.18",
     # Floor and lock moved to 2.4.0 together with the lint-lane and
     # pre-commit pins (test_lint_job_environment.py holds them in lockstep).
     # The 2.3→2.4 boundary changed one measured behaviour: 2.4.0 stopped
@@ -240,7 +240,7 @@ dev = [
     # no silent-Any outcome to have: reaching it would need an
     # `ignore_missing_imports` override for setuptools, and the override list
     # below does not contain one.)
-    "types-setuptools>=84.0.0.20261006,<84.1",
+    "types-setuptools>=84.2.0.20261122,<84.3",
     # PyYAML is imported directly by thirteen modules under tests/ and tools/
     # (the workflow, gate-coverage, secret-scan and severity-gate checkers all
     # parse YAML structurally rather than by regex).  It arrived only as a
@@ -257,8 +257,8 @@ dev = [
     # (INVARIANT-25's workflow parser; mypy --strict through the stubs), and
     # floated only here.  test_every_gate_tool_is_pinned_coherently holds all
     # of them to the lock.
-    "PyYAML>=6.0.3,<6.1",
-    "types-PyYAML>=6.0.12.20261030,<6.1",
+    "PyYAML>=6.0.4,<6.1",
+    "types-PyYAML>=6.0.12.20261122,<6.1",
     # Floor raised to the enforcement pin and capped below the next minor:
     # ci.yml pins bandit==1.9.4, and the suppression-hygiene premise tests
     # assert bandit's nosec attribution, which MOVED inside the old
@@ -280,7 +280,7 @@ dev = [
     # `safety` deletes the chain entirely rather than annotating an
     # ignore-list — INVARIANT-14 hygiene + INVARIANT-1 zero-runtime-dep
     # posture both improve.
-    "Cython>=3.3.0",
+    "Cython>=3.3.2",
     "numpy>=1.24.0",
     # Build and packaging — mirrors requirements-dev.txt's "Build and
     # packaging" block, which documents the two files as equivalent.  These
@@ -652,7 +652,7 @@ markers = [
     "requires_interop_oracle: the test needs an external reference implementation (PyCA cryptography / PyNaCl / pycryptodome), either to cross-check an AMA primitive against it or as the planted third-party binding a vendor-isolation control detects; under AMA_CI_REQUIRE_BACKENDS the require-backends lane installs those, so a skip means the oracle install broke and tests/conftest.py escalates it to a failure (audit M18)",
     "requires_git_history: the test reads git objects a shallow clone does not have (origin/main, a baseline's calibration commit, the v4.0.0 release tag); under AMA_CI_REQUIRE_HISTORY the lane checked out with fetch-depth: 0, so a skip means the checkout is shallow again and tests/conftest.py escalates it to a failure",
     "requires_example_deps: the test drives a shipped example that imports a third-party package from the [examples] extra (Flask); under AMA_CI_REQUIRE_BACKENDS the require-backends lane installs that extra, so a skip means the install broke and tests/conftest.py escalates it to a failure",
-    "requires_memcheck: the test's oracle is valgrind memcheck running a C program linked against libama_cryptography; under AMA_CI_REQUIRE_MEMCHECK (ci.yml security-checks) the lane installs valgrind and builds the library, so a skip means one of them went missing and tests/conftest.py escalates it to a failure",
+    "requires_memcheck: the test's oracle is Valgrind Memcheck (valgrind --tool=memcheck) running a C program linked against libama_cryptography, or the ctoperand tool tools/check_ct_operand.py builds from the valgrind package's tool headers and archives, or Callgrind's cache simulation of a C program the test builds (tests/test_ghash_constant_time_gate.py); under AMA_CI_REQUIRE_MEMCHECK (ci.yml security-checks) the lane installs valgrind and builds the library, so a skip means one of them went missing and tests/conftest.py escalates it to a failure",
     "requires_c_library: the test compiles and links a C program against libama_cryptography; under AMA_CI_REQUIRE_BACKENDS on a Linux host the lane built that library, so a skip means it cannot be found and tests/conftest.py escalates it to a failure",
     "requires_aarch64_toolchain: the test compiles an AArch64 ELF object with a real AArch64 C compiler (the BTI libgcc probe in tests/test_binding_control_flow_integrity.py); under AMA_CI_REQUIRE_AARCH64_TOOLCHAIN the lane installed gcc-aarch64-linux-gnu (ubuntu-latest) or compiles natively (ubuntu-24.04-arm), so a skip means the toolchain went missing and tests/conftest.py escalates it to a failure; without the flag, on a host with no AArch64 compiler at all, the skip is left alone — the exemption re-asks the host, like requires_host_isa, and a host that has the compiler still escalates",
 ]

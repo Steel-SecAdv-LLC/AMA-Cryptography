@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import ClassVar
+from typing import Callable, ClassVar
 
 import pytest
 
@@ -1209,8 +1209,28 @@ class TestTheScanIsLinear:
     timed at three sizes spanning 4x, each the floor of interleaved rounds,
     and the verdict is the end-to-end span: linear work grows 4x across it,
     quadratic 16x, and the 2026-09-27 exponential patterns do not finish the
-    smallest size at all.  The ceiling and the floor-of-interleaved-rounds
-    estimator are the zeroization gate's, for the reasons recorded there."""
+    smallest size at all.
+
+    THE CLOCK IS THE THREAD'S OWN, where the platform has one.  Until
+    2026-12-05 it was wall time, on the reasoning that contention only ever
+    inflates a sample, so the floor over interleaved rounds converges on the
+    true cost.  That holds for a scan shorter than a scheduler slice and for
+    no other: a longer one is preempted in every round, and its floor is its
+    cost plus the wait.  These inputs straddle the slice.  Measured that day
+    on a commit that touched neither pattern: 9.4x and 8.1x on two of the
+    seven inputs under the suite's own eight workers on four cores (floors
+    of 0.7 ms and 6.9 ms), and with every core saturated (sixteen spinning
+    processes) 15 failures in 15 runs, at 10x to 21x -- unchanged by taking
+    seven rounds for three and the best of three measurements, which is what
+    the zeroization gate's estimator does and what was tried first.  (That
+    gate's own inputs are all several slices long, inflate together, and
+    passed 6 runs of 6 under the same load.)  CPU time charged to the thread
+    does not include the wait.  Where the platform's thread clock is too
+    coarse to time a millisecond (Windows: one scheduler tick), the clock is
+    wall time as before; a tick there is longer than the largest scan.
+
+    ``test_a_quadratic_scan_is_refused`` holds the estimator to its other
+    half: work that grows as the square is still refused."""
 
     PATHOLOGICAL: ClassVar[list[tuple[str, str, int]]] = [
         ("        x = test_vec\n", " ", 24),
@@ -1228,28 +1248,103 @@ class TestTheScanIsLinear:
     #: inflated reading.
     SPAN_CEILING: ClassVar[float] = 8.0
     SCALES: ClassVar[tuple[int, int, int]] = (250, 500, 1000)
-    ROUNDS: ClassVar[int] = 3
+    #: Rounds in one measurement, and independent measurements before the
+    #: verdict: the zeroization gate's figures (``_LINEARITY_ROUNDS``,
+    #: ``_LINEARITY_ATTEMPTS``).
+    ROUNDS: ClassVar[int] = 7
+    ATTEMPTS: ClassVar[int] = 3
+    #: The coarsest step a clock may take and still time the smallest scan
+    #: (some 700 microseconds) to a few percent.
+    CLOCK_STEP_CEILING: ClassVar[float] = 2e-5
+
+    @classmethod
+    def _clock(cls) -> Callable[[], float]:
+        """This thread's CPU time if that clock really steps finely, else wall time.
+
+        Measured, not looked up: ``time.get_clock_info`` reports the unit a
+        clock is expressed in, which on Windows is 100 ns for a clock that
+        moves once a scheduler tick.  The thread spins until the clock moves
+        and the size of that first step is the answer.
+        """
+        first = time.thread_time()
+        deadline = time.perf_counter() + 0.05
+        while time.perf_counter() < deadline:
+            now = time.thread_time()
+            if now != first:
+                return (
+                    time.thread_time if now - first <= cls.CLOCK_STEP_CEILING else time.perf_counter
+                )
+        return time.perf_counter
+
+    @classmethod
+    def _floors(cls, scan: Callable[[str], object], texts: dict[int, str]) -> dict[int, float]:
+        """Each size's fastest of :attr:`ROUNDS` interleaved runs of ``scan``."""
+        clock = cls._clock()
+        floors = {s: float("inf") for s in cls.SCALES}
+        for _ in range(cls.ROUNDS):
+            for s in cls.SCALES:  # interleaved: one slow moment cannot bias one size
+                started = clock()
+                scan(texts[s])
+                floors[s] = min(floors[s], clock() - started)
+        return floors
+
+    @classmethod
+    def _span(cls, scan: Callable[[str], object], texts: dict[int, str]) -> tuple[float, str]:
+        """The least end-to-end growth over :attr:`ATTEMPTS` measurements.
+
+        Returns as soon as one is under the ceiling.  0.0 when the smallest
+        size is too fast to carry a ratio: nothing there is pathological.
+        """
+        best, detail = float("inf"), ""
+        for _ in range(cls.ATTEMPTS):
+            floors = cls._floors(scan, texts)
+            if floors[cls.SCALES[0]] < 1e-4:
+                return 0.0, "too fast to measure"
+            span = floors[cls.SCALES[-1]] / floors[cls.SCALES[0]]
+            if span < best:
+                best = span
+                detail = f"{floors[cls.SCALES[0]]:.4f}s -> {floors[cls.SCALES[-1]]:.4f}s"
+            if best < cls.SPAN_CEILING:
+                break
+        return best, detail
 
     @pytest.mark.parametrize(("head", "unit", "count"), PATHOLOGICAL)
     def test_a_pathological_input_is_scanned_linearly(
         self, head: str, unit: str, count: int
     ) -> None:
         texts = {s: head + unit * (count * s) + "y = 1" for s in self.SCALES}
-        floors = {s: float("inf") for s in self.SCALES}
-        for _ in range(self.ROUNDS):
-            for s in self.SCALES:  # interleaved: one slow moment cannot bias one size
-                started = time.perf_counter()
-                extract_test_citations(texts[s])
-                scan_text(texts[s])
-                floors[s] = min(floors[s], time.perf_counter() - started)
-        if floors[self.SCALES[0]] < 1e-4:
-            return  # too fast to measure growth: nothing here is pathological
-        span = floors[self.SCALES[-1]] / floors[self.SCALES[0]]
+
+        def scan(text: str) -> None:
+            extract_test_citations(text)
+            scan_text(text)
+
+        span, detail = self._span(scan, texts)
         assert span < self.SPAN_CEILING, (
-            f"{span:.1f}x growth over a 4x input span "
-            f"({floors[self.SCALES[0]]:.4f}s -> {floors[self.SCALES[-1]]:.4f}s "
-            f"on {len(texts[self.SCALES[-1]])} characters): "
+            f"{span:.1f}x growth over a 4x input span ({detail} "
+            f"on {len(texts[self.SCALES[-1]])} characters), the best of {self.ATTEMPTS} "
+            f"measurements of {self.ROUNDS} interleaved rounds: "
             f"{texts[self.SCALES[-1]][:40]!r}"
+        )
+
+    def test_a_quadratic_scan_is_refused(self) -> None:
+        """The estimator's other half: work that grows as the square is seen.
+
+        The retries exist to keep a loaded host from failing a linear scan.
+        They must not be able to pass a quadratic one, and this is the
+        measurement of that: a scan that compares every line of the input
+        with every line, on inputs of the three sizes, read by the same
+        estimator.  Its true span is 16x.
+        """
+        texts = {s: "\n".join(str(i) for i in range(s)) for s in self.SCALES}
+
+        def scan(text: str) -> int:
+            lines = text.split("\n")
+            return sum(1 for a in lines for b in lines if a == b)
+
+        span, detail = self._span(scan, texts)
+        assert span >= self.SPAN_CEILING, (
+            f"a quadratic scan measured {span:.1f}x over the 4x span ({detail}): "
+            "the estimator would pass the regression it exists to catch"
         )
 
 

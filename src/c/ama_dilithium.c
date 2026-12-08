@@ -40,14 +40,29 @@
  *   `CSRC_ALIGN_REPORT.md` for KAT results.
  */
 
+#include "internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
 #include "../include/ama_cryptography.h"
 #include "../include/ama_dispatch.h"
 #include "internal/ama_sha3_x4.h"
+#include "internal/ama_scrubbed_inner.h"
+#include "internal/ama_stack_wipe.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include "ama_platform_rand.h"
 #include "internal/ama_test_csprng.h"
+#include "internal/ama_ct_declassify.h"
+#include "internal/ama_ct_barrier.h"
+
+/* The coefficient loops that reduce, round and range-check -- conditional
+ * add of q, Power2Round, Decompose, UseHint and skDecode's range gate -- are
+ * written with SSE2 where the compiler is GNU C and the target has it (every
+ * x86-64): see dil_freeze_x4() and what follows it.  SSE2 is the x86-64 baseline, so these are not dispatched
+ * kernels and need no CPUID gate. */
+#if defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#define AMA_DIL_ROUNDING_SSE2 1
+#endif
 
 /* Forward declarations from ama_sha3.c */
 extern ama_error_t ama_sha3_256(const uint8_t* input, size_t input_len, uint8_t* output);
@@ -267,9 +282,20 @@ static int32_t dil_reduce32(int32_t a) {
 /**
  * Conditional addition of q
  * If a is negative, add q
+ *
+ * This and dil_freeze are the scalar forms.  Where the coefficient loops
+ * are SSE2 (AMA_DIL_ROUNDING_SSE2, below) nothing calls them and they are
+ * not compiled; tests/c/test_ml_dsa_rounding.c holds whichever form the
+ * build has to FIPS 204's definitions, on every input.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_caddq(int32_t a) {
-    a += (-(int32_t)((uint32_t)a >> 31)) & DIL_Q;
+    /* The sign mask through the value barrier.  `(a >> 31) & q` is
+     * `a < 0 ? q : 0` to the compiler, and with its select optimisation
+     * given every reason to convert (the AArch64 adversarial build,
+     * CMakeLists.txt) clang 18.1 compiled the two of key generation's
+     * t = A*s1 + s2 to `tbnz w, #31`: t0 is half of the secret key. */
+    a += (int32_t)ama_ct_value_barrier_u32(0u - ((uint32_t)a >> 31)) & DIL_Q;
     return a;
 }
 
@@ -281,6 +307,63 @@ static int32_t dil_freeze(int32_t a) {
     a = dil_caddq(a);
     return a;
 }
+#endif
+
+#if defined(AMA_DIL_ROUNDING_SSE2)
+/* THE SAME ARITHMETIC, FOUR COEFFICIENTS AT A TIME, WRITTEN AND NOT HOPED FOR.
+ *
+ * Every mask in the scalar helpers above and below is a select to the
+ * compiler (`(a >> 31) & q` is `a < 0 ? q : 0`), and what it does with a
+ * select is its own decision: the adversarial builds (CMakeLists.txt,
+ * AMA_CT_ADVERSARIAL_CODEGEN) showed clang branching on Decompose's two and
+ * on this file's conditional add of q.  The scalar helpers therefore pass
+ * each mask through the value barrier, and the barrier is an empty asm
+ * statement no vectoriser crosses: with it, gcc 15.2 stopped vectorising the
+ * loops that call them, and key generation, signing and verification cost
+ * 2.8%, 6.5% and 2.9% more instructions (callgrind, 2026-12-05).
+ *
+ * A vector compare has no branch to become.  So where the target has SSE2
+ * the loops are these: PSRAD, PSLLD, PAND, PANDN, POR, PADDD, PSUBD,
+ * PCMPGTD and, for the two multiplications that are not a pair of shifts,
+ * PMULLW and PMULHUW -- integer domain, all on Intel's DOIT list, and the
+ * same on every compiler instead of whatever its cost model made of the
+ * scalar form.  They cost what the loops the vectoriser used to make cost
+ * (callgrind, 2026-12-05, ML-DSA-65 against the unbarriered tree: key
+ * generation, signing and verification -29, +452 and -3,487 instructions of
+ * 870,653, 5,591,844 and 911,703 with gcc 15.2; all three lower with gcc
+ * 13.3).  A second implementation of a rounding function is held to its
+ * definition or not at all: tests/c/test_ml_dsa_rounding.c runs each loop
+ * on every input and compares it with FIPS 204's Algorithm 35, 36 or 40,
+ * computed there with the remainder operator.
+ *
+ * q = 2^23 - 2^13 + 1, so t*q is two shifts, a subtraction and an addition.
+ * The intermediate shifts wrap; the sum is exact because the scalar product
+ * fits in 32 bits (dil_reduce32's header). */
+static inline __m128i dil_reduce32_x4(__m128i a) {
+    const __m128i t = _mm_srai_epi32(_mm_add_epi32(a, _mm_set1_epi32(1 << 22)), 23);
+    const __m128i tq =
+        _mm_add_epi32(_mm_sub_epi32(_mm_slli_epi32(t, 23), _mm_slli_epi32(t, 13)), t);
+    return _mm_sub_epi32(a, tq);
+}
+
+static inline __m128i dil_caddq_x4(__m128i a) {
+    return _mm_add_epi32(a, _mm_and_si128(_mm_srai_epi32(a, 31), _mm_set1_epi32(DIL_Q)));
+}
+
+static inline __m128i dil_freeze_x4(__m128i a) {
+    return dil_caddq_x4(dil_reduce32_x4(a));
+}
+
+/* a*c in each lane, for 0 <= a < 2^16 and 0 <= c < 2^16.  SSE2 has no
+ * 32-bit low multiply, and none is needed: with the upper word of every
+ * lane of a zero, the 16-bit low and high multiplies give the two halves of
+ * the 32-bit product in the lane's low word, and the upper word's own
+ * products are zero. */
+static inline __m128i dil_mul16_x4(__m128i a, int32_t c) {
+    const __m128i cv = _mm_set1_epi32(c);
+    return _mm_or_si128(_mm_mullo_epi16(a, cv), _mm_slli_epi32(_mm_mulhi_epu16(a, cv), 16));
+}
+#endif /* AMA_DIL_ROUNDING_SSE2 */
 
 /* ============================================================================
  * NTT FOR DILITHIUM
@@ -298,11 +381,11 @@ static int32_t dil_freeze(int32_t a) {
  * (Copilot review #326): these symbols are internal contract surface
  * between this TU and `src/c/dispatch/ama_dispatch.c` only and must
  * not expand the libama_cryptography.so user-observable ABI. */
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_ntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]);
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_invntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]);
@@ -347,14 +430,14 @@ static void dil_invntt_scalar(int32_t a[DIL_N], const int32_t zetas_tab[DIL_N]) 
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_ntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]) {
     dil_ntt_scalar(poly, zetas_tab);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32) /* no PE visibility */
 __attribute__((visibility("hidden")))
 #endif
 void ama_dilithium_invntt_generic_ref(int32_t poly[DIL_N], const int32_t zetas_tab[DIL_N]) {
@@ -451,6 +534,22 @@ static void dil_invntt_cached(int32_t a[DIL_N], const ama_dispatch_table_t *dt) 
  * POLYNOMIAL OPERATIONS
  * ============================================================================ */
 
+/* Cached dispatch table pointer, set once per top-level API call */
+static _Thread_local const ama_dispatch_table_t *dil_cached_dt = NULL;
+
+/* The table the whole-polynomial loops below consult.
+ *
+ * Each of them has a dispatch slot that is NULL on every tier but NEON.
+ * On x86-64 the compiler vectorises the plain loops and the rounding ones
+ * are written out in SSE2 here (AMA_DIL_ROUNDING_SSE2).  On AArch64 this
+ * file is compiled without the SIMD register file (-mgeneral-regs-only,
+ * CMakeLists.txt), so nothing in it can be a vector loop, and the loops
+ * are kernels in src/c/neon/ama_dilithium_neon.c: ML-DSA-65 signing ran
+ * 8.6% more instructions before they existed (CHANGELOG, 2026-12-05). */
+static inline const ama_dispatch_table_t *dil_dt(void) {
+    return dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table();
+}
+
 /**
  * Pointwise multiplication in NTT domain with Montgomery reduction.
  * Accepts a cached dispatch table pointer to avoid repeated ama_get_dispatch_table() calls.
@@ -476,6 +575,11 @@ static void dil_poly_pointwise_montgomery_cached(dil_poly *c, const dil_poly *a,
  */
 static void dil_poly_add(dil_poly *c, const dil_poly *a, const dil_poly *b) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_add) {
+        dt->dilithium_poly_add(c->coeffs, a->coeffs, b->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         c->coeffs[i] = a->coeffs[i] + b->coeffs[i];
     }
@@ -486,6 +590,11 @@ static void dil_poly_add(dil_poly *c, const dil_poly *a, const dil_poly *b) {
  */
 static void dil_poly_sub(dil_poly *c, const dil_poly *a, const dil_poly *b) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_sub) {
+        dt->dilithium_poly_sub(c->coeffs, a->coeffs, b->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         c->coeffs[i] = a->coeffs[i] - b->coeffs[i];
     }
@@ -496,6 +605,11 @@ static void dil_poly_sub(dil_poly *c, const dil_poly *a, const dil_poly *b) {
  */
 static void dil_poly_reduce(dil_poly *a) {
     unsigned int i;
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_reduce) {
+        dt->dilithium_poly_reduce(a->coeffs);
+        return;
+    }
     for (i = 0; i < DIL_N; ++i) {
         a->coeffs[i] = dil_reduce32(a->coeffs[i]);
     }
@@ -506,24 +620,34 @@ static void dil_poly_reduce(dil_poly *a) {
  */
 static void dil_poly_caddq(dil_poly *a) {
     unsigned int i;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_caddq) {
+        dt->dilithium_poly_caddq(a->coeffs);
+        return;
+    }
+#endif
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    for (i = 0; i < DIL_N; i += 4) {
+        __m128i *const at = (__m128i *)&a->coeffs[i];
+        _mm_storeu_si128(at, dil_caddq_x4(_mm_loadu_si128(at)));
+    }
+#else
     for (i = 0; i < DIL_N; ++i) {
         a->coeffs[i] = dil_caddq(a->coeffs[i]);
     }
+#endif
 }
-
-/* Cached dispatch table pointer, set once per top-level API call */
-static _Thread_local const ama_dispatch_table_t *dil_cached_dt = NULL;
 
 static void dil_ntt(int32_t a[DIL_N]) {
-    dil_ntt_cached(a, dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_ntt_cached(a, dil_dt());
 }
 static void dil_invntt(int32_t a[DIL_N]) {
-    dil_invntt_cached(a, dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_invntt_cached(a, dil_dt());
 }
 static void dil_poly_pointwise_montgomery(dil_poly *c, const dil_poly *a,
                                            const dil_poly *b) {
-    dil_poly_pointwise_montgomery_cached(c, a, b,
-        dil_cached_dt ? dil_cached_dt : ama_get_dispatch_table());
+    dil_poly_pointwise_montgomery_cached(c, a, b, dil_dt());
 }
 
 /**
@@ -552,6 +676,14 @@ static int dil_poly_chknorm(const dil_poly *a, int32_t B) {
     if (B > (DIL_Q - 1) / 8) {
         return 1;   /* B is a public parameter, not a coefficient. */
     }
+    {
+        /* The NEON kernel scans every coefficient too, and folds the same
+         * sign bits: see the comment below. */
+        const ama_dispatch_table_t *dt = dil_dt();
+        if (dt->dilithium_poly_chknorm) {
+            return dt->dilithium_poly_chknorm(a->coeffs, B);
+        }
+    }
 
     /* Every coefficient is scanned.  The reference implementation returns at
      * the first out-of-range value, which makes a rejected attempt's cost a
@@ -578,7 +710,11 @@ static int dil_poly_chknorm(const dil_poly *a, int32_t B) {
 
 /**
  * Power2Round: decompose a = a1*2^d + a0
+ *
+ * The scalar form.  Where the loops are SSE2 (dil_poly_power2round) it is
+ * not compiled; see dil_caddq.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_power2round(int32_t *a0, int32_t a) {
     int32_t a1;
     a = dil_freeze(a);
@@ -586,6 +722,7 @@ static int32_t dil_power2round(int32_t *a0, int32_t a) {
     *a0 = a - (a1 << DIL_D);
     return a1;
 }
+#endif
 
 /**
  * Decompose: a = a1*alpha + a0 with |a0| <= alpha/2, where alpha = 2*gamma2
@@ -596,7 +733,19 @@ static int32_t dil_power2round(int32_t *a0, int32_t a) {
  * constants and the final mask do too.  gamma2 = (q-1)/32 gives a1 in [0, 15]
  * (mask 15); gamma2 = (q-1)/88 gives a1 in [0, 43], where the reference
  * subtracts a borrow instead of masking because 44 is not a power of two.
+ *
+ * Both masks go through the value barrier.  In signing the argument is a
+ * coefficient of w = A*y, secret on every attempt, and without the barrier
+ * each mask is a select the compiler is free to branch on.  Measured
+ * 2026-12-05: clang 18.1 for AArch64 (generic, Neoverse N1 and Cortex-A72
+ * tuning) under this file's own -mgeneral-regs-only emitted
+ * `cmp w13, #43; b.le` and `cmp w14, #1023, lsl #12; b.le` in the signing
+ * loop -- the clamp and the centring, both as branches on the coefficient --
+ * and on x86-64 with the loop not vectorised it emitted the first as
+ * `cmp r14d, 44; jge`.  gcc emitted neither, and no lane built this file
+ * with clang for AArch64 and ran it.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_decompose(int32_t *a0, int32_t a, const dil_params *P) {
     int32_t a1;
     a = dil_freeze(a);
@@ -607,23 +756,131 @@ static int32_t dil_decompose(int32_t *a0, int32_t a, const dil_params *P) {
         a1 &= 15;
     } else {
         a1 = (a1 * 11275 + (1 << 23)) >> 24;
-        a1 ^= (-(int32_t)((uint32_t)(43 - a1) >> 31)) & a1;   /* clamp a1 == 44 back to 0 */
+        /* clamp a1 == 44 back to 0 */
+        a1 ^= (int32_t)ama_ct_value_barrier_u32(0u - ((uint32_t)(43 - a1) >> 31)) & a1;
     }
 
     *a0 = a - a1 * 2 * P->gamma2;
-    *a0 -= (-(int32_t)((uint32_t)((DIL_Q - 1) / 2 - *a0) >> 31)) & DIL_Q;
+    *a0 -= (int32_t)ama_ct_value_barrier_u32(
+               0u - ((uint32_t)((DIL_Q - 1) / 2 - *a0) >> 31)) & DIL_Q;
     return a1;
+}
+#endif
+
+/**
+ * Power2Round and Decompose over one polynomial.  a1 and a0 may each be the
+ * polynomial a itself: every coefficient is read before either result for it
+ * is written, in the scalar loop and in each group of four alike.
+ */
+static void dil_poly_power2round(dil_poly *a1, dil_poly *a0, const dil_poly *a) {
+    unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_power2round) {
+        dt->dilithium_poly_power2round(a1->coeffs, a0->coeffs, a->coeffs);
+        return;
+    }
+#endif
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    for (j = 0; j < DIL_N; j += 4) {
+        const __m128i f =
+            dil_freeze_x4(_mm_loadu_si128((const __m128i *)&a->coeffs[j]));
+        /* t = f + 2^(d-1) - 1 is not negative, so the high part is t >> d
+         * and the low part, f - (high << d), is (t mod 2^d) - (2^(d-1) - 1). */
+        const __m128i half = _mm_set1_epi32((1 << (DIL_D - 1)) - 1);
+        const __m128i t = _mm_add_epi32(f, half);
+        _mm_storeu_si128((__m128i *)&a0->coeffs[j],
+                         _mm_sub_epi32(_mm_and_si128(t, _mm_set1_epi32((1 << DIL_D) - 1)), half));
+        _mm_storeu_si128((__m128i *)&a1->coeffs[j], _mm_srai_epi32(t, DIL_D));
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        a1->coeffs[j] = dil_power2round(&a0->coeffs[j], a->coeffs[j]);
+    }
+#endif
+}
+
+#if defined(AMA_DIL_ROUNDING_SSE2)
+/* Decompose on four coefficients: the high parts returned, the low parts in
+ * *lo.  `wide` says which gamma2 the set has ((q-1)/32, or (q-1)/88) and is
+ * a public parameter of the set, so the two forms of the high part are a
+ * branch on public data, the same in every group of a call. */
+static inline __m128i dil_decompose_x4(__m128i a, __m128i *lo, int wide) {
+    const __m128i f = dil_freeze_x4(a);
+    /* f is in [0, q), so this is at most (q + 126) >> 7 = 65472: 16 bits. */
+    __m128i hi = _mm_srai_epi32(_mm_add_epi32(f, _mm_set1_epi32(127)), 7);
+    __m128i l;
+
+    if (wide) {
+        /* hi*1025 = (hi << 10) + hi */
+        hi = _mm_srai_epi32(
+            _mm_add_epi32(_mm_add_epi32(_mm_slli_epi32(hi, 10), hi), _mm_set1_epi32(1 << 21)),
+            22);
+        hi = _mm_and_si128(hi, _mm_set1_epi32(15));
+        /* hi * 2*gamma2, and 2*gamma2 = (q-1)/16 = 2^19 - 2^9 */
+        l = _mm_sub_epi32(_mm_slli_epi32(hi, 19), _mm_slli_epi32(hi, 9));
+    } else {
+        hi = _mm_srai_epi32(
+            _mm_add_epi32(dil_mul16_x4(hi, 11275), _mm_set1_epi32(1 << 23)), 24);
+        /* clamp 44 back to 0: keep hi where it is not above 43 */
+        hi = _mm_andnot_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(43)), hi);
+        /* hi * 2*gamma2, and 2*gamma2 = (q-1)/44 = 93 * 2^11 */
+        l = _mm_slli_epi32(dil_mul16_x4(hi, 93), 11);
+    }
+    l = _mm_sub_epi32(f, l);
+    /* centre: the representative above (q-1)/2 is the one q below it */
+    l = _mm_sub_epi32(l, _mm_and_si128(_mm_cmpgt_epi32(l, _mm_set1_epi32((DIL_Q - 1) / 2)),
+                                       _mm_set1_epi32(DIL_Q)));
+    *lo = l;
+    return hi;
+}
+#endif
+
+static void dil_poly_decompose(dil_poly *a1, dil_poly *a0, const dil_poly *a,
+                               const dil_params *P) {
+    unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_decompose) {
+        dt->dilithium_poly_decompose(a1->coeffs, a0->coeffs, a->coeffs, P->gamma2);
+        return;
+    }
+#endif
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
+
+    for (j = 0; j < DIL_N; j += 4) {
+        __m128i lo;
+        const __m128i hi = dil_decompose_x4(
+            _mm_loadu_si128((const __m128i *)&a->coeffs[j]), &lo, wide);
+        _mm_storeu_si128((__m128i *)&a0->coeffs[j], lo);
+        _mm_storeu_si128((__m128i *)&a1->coeffs[j], hi);
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        a1->coeffs[j] = dil_decompose(&a0->coeffs[j], a->coeffs[j], P);
+    }
+#endif
 }
 
 /**
  * MakeHint: compute hint bit (FIPS 204 Algorithm 39).
  */
 static unsigned int dil_make_hint(int32_t a0, int32_t a1, const dil_params *P) {
-    if (a0 > P->gamma2 || a0 < -P->gamma2 ||
-        (a0 == -P->gamma2 && a1 != 0)) {
-        return 1;
-    }
-    return 0;
+    /* h = [a0 > g] | [a0 < -g] | ([a0 == -g] & [a1 != 0]), each term a sign
+     * bit, with no branch.  a0 is w0 - c*s2 + c*t0 -- secret-derived on every
+     * attempt -- and the short-circuit form branched on it, so a rejected
+     * attempt's timing said which clause fired (the sign of a0), which the
+     * hint bit does not (tools/check_ghash_constant_time.py --taint
+     * --target ml-dsa-sign).  |a0| < q and g < 2^19, so no difference below
+     * overflows. */
+    const int32_t g = P->gamma2;
+    const uint32_t above = (uint32_t)(g - a0) >> 31;
+    const uint32_t below = (uint32_t)(a0 + g) >> 31;
+    const uint32_t d = (uint32_t)(a0 + g);
+    const uint32_t at_neg = 1u ^ ((d | (0u - d)) >> 31);
+    const uint32_t a1_nonzero = ((uint32_t)a1 | (0u - (uint32_t)a1)) >> 31;
+    return above | below | (at_neg & a1_nonzero);
 }
 
 #ifdef AMA_TESTING_MODE
@@ -663,6 +920,7 @@ int ama_dilithium_test_make_hint(ama_ml_dsa_param_set_t ps, int32_t a0, int32_t 
     }
     return (int)dil_make_hint(a0, a1, P);
 }
+
 #endif /* AMA_TESTING_MODE */
 
 /**
@@ -672,6 +930,7 @@ int ama_dilithium_test_make_hint(ama_ml_dsa_param_set_t ps, int32_t a0, int32_t 
  * gamma2 = (q-1)/32, 44 for gamma2 = (q-1)/88.  A mask only works for the
  * former, so the latter is written out explicitly rather than approximated.
  */
+#if !defined(AMA_DIL_ROUNDING_SSE2)
 static int32_t dil_use_hint(int32_t a, unsigned int hint, const dil_params *P) {
     int32_t a0, a1;
 
@@ -689,10 +948,120 @@ static int32_t dil_use_hint(int32_t a, unsigned int hint, const dil_params *P) {
     }
     return (a1 == 0) ? 43 : a1 - 1;
 }
+#endif
+
+/**
+ * UseHint over one polynomial; `flags[j]` is 1 where the signature's hint
+ * names coefficient j and 0 elsewhere.  w may be the polynomial v itself.
+ * Verification only: every operand is public.
+ */
+static void dil_poly_use_hint(dil_poly *w, const dil_poly *v, const uint8_t flags[DIL_N],
+                              const dil_params *P) {
+    unsigned int j;
+#if !defined(AMA_DIL_ROUNDING_SSE2)
+    const ama_dispatch_table_t *dt = dil_dt();
+    if (dt->dilithium_poly_use_hint) {
+        dt->dilithium_poly_use_hint(w->coeffs, v->coeffs, flags, P->gamma2);
+        return;
+    }
+#endif
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    const int wide = (P->gamma2 == (DIL_Q - 1) / 32);
+    const __m128i zero = _mm_setzero_si128();
+
+    for (j = 0; j < DIL_N; j += 4) {
+        __m128i lo, hi, step, hinted;
+        uint32_t four;
+
+        memcpy(&four, flags + j, sizeof(four));
+        /* four flag octets to four 32-bit lanes, then 0 or all-ones */
+        hinted = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)four), zero), zero);
+        hinted = _mm_sub_epi32(zero, hinted);
+        hi = dil_decompose_x4(_mm_loadu_si128((const __m128i *)&v->coeffs[j]), &lo,
+                              wide);
+        /* +1 where the low part is positive, -1 elsewhere; 0 where no hint */
+        step = _mm_sub_epi32(_mm_and_si128(_mm_cmpgt_epi32(lo, zero), _mm_set1_epi32(2)),
+                             _mm_set1_epi32(1));
+        hi = _mm_add_epi32(hi, _mm_and_si128(step, hinted));
+        if (wide) {
+            hi = _mm_and_si128(hi, _mm_set1_epi32(15));
+        } else {
+            /* modulo 44, from [-1, 44]: -1 becomes 43 and 44 becomes 0 */
+            hi = _mm_add_epi32(hi, _mm_and_si128(_mm_srai_epi32(hi, 31), _mm_set1_epi32(44)));
+            hi = _mm_sub_epi32(hi, _mm_and_si128(_mm_cmpgt_epi32(hi, _mm_set1_epi32(43)),
+                                                 _mm_set1_epi32(44)));
+        }
+        _mm_storeu_si128((__m128i *)&w->coeffs[j], hi);
+    }
+#else
+    for (j = 0; j < DIL_N; ++j) {
+        w->coeffs[j] = dil_use_hint(v->coeffs[j], flags[j], P);
+    }
+#endif
+}
+
+#ifdef AMA_TESTING_MODE
+/* The polynomial-level conditional add of q (operation 0), Power2Round (1),
+ * Decompose (2) and UseHint (3), as key generation, signing and verification
+ * run them -- SSE2 where the build has it, the NEON kernels where the
+ * dispatcher wired them -- on one polynomial of the
+ * caller's coefficients.  `high` receives the result (the high part, for the
+ * two that split) and `low` the low part of Power2Round and Decompose;
+ * `hints` is read by UseHint only and `ps` by Decompose and UseHint only.
+ * Returns 0, or -1 for an unknown operation, an unknown parameter set where
+ * one is read, or a missing buffer.  tests/c/test_ml_dsa_rounding.c is the
+ * caller, and computes FIPS 204's definitions itself. */
+int ama_dilithium_test_rounding_is_sse2(void) {
+#if defined(AMA_DIL_ROUNDING_SSE2)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int ama_dilithium_test_rounding(ama_ml_dsa_param_set_t ps, int operation,
+                                const int32_t in[256], const uint8_t hints[256],
+                                int32_t high[256], int32_t low[256]) {
+    const dil_params *P = dil_params_for(ps);
+    dil_poly a, a1, a0;
+
+    if (!in || !high || operation < 0 || operation > 3 || (operation >= 2 && !P) ||
+        ((operation == 1 || operation == 2) && !low) || (operation == 3 && !hints)) {
+        return -1;
+    }
+    memcpy(a.coeffs, in, sizeof(a.coeffs));
+    if (operation == 0) {
+        dil_poly_caddq(&a);
+        a1 = a;
+    } else if (operation == 1) {
+        dil_poly_power2round(&a1, &a0, &a);
+    } else if (operation == 2) {
+        dil_poly_decompose(&a1, &a0, &a, P);
+    } else {
+        dil_poly_use_hint(&a1, &a, hints, P);
+    }
+    memcpy(high, a1.coeffs, sizeof(a1.coeffs));
+    if (operation == 1 || operation == 2) {
+        memcpy(low, a0.coeffs, sizeof(a0.coeffs));
+    }
+    return 0;
+}
+#endif /* AMA_TESTING_MODE */
 
 /* ============================================================================
  * POLYNOMIAL PACKING / UNPACKING
  * ============================================================================ */
+
+/* A coefficient of a SECRET polynomial (s1, s2, t0, w1), read through a
+ * general-purpose register.  The bit-packing loops below narrow 32-bit
+ * coefficients to bytes; auto-vectorised, gcc did the narrowing with SHUFPS
+ * lane shuffles (112 sites in key generation, 64 in signing), and SHUFPS is
+ * not on Intel's Data Operand Independent Timing list
+ * (tools/check_ct_operand.py --target ml-dsa-sign).  Scalar, the packing is
+ * shifts and ORs.  These run once per key or per accepted signature. */
+static inline int32_t dil_secret_coeff(const dil_poly *a, unsigned int idx) {
+    return (int32_t)ama_ct_value_barrier_u32((uint32_t)a->coeffs[idx]);
+}
 
 /**
  * Pack a polynomial with coefficients in [-eta, eta] (FIPS 204 §7.2 SimpleBitPack
@@ -709,14 +1078,14 @@ static void dil_polyeta_pack(uint8_t *r, const dil_poly *a, const dil_params *P)
 
     if (P->eta == 2) {
         for (i = 0; i < DIL_N / 8; ++i) {
-            t[0] = (uint8_t)(P->eta - a->coeffs[8*i + 0]);
-            t[1] = (uint8_t)(P->eta - a->coeffs[8*i + 1]);
-            t[2] = (uint8_t)(P->eta - a->coeffs[8*i + 2]);
-            t[3] = (uint8_t)(P->eta - a->coeffs[8*i + 3]);
-            t[4] = (uint8_t)(P->eta - a->coeffs[8*i + 4]);
-            t[5] = (uint8_t)(P->eta - a->coeffs[8*i + 5]);
-            t[6] = (uint8_t)(P->eta - a->coeffs[8*i + 6]);
-            t[7] = (uint8_t)(P->eta - a->coeffs[8*i + 7]);
+            t[0] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 0));
+            t[1] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 1));
+            t[2] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 2));
+            t[3] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 3));
+            t[4] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 4));
+            t[5] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 5));
+            t[6] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 6));
+            t[7] = (uint8_t)(P->eta - dil_secret_coeff(a, 8*i + 7));
 
             r[3*i + 0] = (uint8_t)((t[0] >> 0) | (t[1] << 3) | (t[2] << 6));
             r[3*i + 1] = (uint8_t)((t[2] >> 2) | (t[3] << 1) | (t[4] << 4) | (t[5] << 7));
@@ -726,8 +1095,8 @@ static void dil_polyeta_pack(uint8_t *r, const dil_poly *a, const dil_params *P)
     }
 
     for (i = 0; i < DIL_N / 2; ++i) {
-        t[0] = (uint8_t)(P->eta - a->coeffs[2*i + 0]);
-        t[1] = (uint8_t)(P->eta - a->coeffs[2*i + 1]);
+        t[0] = (uint8_t)(P->eta - dil_secret_coeff(a, 2*i + 0));
+        t[1] = (uint8_t)(P->eta - dil_secret_coeff(a, 2*i + 1));
         r[i] = (uint8_t)(t[0] | (t[1] << 4));
     }
 }
@@ -784,10 +1153,31 @@ static int dil_polyeta_unpack(dil_poly *r, const uint8_t *a, const dil_params *P
      * that exits at the first out-of-range value leaks its index. */
     {
         int32_t bad = 0;
-        for (i = 0; i < DIL_N; ++i) {
-            bad |= -(int32_t)((uint32_t)(P->eta - r->coeffs[i]) >> 31);              /* c >  eta */
-            bad |= -(int32_t)((uint32_t)(r->coeffs[i] + (int32_t)P->eta) >> 31);     /* c < -eta */
+#if defined(AMA_DIL_ROUNDING_SSE2)
+        /* eta - c and c + eta, ORed over the polynomial four at a time: a
+         * sign bit set in any lane is a coefficient out of range.  The lanes
+         * are folded to one word only after the last group. */
+        const __m128i eta = _mm_set1_epi32(P->eta);
+        __m128i acc = _mm_setzero_si128();
+        for (i = 0; i < DIL_N; i += 4) {
+            const __m128i c = _mm_loadu_si128((const __m128i *)&r->coeffs[i]);
+            acc = _mm_or_si128(acc, _mm_or_si128(_mm_sub_epi32(eta, c), _mm_add_epi32(c, eta)));
         }
+        acc = _mm_srai_epi32(acc, 31);
+        acc = _mm_or_si128(acc, _mm_srli_si128(acc, 8));
+        acc = _mm_or_si128(acc, _mm_srli_si128(acc, 4));
+        bad = _mm_cvtsi128_si32(acc);
+#else
+        for (i = 0; i < DIL_N; ++i) {
+            /* Each term through the value barrier: an OR of sign bits is a
+             * comparison to the compiler, and it may test a coefficient and
+             * jump on it rather than accumulate (dil_decompose says where
+             * that was measured). */
+            const uint32_t over = (uint32_t)(P->eta - r->coeffs[i]) >> 31;            /* c >  eta */
+            const uint32_t under = (uint32_t)(r->coeffs[i] + (int32_t)P->eta) >> 31;  /* c < -eta */
+            bad |= -(int32_t)ama_ct_value_barrier_u32(over | under);
+        }
+#endif
         return bad ? -1 : 0;
     }
 }
@@ -832,14 +1222,14 @@ static void dil_polyt0_pack(uint8_t *r, const dil_poly *a) {
     int32_t t[8];
 
     for (i = 0; i < DIL_N / 8; ++i) {
-        t[0] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 0];
-        t[1] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 1];
-        t[2] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 2];
-        t[3] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 3];
-        t[4] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 4];
-        t[5] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 5];
-        t[6] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 6];
-        t[7] = (1 << (DIL_D - 1)) - a->coeffs[8*i + 7];
+        t[0] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 0);
+        t[1] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 1);
+        t[2] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 2);
+        t[3] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 3);
+        t[4] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 4);
+        t[5] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 5);
+        t[6] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 6);
+        t[7] = (1 << (DIL_D - 1)) - dil_secret_coeff(a, 8*i + 7);
 
         r[13*i +  0] = (uint8_t)(t[0]);
         r[13*i +  1] = (uint8_t)(t[0] >> 8);
@@ -1026,15 +1416,15 @@ static void dil_polyw1_pack(uint8_t *r, const dil_poly *a, const dil_params *P) 
 
     if (P->gamma2 == (DIL_Q - 1) / 88) {
         for (i = 0; i < DIL_N / 4; ++i) {
-            r[3*i + 0] = (uint8_t)(a->coeffs[4*i + 0] | (a->coeffs[4*i + 1] << 6));
-            r[3*i + 1] = (uint8_t)((a->coeffs[4*i + 1] >> 2) | (a->coeffs[4*i + 2] << 4));
-            r[3*i + 2] = (uint8_t)((a->coeffs[4*i + 2] >> 4) | (a->coeffs[4*i + 3] << 2));
+            r[3*i + 0] = (uint8_t)(dil_secret_coeff(a, 4*i + 0) | (dil_secret_coeff(a, 4*i + 1) << 6));
+            r[3*i + 1] = (uint8_t)((dil_secret_coeff(a, 4*i + 1) >> 2) | (dil_secret_coeff(a, 4*i + 2) << 4));
+            r[3*i + 2] = (uint8_t)((dil_secret_coeff(a, 4*i + 2) >> 4) | (dil_secret_coeff(a, 4*i + 3) << 2));
         }
         return;
     }
 
     for (i = 0; i < DIL_N / 2; ++i) {
-        r[i] = (uint8_t)(a->coeffs[2*i + 0] | (a->coeffs[2*i + 1] << 4));
+        r[i] = (uint8_t)(dil_secret_coeff(a, 2*i + 0) | (dil_secret_coeff(a, 2*i + 1) << 4));
     }
 }
 
@@ -1060,16 +1450,16 @@ static void dil_poly_uniform(dil_poly *a, const uint8_t seed[DIL_SEEDBYTES],
     buf[DIL_SEEDBYTES + 1] = (uint8_t)(nonce >> 8);
 
     ama_shake128_inc_init(&shake_ctx);
-    ama_shake128_inc_absorb(&shake_ctx, buf, DIL_SEEDBYTES + 2);
-    ama_shake128_inc_finalize(&shake_ctx);
-    ama_shake128_inc_squeeze(&shake_ctx, stream, sizeof(stream));
+    ama_shake128_inc_absorb_inner(&shake_ctx, buf, DIL_SEEDBYTES + 2);
+    ama_shake128_inc_finalize_inner(&shake_ctx);
+    ama_shake128_inc_squeeze_inner(&shake_ctx, stream, sizeof(stream));
 
     ctr = 0;
     pos = 0;
     while (ctr < DIL_N) {
         if (pos + 3 > sizeof(stream)) {
             /* Squeeze more bytes from the XOF */
-            ama_shake128_inc_squeeze(&shake_ctx, stream, sizeof(stream));
+            ama_shake128_inc_squeeze_inner(&shake_ctx, stream, sizeof(stream));
             pos = 0;
         }
         t  = stream[pos++];
@@ -1090,6 +1480,39 @@ static void dil_poly_uniform(dil_poly *a, const uint8_t seed[DIL_SEEDBYTES],
  * next nibble is consumed. This ensures a uniform distribution over [-4, 4].
  */
 /**
+ * CoeffFromHalfByte (FIPS 204 Algorithm 15) for one nibble b of the
+ * RejBoundedPoly stream: returns 1 and the coefficient in *c when b is
+ * accepted (b < 15 for eta = 2, folded mod 5; b < 9 for eta = 4), else 0.
+ *
+ * The stream is SHAKE256(rho'), secret, and acceptance decides the loop, so
+ * the acceptance bit -- and nothing else -- is declassified.  It is safe to
+ * expose: b is uniform on [0, 15], an accepted b's coefficient is uniform on
+ * [-eta, eta] whatever the pattern of accepts and rejects around it, so the
+ * pattern carries no information about any coefficient.  The coefficient is
+ * computed without a branch and stays secret.
+ */
+static inline unsigned int dil_eta_accept(uint8_t b, const dil_params *P, int32_t *c) {
+    const int32_t lim = (P->eta == 2) ? 15 : 9;
+    unsigned int ok = (unsigned int)((uint32_t)((int32_t)b - lim) >> 31);
+    *c = (P->eta == 2) ? 2 - (int32_t)(b - ((205 * b) >> 10) * 5) : 4 - (int32_t)b;
+    AMA_CT_DECLASSIFY(&ok, sizeof(ok));
+    return ok;
+}
+
+/**
+ * One ML-DSA.Sign_internal rejection decision (FIPS 204 Algorithm 7 lines
+ * 23 and 28), declassified: the bit says only that this attempt is
+ * discarded.  FIPS 204 sec. 3.6.1 note 3 states the timing leakage of
+ * signing is information about the message and not the private key; the
+ * values the decision is taken on (z, r0, c*t0, the hint count) stay secret.
+ */
+static inline int dil_reject_public(int bad) {
+    unsigned int v = (unsigned int)(bad != 0);
+    AMA_CT_DECLASSIFY(&v, sizeof(v));
+    return (int)v;
+}
+
+/**
  * Sample polynomial with coefficients in [-eta, eta] from SHAKE256 stream
  * (FIPS 204 RejBoundedPoly). Uses incremental SHAKE256 for proper XOF streaming.
  */
@@ -1105,9 +1528,9 @@ static void dil_poly_uniform_eta(dil_poly *a, const uint8_t seed[DIL_CRHBYTES],
     buf[DIL_CRHBYTES + 1] = (uint8_t)(nonce >> 8);
 
     ama_shake256_inc_init(&shake_ctx);
-    ama_shake256_inc_absorb(&shake_ctx, buf, DIL_CRHBYTES + 2);
-    ama_shake256_inc_finalize(&shake_ctx);
-    ama_shake256_inc_squeeze(&shake_ctx, stream, sizeof(stream));
+    ama_shake256_inc_absorb_inner(&shake_ctx, buf, DIL_CRHBYTES + 2);
+    ama_shake256_inc_finalize_inner(&shake_ctx);
+    ama_shake256_inc_squeeze_inner(&shake_ctx, stream, sizeof(stream));
 
     ctr = 0;
     pos = 0;
@@ -1115,7 +1538,7 @@ static void dil_poly_uniform_eta(dil_poly *a, const uint8_t seed[DIL_CRHBYTES],
         uint8_t t0, t1;
 
         if (pos >= sizeof(stream)) {
-            ama_shake256_inc_squeeze(&shake_ctx, stream, sizeof(stream));
+            ama_shake256_inc_squeeze_inner(&shake_ctx, stream, sizeof(stream));
             pos = 0;
         }
 
@@ -1128,21 +1551,13 @@ static void dil_poly_uniform_eta(dil_poly *a, const uint8_t seed[DIL_CRHBYTES],
          * Getting this wrong yields a secret vector with the right *shape*
          * and the wrong *distribution*, which no roundtrip test can see —
          * only the FIPS 204 key-generation KATs catch it. */
-        if (P->eta == 2) {
-            if (t0 < 15) {
-                t0 = (uint8_t)(t0 - (205 * t0 >> 10) * 5);
-                a->coeffs[ctr++] = 2 - (int32_t)t0;
+        {
+            int32_t c;
+            if (dil_eta_accept(t0, P, &c)) {
+                a->coeffs[ctr++] = c;
             }
-            if (t1 < 15 && ctr < DIL_N) {
-                t1 = (uint8_t)(t1 - (205 * t1 >> 10) * 5);
-                a->coeffs[ctr++] = 2 - (int32_t)t1;
-            }
-        } else {
-            if (t0 < 9) {
-                a->coeffs[ctr++] = 4 - (int32_t)t0;
-            }
-            if (t1 < 9 && ctr < DIL_N) {
-                a->coeffs[ctr++] = 4 - (int32_t)t1;
+            if (ctr < DIL_N && dil_eta_accept(t1, P, &c)) {
+                a->coeffs[ctr++] = c;
             }
         }
     }
@@ -1170,21 +1585,13 @@ static int dil_rej_eta_from_stream(dil_poly *a,
         uint8_t t0 = stream[pos] & 0x0F;
         uint8_t t1 = stream[pos] >> 4;
         pos++;
-        if (P->eta == 2) {
-            if (t0 < 15) {
-                t0 = (uint8_t)(t0 - (205 * t0 >> 10) * 5);
-                a->coeffs[ctr++] = 2 - (int32_t)t0;
+        {
+            int32_t c;
+            if (dil_eta_accept(t0, P, &c)) {
+                a->coeffs[ctr++] = c;
             }
-            if (t1 < 15 && ctr < DIL_N) {
-                t1 = (uint8_t)(t1 - (205 * t1 >> 10) * 5);
-                a->coeffs[ctr++] = 2 - (int32_t)t1;
-            }
-        } else {
-            if (t0 < 9) {
-                a->coeffs[ctr++] = 4 - (int32_t)t0;
-            }
-            if (t1 < 9 && ctr < DIL_N) {
-                a->coeffs[ctr++] = 4 - (int32_t)t1;
+            if (ctr < DIL_N && dil_eta_accept(t1, P, &c)) {
+                a->coeffs[ctr++] = c;
             }
         }
     }
@@ -1277,7 +1684,7 @@ static void dil_poly_uniform_gamma1(dil_poly *a, const uint8_t seed[DIL_CRHBYTES
     buf[DIL_CRHBYTES] = (uint8_t)(nonce & 0xFF);
     buf[DIL_CRHBYTES + 1] = (uint8_t)(nonce >> 8);
 
-    ama_shake256(buf, DIL_CRHBYTES + 2, stream, P->polyz_packedbytes);
+    ama_shake256_inner(buf, DIL_CRHBYTES + 2, stream, P->polyz_packedbytes);
     dil_polyz_unpack(a, stream, P);
     /* `stream` is the packed masking vector y and `buf` carries rhoprime
      * (INVARIANT-12). y is the ephemeral whose disclosure, with the emitted
@@ -1368,9 +1775,9 @@ static void dil_poly_challenge(dil_poly *c, const uint8_t *seed, const dil_param
 
     /* Absorb seed, finalize, then squeeze first block */
     ama_shake256_inc_init(&shake_ctx);
-    ama_shake256_inc_absorb(&shake_ctx, seed, P->ctildebytes);
-    ama_shake256_inc_finalize(&shake_ctx);
-    ama_shake256_inc_squeeze(&shake_ctx, buf, sizeof(buf));
+    ama_shake256_inc_absorb_inner(&shake_ctx, seed, P->ctildebytes);
+    ama_shake256_inc_finalize_inner(&shake_ctx);
+    ama_shake256_inc_squeeze_inner(&shake_ctx, buf, sizeof(buf));
 
     /* First 8 bytes encode signs */
     signs = 0;
@@ -1386,7 +1793,7 @@ static void dil_poly_challenge(dil_poly *c, const uint8_t *seed, const dil_param
         do {
             if (pos >= sizeof(buf)) {
                 /* Squeeze next block from the same SHAKE256 state */
-                ama_shake256_inc_squeeze(&shake_ctx, buf, sizeof(buf));
+                ama_shake256_inc_squeeze_inner(&shake_ctx, buf, sizeof(buf));
                 pos = 0;
             }
             b = buf[pos++];
@@ -1499,12 +1906,9 @@ static void dil_polyvec_matrix_pointwise(dil_polyveck *w,
  */
 static void dil_polyveck_power2round(dil_polyveck *v1, dil_polyveck *v0,
                                       const dil_polyveck *v, unsigned int k) {
-    unsigned int i, j;
+    unsigned int i;
     for (i = 0; i < k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            v1->vec[i].coeffs[j] = dil_power2round(
-                &v0->vec[i].coeffs[j], v->vec[i].coeffs[j]);
-        }
+        dil_poly_power2round(&v1->vec[i], &v0->vec[i], &v->vec[i]);
     }
 }
 
@@ -1513,22 +1917,19 @@ static void dil_polyveck_power2round(dil_polyveck *v1, dil_polyveck *v0,
  */
 static void dil_polyveck_decompose(dil_polyveck *v1, dil_polyveck *v0,
                                     const dil_polyveck *v, const dil_params *P) {
-    unsigned int i, j;
+    unsigned int i;
     for (i = 0; i < P->k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            v1->vec[i].coeffs[j] = dil_decompose(
-                &v0->vec[i].coeffs[j], v->vec[i].coeffs[j], P);
-        }
+        dil_poly_decompose(&v1->vec[i], &v0->vec[i], &v->vec[i], P);
     }
 }
 
 /**
  * MakeHint on vectors
  */
-static unsigned int dil_polyveck_make_hint(uint8_t *hint,
-                                            const dil_polyveck *v0,
-                                            const dil_polyveck *v1,
-                                            const dil_params *P) {
+static unsigned int dil_polyveck_hint_bits(uint8_t hbits[DIL_K_MAX][DIL_N],
+                                           const dil_polyveck *v0,
+                                           const dil_polyveck *v1,
+                                           const dil_params *P) {
     unsigned int i, j, s = 0;
 
 #ifdef AMA_TESTING_MODE
@@ -1537,38 +1938,50 @@ static unsigned int dil_polyveck_make_hint(uint8_t *hint,
     }
 #endif
 
-    /* The scan always runs to completion.  Returning at the first hint past
-     * omega made a rejected attempt's cost a function of WHERE the overflow
-     * happened, which is a function of w0 - c*s2 + c*t0 and therefore of the
-     * private key — the same class dil_poly_chknorm above was fixed for.
-     * The count keeps rising past omega so the caller can still reject
-     * (`n > P->omega`); only the WRITE is clamped, and the clamp is on the
-     * running count rather than on a return.
-     *
-     * Writing hint[s] at a secret-derived index is not the same class and is
-     * inherent: on an ACCEPTED attempt those positions are the emitted
-     * signature, hence public.  A rejected attempt is discarded. */
+    /* The secret half of hint construction.  Every coefficient's bit goes to
+     * its own fixed slot and the count accumulates without a branch, so this
+     * pass has neither a secret-dependent branch nor a secret-dependent
+     * address.  The previous single pass wrote hint[s] at the running count
+     * s on every attempt, accepted or rejected, which made the store
+     * addresses of a REJECTED attempt -- discarded, never published -- a
+     * function of w0 - c*s2 + c*t0.  The positions are packed by
+     * dil_polyveck_pack_hint only once the attempt is accepted, when they are
+     * the signature.  The scan always runs to completion (see
+     * dil_poly_chknorm), and the count keeps rising past omega so the caller
+     * can reject on it. */
     for (i = 0; i < P->k; ++i) {
         for (j = 0; j < DIL_N; ++j) {
-            unsigned int h =
-                dil_make_hint(v0->vec[i].coeffs[j], v1->vec[i].coeffs[j], P) ? 1u : 0u;
+            const unsigned int h =
+                dil_make_hint(v0->vec[i].coeffs[j], v1->vec[i].coeffs[j], P);
 #ifdef AMA_TESTING_MODE
             if (dil_test_make_hint_edge_armed && v0->vec[i].coeffs[j] == -P->gamma2 &&
                 v1->vec[i].coeffs[j] == 0) {
                 dil_test_make_hint_edge_hits++;
             }
 #endif
-            if (h && s < (unsigned int)P->omega) {
-                hint[s] = (uint8_t)j;
-            }
+            hbits[i][j] = (uint8_t)h;
             s += h;
         }
-        /* Cumulative count, clamped so the buffer's tail stays well-formed
-         * on an attempt that will be rejected anyway. */
-        hint[P->omega + i] =
-            (uint8_t)(s <= (unsigned int)P->omega ? s : (unsigned int)P->omega);
     }
     return s;
+}
+
+/* The public half: pack an ACCEPTED attempt's hint bits (FIPS 204 Algorithm
+ * 20, HintBitPack).  Called only after the omega check passed and the bits
+ * were declassified -- they are exactly what the signature publishes. */
+static void dil_polyveck_pack_hint(uint8_t *hint, uint8_t hbits[DIL_K_MAX][DIL_N],
+                                   const dil_params *P) {
+    unsigned int i, j, s = 0;
+
+    memset(hint, 0, (size_t)P->omega + P->k);  // PUBLIC-DATA: hint — the signature's hint field, packed from public bits
+    for (i = 0; i < P->k; ++i) {
+        for (j = 0; j < DIL_N; ++j) {
+            if (hbits[i][j] && s < (unsigned int)P->omega) {
+                hint[s++] = (uint8_t)j;
+            }
+        }
+        hint[P->omega + i] = (uint8_t)s;
+    }
 }
 
 /**
@@ -1576,7 +1989,7 @@ static unsigned int dil_polyveck_make_hint(uint8_t *hint,
  */
 static void dil_polyveck_use_hint(dil_polyveck *w, const dil_polyveck *v,
                                    const uint8_t *hint, const dil_params *P) {
-    unsigned int i, j, k_idx;
+    unsigned int i, k_idx;
 
     /* Unpack hint bits into per-coefficient flags */
     uint8_t hint_flags[DIL_K_MAX][DIL_N];
@@ -1592,9 +2005,7 @@ static void dil_polyveck_use_hint(dil_polyveck *w, const dil_polyveck *v,
 
     /* Single pass: apply use_hint with correct flag for each coefficient */
     for (i = 0; i < P->k; ++i) {
-        for (j = 0; j < DIL_N; ++j) {
-            w->vec[i].coeffs[j] = dil_use_hint(v->vec[i].coeffs[j], hint_flags[i][j], P);
-        }
+        dil_poly_use_hint(&w->vec[i], &v->vec[i], hint_flags[i], P);
     }
 }
 
@@ -1859,12 +2270,16 @@ static ama_error_t dil_keygen_internal(const dil_params *P,
         memcpy(h_input, seedbuf, DIL_SEEDBYTES);
         h_input[DIL_SEEDBYTES] = (uint8_t)P->k;
         h_input[DIL_SEEDBYTES + 1] = (uint8_t)P->l;
-        ama_shake256(h_input, DIL_SEEDBYTES + 2, seedbuf, sizeof(seedbuf));
+        ama_shake256_inner(h_input, DIL_SEEDBYTES + 2, seedbuf, sizeof(seedbuf));
         ama_secure_memzero(h_input, sizeof(h_input));
     }
     rho = seedbuf;
     rhoprime = rho + DIL_SEEDBYTES;
     key = rhoprime + DIL_CRHBYTES;
+    /* rho is the public key's first field (FIPS 204 Algorithm 22, pkEncode),
+     * and ExpandA rejection-samples A from it by specification.  rho' and K
+     * stay secret. */
+    AMA_CT_DECLASSIFY(rho, DIL_SEEDBYTES);
 
     /* Sample secret vectors s1 (nonces 0..l-1) and s2 (nonces l..l+k-1) in
      * contiguous batched passes over the shared rhoprime seed. */
@@ -1873,7 +2288,7 @@ static ama_error_t dil_keygen_internal(const dil_params *P,
 
     /* Compute t = A*s1 + s2, expanding A one row at a time — A is used exactly
      * once here, so holding all 56 polynomials only ever cost 57 KB of frame. */
-    s1hat = s1;
+    memcpy(&s1hat, &s1, sizeof(s1hat));
     dil_polyvecl_ntt(&s1hat, P->l);
     dil_matrix_pointwise_rowwise(&t, rho, &s1hat, P);
     /* Reduce BEFORE the inverse NTT, not only after it.
@@ -1946,7 +2361,7 @@ static ama_error_t dil_keygen_internal(const dil_params *P,
     }
 
     /* Compute tr = H(pk) */
-    ama_shake256(public_key, P->pk_bytes, tr, DIL_TRBYTES);
+    ama_shake256_inner(public_key, P->pk_bytes, tr, DIL_TRBYTES);
 
     /* Pack secret key: rho || key || tr || s1 || s2 || t0 */
     memcpy(secret_key, rho, DIL_SEEDBYTES);
@@ -2133,9 +2548,7 @@ static ama_error_t dil_pubkey_from_sk(const dil_params *P,
         dil_poly_reduce(&acc);
         dil_poly_caddq(&acc);
 
-        for (j = 0; j < DIL_N; ++j) {
-            t1_i.coeffs[j] = dil_power2round(&t0_i.coeffs[j], acc.coeffs[j]);
-        }
+        dil_poly_power2round(&t1_i, &t0_i, &acc);
         dil_polyt1_pack(pk + DIL_SEEDBYTES + i * DIL_POLYT1_PACKEDBYTES, &t1_i);
 
         /* The stored t0 for this row, compared in place rather than collected. */
@@ -2145,17 +2558,36 @@ static ama_error_t dil_pubkey_from_sk(const dil_params *P,
         }
     }
 
-    ama_shake256(pk, P->pk_bytes, tr, DIL_TRBYTES);
+    ama_shake256_inner(pk, P->pk_bytes, tr, DIL_TRBYTES);
 
     /* Precedence matches the pre-row-wise implementation: an out-of-range
      * coefficient is a malformed key (INVALID_PARAM), and only a well-formed
-     * key can go on to disagree with itself (VERIFY_FAILED). */
-    if (sk_bad) {
-        rc = AMA_ERROR_INVALID_PARAM;
-    } else if (diff != 0 || ama_consttime_memcmp(tr, tr_stored, DIL_TRBYTES) != 0) {
-        rc = AMA_ERROR_VERIFY_FAILED;
-    } else if (public_key) {
-        memcpy(public_key, pk, P->pk_bytes);
+     * key can go on to disagree with itself (VERIFY_FAILED).
+     *
+     * The three predicates are functions of the secret vectors -- `sk_bad` of
+     * s1 and s2, `diff` of t0, and `tr` of the recomputed t1 -- so they are
+     * folded into ONE verdict without a branch and only that verdict is
+     * declassified.  It carries exactly what the return code below
+     * publishes and nothing more.  The earlier
+     * `if (sk_bad) ... else if (diff != 0 || memcmp(tr, ...) != 0)` chain
+     * branched on each predicate separately, so its timing also told a t0
+     * mismatch from a tr mismatch, which both return VERIFY_FAILED, and it
+     * left the whole function out of reach of the secret-taint gate. */
+    {
+        const uint32_t sb = (uint32_t)sk_bad;
+        const uint32_t d = (uint32_t)diff;
+        const uint32_t inval = ((sb | (~sb + 1u)) >> 31) & 1u;
+        const uint32_t t0_ne = ((d | (~d + 1u)) >> 31) & 1u;
+        const uint32_t tr_ne = (uint32_t)ama_consttime_memcmp(tr, tr_stored, DIL_TRBYTES);
+        uint32_t verdict = inval | (((t0_ne | tr_ne) & (inval ^ 1u)) << 1);
+        AMA_CT_DECLASSIFY(&verdict, sizeof(verdict));
+        if (verdict & 1u) {
+            rc = AMA_ERROR_INVALID_PARAM;
+        } else if (verdict & 2u) {
+            rc = AMA_ERROR_VERIFY_FAILED;
+        } else if (public_key) {
+            memcpy(public_key, pk, P->pk_bytes);
+        }
     }
 
     ama_secure_memzero(&s1hat, sizeof(s1hat));
@@ -2193,19 +2625,19 @@ static ama_error_t dil_hash_mu(const uint8_t *tr,
 
     rc = ama_shake256_inc_init(&ctx);
     if (rc == AMA_SUCCESS) {
-        rc = ama_shake256_inc_absorb(&ctx, tr, DIL_TRBYTES);
+        rc = ama_shake256_inc_absorb_inner(&ctx, tr, DIL_TRBYTES);
     }
     if (rc == AMA_SUCCESS && prefix_len) {
-        rc = ama_shake256_inc_absorb(&ctx, prefix, prefix_len);
+        rc = ama_shake256_inc_absorb_inner(&ctx, prefix, prefix_len);
     }
     if (rc == AMA_SUCCESS && message_len) {
-        rc = ama_shake256_inc_absorb(&ctx, message, message_len);
+        rc = ama_shake256_inc_absorb_inner(&ctx, message, message_len);
     }
     if (rc == AMA_SUCCESS) {
-        rc = ama_shake256_inc_finalize(&ctx);
+        rc = ama_shake256_inc_finalize_inner(&ctx);
     }
     if (rc == AMA_SUCCESS) {
-        rc = ama_shake256_inc_squeeze(&ctx, mu, DIL_CRHBYTES);
+        rc = ama_shake256_inc_squeeze_inner(&ctx, mu, DIL_CRHBYTES);
     }
     /* The absorbed state is a function of the message and of tr; neither is a
      * long-term secret, but the state is scrubbed on every path regardless
@@ -2277,6 +2709,7 @@ static ama_error_t dil_build_ctx_prefix(const uint8_t *ctx, size_t ctx_len,
         ama_secure_memzero(mu, sizeof(mu));                                    \
         ama_secure_memzero(rhoprime, sizeof(rhoprime));                        \
         ama_secure_memzero(hashbuf, sizeof(hashbuf));                          \
+        ama_secure_memzero(hbits, sizeof(hbits));                              \
     } while (0)
 
 /* @param rnd  FIPS 204 Algorithm 7 line 3's `rnd`: NULL selects the
@@ -2302,6 +2735,7 @@ static ama_error_t dil_sign_internal(const dil_params *P,
     dil_polyveck s2, t0, w1, w0, ct0, cs2;
     dil_poly cp;
     uint8_t hint[DIL_OMEGA_MAX + DIL_K_MAX];
+    uint8_t hbits[DIL_K_MAX][DIL_N];
     size_t eta_off, t0_off;
     unsigned int n, i;
     uint16_t nonce = 0;
@@ -2342,6 +2776,9 @@ static ama_error_t dil_sign_internal(const dil_params *P,
             sk_bad |= dil_polyeta_unpack(&s2.vec[i],
                 secret_key + eta_off + (P->l + i) * P->polyeta_packedbytes, P);
         }
+        /* Whether the encoding is in range is the verdict returned to the
+         * caller (AMA_ERROR_INVALID_PARAM); the coefficients stay secret. */
+        AMA_CT_DECLASSIFY(&sk_bad, sizeof(sk_bad));
         if (sk_bad) {
             ama_secure_memzero(&s1, sizeof(s1));
             ama_secure_memzero(&s2, sizeof(s2));
@@ -2408,7 +2845,7 @@ static ama_error_t dil_sign_internal(const dil_params *P,
         memset(hashbuf + DIL_SEEDBYTES, 0, DIL_RNDBYTES);  /* rnd = 0^256 (deterministic) */  // PUBLIC-DATA: rnd portion — FIPS 204 deterministic-signer fills rnd field with zeros (public spec'd constant)
     }
     memcpy(hashbuf + DIL_SEEDBYTES + DIL_RNDBYTES, mu, DIL_CRHBYTES);
-    ama_shake256(hashbuf, DIL_SEEDBYTES + DIL_RNDBYTES + DIL_CRHBYTES,
+    ama_shake256_inner(hashbuf, DIL_SEEDBYTES + DIL_RNDBYTES + DIL_CRHBYTES,
                  rhoprime, DIL_CRHBYTES);
 
     /* Rejection sampling loop
@@ -2435,7 +2872,7 @@ static ama_error_t dil_sign_internal(const dil_params *P,
 
         /* Compute w = A*NTT(y).  yhat is hoisted (see above) so its
          * stack slot persists past the loop for scrub. */
-        yhat = y;
+        memcpy(&yhat, &y, sizeof(yhat));
         dil_polyvecl_ntt(&yhat, P->l);
         dil_polyvec_matrix_pointwise(&w1, mat, &yhat, P);
         /* Same l-fold accumulator, same precondition — see the bound note in
@@ -2451,10 +2888,12 @@ static ama_error_t dil_sign_internal(const dil_params *P,
 
         /* Pack w1 and compute challenge hash */
         {
-            uint8_t w1_packed[DIL_K_MAX * DIL_POLYW1_PACKEDBYTES_MAX] = {0};
+            uint8_t w1_packed[DIL_K_MAX * DIL_POLYW1_PACKEDBYTES_MAX];
             uint8_t challenge_seed[DIL_CRHBYTES +
                                    DIL_K_MAX * DIL_POLYW1_PACKEDBYTES_MAX];
             const size_t w1_len = (size_t)P->k * P->polyw1_packedbytes;
+
+            memset(w1_packed, 0, sizeof(w1_packed));  // PUBLIC-DATA: w1_packed (pre-use init; w1 = HighBits(A*y) is what a verifier recomputes from the signature, FIPS 204 Algorithm 8)
 
             for (i = 0; i < P->k; ++i) {
                 dil_polyw1_pack(w1_packed + i * P->polyw1_packedbytes, &w1.vec[i], P);
@@ -2462,9 +2901,14 @@ static ama_error_t dil_sign_internal(const dil_params *P,
 
             memcpy(challenge_seed, mu, DIL_CRHBYTES);
             memcpy(challenge_seed + DIL_CRHBYTES, w1_packed, w1_len);
-            ama_shake256(challenge_seed, DIL_CRHBYTES + w1_len,
+            ama_shake256_inner(challenge_seed, DIL_CRHBYTES + w1_len,
                         signature, P->ctildebytes);
         }
+        /* c~ is the signature's first field, and SampleInBall below branches
+         * on SHAKE256(c~) by specification (FIPS 204 Algorithm 29).  The
+         * attempt-level timing this exposes is the leakage FIPS 204 sec. 3.6.1
+         * note 3 attributes to the message and not to the private key. */
+        AMA_CT_DECLASSIFY(signature, P->ctildebytes);
 
         /* Compute challenge polynomial c from c_tilde */
         dil_poly_challenge(&cp, signature, P);
@@ -2479,7 +2923,7 @@ static ama_error_t dil_sign_internal(const dil_params *P,
         }
 
         /* Check ||z||_inf < gamma1 - beta */
-        if (dil_polyvecl_chknorm(&z, P->gamma1 - P->beta, P->l))
+        if (dil_reject_public(dil_polyvecl_chknorm(&z, P->gamma1 - P->beta, P->l)))
             continue;
 
         /* Compute w0 - c*s2 */
@@ -2491,7 +2935,7 @@ static ama_error_t dil_sign_internal(const dil_params *P,
         dil_polyveck_reduce(&w0, P->k);
 
         /* Check ||w0 - cs2||_inf < gamma2 - beta */
-        if (dil_polyveck_chknorm(&w0, P->gamma2 - P->beta, P->k))
+        if (dil_reject_public(dil_polyveck_chknorm(&w0, P->gamma2 - P->beta, P->k)))
             continue;
 
         /* Compute c*t0 */
@@ -2502,22 +2946,28 @@ static ama_error_t dil_sign_internal(const dil_params *P,
         }
 
         /* Check ||ct0||_inf < gamma2 */
-        if (dil_polyveck_chknorm(&ct0, P->gamma2, P->k))
+        if (dil_reject_public(dil_polyveck_chknorm(&ct0, P->gamma2, P->k)))
             continue;
 
         /* Compute hints: make_hint(w0-cs2+ct0, w1) per FIPS 204 */
-        memset(hint, 0, sizeof(hint));  // PUBLIC-DATA: hint — ML-DSA hint buffer (public part of signature), pre-use init
         dil_polyveck_add(&w0, &w0, &ct0, P->k);
-        n = dil_polyveck_make_hint(hint, &w0, &w1, P);
-        if (n > P->omega)
+        n = dil_polyveck_hint_bits(hbits, &w0, &w1, P);
+        if (dil_reject_public(n > P->omega))
             continue;
+
+        /* Accepted: these bits are the signature's hint field. */
+        AMA_CT_DECLASSIFY(hbits, sizeof(hbits));
+        dil_polyveck_pack_hint(hint, hbits, P);
 
         /* All checks passed */
         reject = 0;
     }
 
     /* Pack signature: c_tilde || z (l * polyz_packed) || hints (omega + k) */
-    /* c_tilde already written at signature[0..47] */
+    /* c_tilde already written at signature[0..47].  The accepted z is the
+     * signature's second field (FIPS 204 Algorithm 26, sigEncode); only a
+     * REJECTED z is secret, and the loop above never packs one. */
+    AMA_CT_DECLASSIFY(&z, sizeof(z));
     for (i = 0; i < P->l; ++i) {
         dil_polyz_pack(signature + P->ctildebytes + i * P->polyz_packedbytes,
                        &z.vec[i], P);
@@ -2562,13 +3012,17 @@ static ama_error_t dil_verify_internal(const dil_params *P,
     uint8_t c_tilde2[DIL_CTILDEBYTES_MAX];
     dil_polyvecl z;
     /* h_vec is filled element-by-element in the loop below before it is
-     * read; zero-initialised so cppcheck 2.17 can see that, since it
-     * cannot follow the P->k bound. */
-    dil_polyveck t1, w1prime, h_vec = {0};
+     * read; zeroed first so cppcheck 2.17 can see that, since it cannot
+     * follow the P->k bound.  An explicit memset, not `= {0}`: clang lowers
+     * an aggregate initialiser this size to a call into glibc's memset
+     * (see src/c/internal/ama_string_ops.h). */
+    dil_polyveck t1, w1prime, h_vec;
     dil_poly cp;
     uint8_t hint[DIL_OMEGA_MAX + DIL_K_MAX];
     uint8_t tr[DIL_TRBYTES];
     unsigned int i;
+
+    memset(&h_vec, 0, sizeof(h_vec));  // PUBLIC-DATA: h_vec (pre-use init on the verification path; the hint is decoded from the public signature)
 
     if (!P || !message || !signature || !public_key) {
         return AMA_ERROR_INVALID_PARAM;
@@ -2668,7 +3122,7 @@ static ama_error_t dil_verify_internal(const dil_params *P,
     }
 
     /* Compute tr = H(pk) */
-    ama_shake256(public_key, P->pk_bytes, tr, DIL_TRBYTES);
+    ama_shake256_inner(public_key, P->pk_bytes, tr, DIL_TRBYTES);
 
     /* mu = H(tr || prefix || M) — streamed, no allocation. */
     {
@@ -2691,7 +3145,8 @@ static ama_error_t dil_verify_internal(const dil_params *P,
      * thread stack.  Holding the whole 56-polynomial matrix put the frame at
      * ~101 KB, on the wrong side of musl's 128 KB default once anything else
      * was below it. */
-    dil_polyvecl zhat = z;
+    dil_polyvecl zhat;
+    memcpy(&zhat, &z, sizeof(zhat));
     dil_polyvecl_ntt(&zhat, P->l);
     dil_matrix_pointwise_rowwise(&w1prime, rho, &zhat, P);
 
@@ -2738,7 +3193,7 @@ static ama_error_t dil_verify_internal(const dil_params *P,
                                 i * P->polyw1_packedbytes,
                             &w1prime.vec[i], P);
         }
-        ama_shake256(challenge_input, challenge_len, c_tilde2, P->ctildebytes);
+        ama_shake256_inner(challenge_input, challenge_len, c_tilde2, P->ctildebytes);
         ama_secure_memzero(challenge_input, sizeof(challenge_input));
     }
 
@@ -2788,14 +3243,36 @@ AMA_API const char *ama_ml_dsa_param_set_name(ama_ml_dsa_param_set_t ps) {
     return P ? P->name : NULL;
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_keypair_body(ama_ml_dsa_param_set_t ps, uint8_t *public_key, uint8_t *secret_key);
+
 AMA_API ama_error_t ama_ml_dsa_keypair(ama_ml_dsa_param_set_t ps,
+                                       uint8_t *public_key, uint8_t *secret_key) {
+    ama_error_t rc = ama_ml_dsa_keypair_body(ps, public_key, secret_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_KEYGEN_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_keypair(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_keypair_body(ama_ml_dsa_param_set_t ps,
                                        uint8_t *public_key, uint8_t *secret_key) {
     const dil_params *P = dil_params_for(ps);
     if (!P) return AMA_ERROR_INVALID_PARAM;
     return dil_keygen_internal(P, NULL, public_key, secret_key);
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_keypair_from_seed_body(ama_ml_dsa_param_set_t ps, const uint8_t xi[32], uint8_t *public_key, uint8_t *secret_key);
+
 AMA_API ama_error_t ama_ml_dsa_keypair_from_seed(ama_ml_dsa_param_set_t ps,
+                                                 const uint8_t xi[32],
+                                                 uint8_t *public_key,
+                                                 uint8_t *secret_key) {
+    ama_error_t rc = ama_ml_dsa_keypair_from_seed_body(ps, xi, public_key, secret_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_KEYGEN_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_keypair_from_seed(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_keypair_from_seed_body(ama_ml_dsa_param_set_t ps,
                                                  const uint8_t xi[32],
                                                  uint8_t *public_key,
                                                  uint8_t *secret_key) {
@@ -2804,7 +3281,18 @@ AMA_API ama_error_t ama_ml_dsa_keypair_from_seed(ama_ml_dsa_param_set_t ps,
     return dil_keygen_internal(P, xi, public_key, secret_key);
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_pubkey_from_privkey_body(ama_ml_dsa_param_set_t ps, const uint8_t *secret_key, uint8_t *public_key);
+
 AMA_API ama_error_t ama_ml_dsa_pubkey_from_privkey(ama_ml_dsa_param_set_t ps,
+                                                   const uint8_t *secret_key,
+                                                   uint8_t *public_key) {
+    ama_error_t rc = ama_ml_dsa_pubkey_from_privkey_body(ps, secret_key, public_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_CHECK_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_pubkey_from_privkey(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_pubkey_from_privkey_body(ama_ml_dsa_param_set_t ps,
                                                    const uint8_t *secret_key,
                                                    uint8_t *public_key) {
     const dil_params *P = dil_params_for(ps);
@@ -2812,7 +3300,17 @@ AMA_API ama_error_t ama_ml_dsa_pubkey_from_privkey(ama_ml_dsa_param_set_t ps,
     return dil_pubkey_from_sk(P, secret_key, public_key);
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_privkey_check_body(ama_ml_dsa_param_set_t ps, const uint8_t *secret_key);
+
 AMA_API ama_error_t ama_ml_dsa_privkey_check(ama_ml_dsa_param_set_t ps,
+                                             const uint8_t *secret_key) {
+    ama_error_t rc = ama_ml_dsa_privkey_check_body(ps, secret_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_CHECK_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_privkey_check(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_privkey_check_body(ama_ml_dsa_param_set_t ps,
                                              const uint8_t *secret_key) {
     const dil_params *P = dil_params_for(ps);
     if (!P || !secret_key) return AMA_ERROR_INVALID_PARAM;
@@ -2869,7 +3367,20 @@ static ama_error_t dil_sign_ctx_variant(ama_ml_dsa_param_set_t ps,
     return rc;
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_sign_ctx_body(ama_ml_dsa_param_set_t ps, uint8_t *signature, size_t *signature_len, const uint8_t *message, size_t message_len, const uint8_t *ctx, size_t ctx_len, const uint8_t *secret_key);
+
 AMA_API ama_error_t ama_ml_dsa_sign_ctx(ama_ml_dsa_param_set_t ps,
+                                        uint8_t *signature, size_t *signature_len,
+                                        const uint8_t *message, size_t message_len,
+                                        const uint8_t *ctx, size_t ctx_len,
+                                        const uint8_t *secret_key) {
+    ama_error_t rc = ama_ml_dsa_sign_ctx_body(ps, signature, signature_len, message, message_len, ctx, ctx_len, secret_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_SIGN_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_sign_ctx(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_sign_ctx_body(ama_ml_dsa_param_set_t ps,
                                         uint8_t *signature, size_t *signature_len,
                                         const uint8_t *message, size_t message_len,
                                         const uint8_t *ctx, size_t ctx_len,
@@ -2878,7 +3389,20 @@ AMA_API ama_error_t ama_ml_dsa_sign_ctx(ama_ml_dsa_param_set_t ps,
                                 ctx, ctx_len, NULL, secret_key);
 }
 
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_sign_hedged_body(ama_ml_dsa_param_set_t ps, uint8_t *signature, size_t *signature_len, const uint8_t *message, size_t message_len, const uint8_t *ctx, size_t ctx_len, const uint8_t *secret_key);
+
 AMA_API ama_error_t ama_ml_dsa_sign_hedged(ama_ml_dsa_param_set_t ps,
+                                           uint8_t *signature, size_t *signature_len,
+                                           const uint8_t *message, size_t message_len,
+                                           const uint8_t *ctx, size_t ctx_len,
+                                           const uint8_t *secret_key) {
+    ama_error_t rc = ama_ml_dsa_sign_hedged_body(ps, signature, signature_len, message, message_len, ctx, ctx_len, secret_key);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_ML_DSA_SIGN_BYTES);
+    return rc;
+}
+
+/* ama_ml_dsa_sign_hedged(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_ml_dsa_sign_hedged_body(ama_ml_dsa_param_set_t ps,
                                            uint8_t *signature, size_t *signature_len,
                                            const uint8_t *message, size_t message_len,
                                            const uint8_t *ctx, size_t ctx_len,

@@ -889,6 +889,16 @@ _NATIVE_ENTRY_RE = re.compile(
 )
 _CYTHON_ENTRY_RE = re.compile(rf"{_FIGURE}{_GAP}Cython{_GAP}(?:binding{_GAP})?entry{_GAP}points")
 
+#: "the 54 declassification points and 84 optimizer barriers" -- the two
+#: totals `tools/check_ct_markers.py` pins per file.  The same shape as the
+#: entry-point figures above, one document over: CONSTANT_TIME_VERIFICATION.md
+#: names that tool and published 85 barriers while the tool counted 87, through
+#: two changes that each moved the pin and neither the sentence.
+_CT_MARKERS_RE = re.compile(
+    rf"{_FIGURE}{_GAP}declassification{_GAP}points{_GAP}and{_GAP}{_FIGURE}{_GAP}"
+    rf"optimi[sz]er{_GAP}barriers"
+)
+
 #: "59 C test suites (62 translation units)" and the bare "59 C test suites".
 _C_SUITE_PAREN_RE = re.compile(
     rf"{_FIGURE}{_GAP}C{_GAP}test{_GAP}suites{_GAP}\({_FIGURE}{_GAP}translation{_GAP}units\)"
@@ -956,6 +966,19 @@ def count_error_state_entry_points() -> tuple[int, int]:
     from tools import check_error_state_gating as gating
 
     return gating.entry_point_counts()
+
+
+def count_ct_markers() -> tuple[int, int]:
+    """(declassification points, optimizer barriers), from the gate that pins them."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from tools import check_ct_markers as markers
+
+    return (
+        sum(len(sites) for sites in markers.DECLASSIFY_SITES.values()),
+        sum(markers.BARRIER_SITES.values()),
+    )
 
 
 def measure_c_suite_counts(repo: Path) -> tuple[int, int]:
@@ -1449,6 +1472,28 @@ def check_breaking_change_counts(repo: Path) -> list[str]:
     return problems
 
 
+def check_ct_marker_counts(repo: Path) -> list[str]:
+    """Every "N declassification points and M optimizer barriers" names the pins."""
+    try:
+        points, barriers = count_ct_markers()
+    except Exception as exc:  # gate absent or renamed -- fail loud, never skip
+        return [f"cannot resolve the authoritative constant-time marker counts: {exc}"]
+    problems: list[str] = []
+    for rel, live in _live_documents(repo):
+        for claimed_points, claimed_barriers in _CT_MARKERS_RE.findall(live):
+            if int(claimed_points.replace(",", "")) != points:
+                problems.append(
+                    f"{rel}: says {claimed_points} declassification points; "
+                    f"tools/check_ct_markers.py pins {points}"
+                )
+            if int(claimed_barriers.replace(",", "")) != barriers:
+                problems.append(
+                    f"{rel}: says {claimed_barriers} optimizer barriers; "
+                    f"tools/check_ct_markers.py pins {barriers}"
+                )
+    return problems
+
+
 def count_claim_families(repo: Path = REPO) -> dict[str, int]:
     """How many documented-count claims each family's pattern matches.
 
@@ -1471,6 +1516,7 @@ def count_claim_families(repo: Path = REPO) -> dict[str, int]:
         counts["metrics_funcs"] += len(_METRICS_FUNCS_RE.findall(text))
         counts["native_entry"] += len(_NATIVE_ENTRY_RE.findall(text))
         counts["cython_entry"] += len(_CYTHON_ENTRY_RE.findall(text))
+        counts["ct_markers"] += len(_CT_MARKERS_RE.findall(text))
         counts["c_suite_bare"] += len(_C_SUITE_BARE_RE.findall(text))
         live_lines = [line for line in text.splitlines() if not _HISTORY_ROW_RE.match(line)]
         counts["fuzz"] += len(_fuzz_count_claims(text))
@@ -1519,6 +1565,7 @@ def audit(repo: Path = REPO) -> tuple[list[str], dict[str, int]]:
         problems += check_fuzz_target_counts(repo, fuzz_authoritative)
     problems += check_breaking_change_counts(repo)
     problems += check_entry_point_counts(repo)
+    problems += check_ct_marker_counts(repo)
     problems += check_c_suite_counts(repo)
     problems += check_source_inventory_counts(repo)
     return problems, family_counts
@@ -1552,6 +1599,7 @@ CLAIM_FAMILY_FLOORS: dict[str, int] = {
     "metrics_funcs": 1,
     "native_entry": 1,
     "cython_entry": 1,
+    "ct_markers": 1,
     "c_suite_bare": 3,
     # 13, not 14: the fourteenth match was "ML-DSA-65 ... harnesses" in
     # ARCHITECTURE.md, an algorithm name the pattern misread as a count (see

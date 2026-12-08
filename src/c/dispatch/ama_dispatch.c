@@ -69,6 +69,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "../internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
 #include "ama_dispatch.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -137,26 +138,11 @@ extern void ama_dilithium_invntt_generic_ref(int32_t poly[256], const int32_t ze
 /* ============================================================================
  * Platform once-primitive (mirrors ama_cpuid.c — INVARIANT-15 compliant)
  * ============================================================================ */
-#if defined(_WIN32)
-    #define WIN32_LEAN_AND_MEAN
-    #include <windows.h>
-    #define AMA_ONCE_FLAG          INIT_ONCE
-    #define AMA_ONCE_FLAG_INIT     INIT_ONCE_STATIC_INIT
-    typedef void (*ama_dispatch_once_fn)(void);
-    static BOOL CALLBACK ama_dispatch_once_trampoline(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-        (void)once; (void)ctx;
-        ((ama_dispatch_once_fn)param)();
-        return TRUE;
-    }
-    #define AMA_DISPATCH_CALL_ONCE(flag, fn) \
-        InitOnceExecuteOnce(&(flag), ama_dispatch_once_trampoline, (PVOID)(fn), NULL)
-#else
-    #include <pthread.h>
-    #define AMA_ONCE_FLAG          pthread_once_t
-    #define AMA_ONCE_FLAG_INIT     PTHREAD_ONCE_INIT
-    #define AMA_DISPATCH_CALL_ONCE(flag, fn) \
-        pthread_once(&(flag), (fn))
-#endif /* _WIN32 */
+/* The shared primitive.  This file carried a copy of it (and of the Windows
+ * trampoline's conversion of a function pointer to PVOID and back, which
+ * ISO C does not define) until 2026-12-05. */
+#include "../internal/ama_once.h"
+#define AMA_DISPATCH_CALL_ONCE(flag, fn) AMA_CALL_ONCE(flag, fn)
 
 /* ============================================================================
  * Static dispatch state
@@ -693,6 +679,49 @@ static int dispatch_only_slot_is_known(const char *slot) {
     return 0;
 }
 
+#ifdef AMA_HAVE_NEON_IMPL
+/* The NEON tier of ML-KEM and of ML-DSA, each wired in one place: the
+ * default selection and the `kyber-ntt-neon` / `dilithium-ntt-neon` pins
+ * call these, so a pin runs the published vectors through exactly the
+ * kernels the default installs.
+ *
+ * The transforms came first and gave the pins their names.  The
+ * whole-polynomial loops, the base multiplication and the samplers joined
+ * them on 2026-12-05.  Until -mgeneral-regs-only (CMakeLists.txt) the
+ * compiler made NEON of those loops where the slot was NULL, and this file
+ * said so at each of them; with the option nothing did, and ML-KEM ran
+ * 15-17% more instructions on AArch64 and ML-DSA signing 8.6%
+ * (src/c/neon/ama_kyber_neon.c and ama_dilithium_neon.c have the
+ * measurements).  The Phase-3 auto-tune times the two transforms only and
+ * can revert those two slots; the loops stay wired, because what they
+ * replace on this architecture is scalar code that cannot be vectorised. */
+static void dispatch_wire_kyber_neon(void) {
+    dispatch_table.kyber_ntt            = ama_kyber_ntt_neon;
+    dispatch_table.kyber_invntt         = ama_kyber_invntt_neon;
+    dispatch_table.kyber_pointwise      = ama_kyber_poly_pointwise_neon;
+    dispatch_table.kyber_cbd2           = ama_kyber_cbd2_neon;
+    dispatch_table.kyber_poly_add       = ama_kyber_poly_add_neon;
+    dispatch_table.kyber_poly_sub       = ama_kyber_poly_sub_neon;
+    dispatch_table.kyber_poly_reduce    = ama_kyber_poly_reduce_neon;
+    dispatch_table.kyber_poly_tomont    = ama_kyber_poly_tomont_neon;
+    dispatch_table.kyber_poly_normalize = ama_kyber_poly_normalize_neon;
+}
+
+static void dispatch_wire_dilithium_neon(void) {
+    dispatch_table.dilithium_ntt              = ama_dilithium_ntt_neon;
+    dispatch_table.dilithium_invntt           = ama_dilithium_invntt_neon;
+    dispatch_table.dilithium_pointwise        = ama_dilithium_poly_pointwise_neon;
+    dispatch_table.dilithium_poly_add         = ama_dilithium_poly_add_neon;
+    dispatch_table.dilithium_poly_sub         = ama_dilithium_poly_sub_neon;
+    dispatch_table.dilithium_poly_reduce      = ama_dilithium_poly_reduce_neon;
+    dispatch_table.dilithium_poly_caddq       = ama_dilithium_poly_caddq_neon;
+    dispatch_table.dilithium_poly_chknorm     = ama_dilithium_poly_chknorm_neon;
+    dispatch_table.dilithium_poly_power2round = ama_dilithium_poly_power2round_neon;
+    dispatch_table.dilithium_poly_decompose   = ama_dilithium_poly_decompose_neon;
+    dispatch_table.dilithium_poly_use_hint    = ama_dilithium_poly_use_hint_neon;
+}
+#endif /* AMA_HAVE_NEON_IMPL */
+
 static apply_dispatch_only_result_t apply_dispatch_only(
         const char *slot, const char **resolved_label_out) {
     /* Save the wired state so we can selectively restore the
@@ -756,7 +785,8 @@ static apply_dispatch_only_result_t apply_dispatch_only(
         if (ama_has_avx2()) {
             dispatch_table.kyber_ntt       = ama_kyber_ntt_avx2;
             dispatch_table.kyber_invntt    = ama_kyber_invntt_avx2;
-            /* kyber_pointwise stays NULL: see the default wiring below. */
+            /* kyber_pointwise stays NULL, as in the default AVX2 wiring
+             * below: no x86-64 kernel exists for it. */
             dispatch_table.kyber_cbd2      = ama_kyber_cbd2_avx2;
             *resolved_label_out = "kyber-ntt-avx2";
             return AMA_DISPATCH_ONLY_HONORED;
@@ -947,9 +977,7 @@ static apply_dispatch_only_result_t apply_dispatch_only(
      * one rather than a mixture no dispatch path produces. */
     if (strcmp(slot, "kyber-ntt-neon") == 0) {
         if (ama_has_arm_neon()) {
-            dispatch_table.kyber_ntt       = ama_kyber_ntt_neon;
-            dispatch_table.kyber_invntt    = ama_kyber_invntt_neon;
-            /* kyber_pointwise stays NULL: see the default wiring below. */
+            dispatch_wire_kyber_neon();
             *resolved_label_out = "kyber-ntt-neon";
             return AMA_DISPATCH_ONLY_HONORED;
         }
@@ -957,9 +985,7 @@ static apply_dispatch_only_result_t apply_dispatch_only(
     }
     if (strcmp(slot, "dilithium-ntt-neon") == 0) {
         if (ama_has_arm_neon()) {
-            dispatch_table.dilithium_ntt       = ama_dilithium_ntt_neon;
-            dispatch_table.dilithium_invntt    = ama_dilithium_invntt_neon;
-            dispatch_table.dilithium_pointwise = ama_dilithium_poly_pointwise_neon;
+            dispatch_wire_dilithium_neon();
             *resolved_label_out = "dilithium-ntt-neon";
             return AMA_DISPATCH_ONLY_HONORED;
         }
@@ -986,7 +1012,11 @@ static apply_dispatch_only_result_t apply_dispatch_only(
         if (dispatch_info.kyber >= AMA_IMPL_SVE2) {
             dispatch_table.kyber_ntt         = ama_kyber_ntt_sve2;
             dispatch_table.kyber_invntt      = ama_kyber_invntt_sve2;
-            /* kyber_pointwise stays NULL: see the default wiring below. */
+            /* kyber_pointwise stays NULL under this pin: there is no
+             * SVE2 basemul kernel, and a pin leaves every slot it does
+             * not name on the generic path.  (The default wiring keeps
+             * the NEON kernel there; "kyber-ntt-neon" is the pin that
+             * runs it.) */
             dispatch_table.kyber_poly_add    = ama_kyber_poly_add_sve2;
             dispatch_table.kyber_poly_sub    = ama_kyber_poly_sub_sve2;
             dispatch_table.kyber_poly_reduce = ama_kyber_poly_reduce_sve2;
@@ -1073,7 +1103,10 @@ typedef struct {
      * carries the second verdict: did the fallback tier ALSO regress against
      * the scalar baseline?  On a NEON-only host there is no intermediate tier
      * and it is never measured (the ns fields stay at the -1 "not measured"
-     * sentinel this struct uses everywhere). */
+     * sentinel this struct uses everywhere).  Since 2026-12-05 the NEON
+     * kernel is no default at all, so `pre_sve2_keccak` is the scalar
+     * baseline on every build and this verdict is measured on none; it is
+     * reached through the testing hooks only. */
     int     keccak_fallback_regressed;
     int     keccak_x4_regressed;
     int     kyber_ntt_regressed;
@@ -1089,6 +1122,7 @@ typedef struct {
     int64_t dilithium_invntt_simd_ns, dilithium_invntt_generic_ns;
 } dispatch_autotune_verdicts_t;
 
+#if !defined(_WIN32) /* the auto-tune is the only caller, and is not built on Windows */
 /* 10 % hysteresis band — same threshold as the original keccak
  * auto-tune.  Within-band results keep the SIMD pointer (SIMD has
  * lower peak latency even when averages overlap on noisy hosts);
@@ -1126,7 +1160,6 @@ static int bench_confirms_regression(int64_t simd_first_ns, int64_t generic_firs
         && bench_slot_regressed(simd_second_ns, generic_second_ns);
 }
 
-#if !defined(_WIN32)
 /* The verdict record with nothing measured: every regression flag 0 ("SIMD
  * kept") and every timing -1, this file's "not measured" sentinel (see the
  * comment where dispatch_init_internal() calls this).  One statement of that
@@ -1449,7 +1482,7 @@ static void dispatch_bench_dilithium_ntt(ama_dilithium_ntt_fn generic_fn,
  *
  * Format (text, one key=value per line, leading `#` are comments):
  *
- *     # AMA Cryptography dispatch auto-tune cache v2
+ *     # AMA Cryptography dispatch auto-tune cache v3
  *     fingerprint=<deterministic-string>
  *     keccak_regressed=<0|1>
  *     keccak_fallback_regressed=<0|1>
@@ -1639,14 +1672,27 @@ static void dispatch_cache_fingerprint(char *out, size_t outlen) {
      * invalidates caches written by the previous release — the cache
      * key matches CHANGELOG / include/ama_dispatch.h verbatim. */
     snprintf(out, outlen,
-        /* v2: the verdict record gained `keccak_fallback_regressed`, which
+        /* v3 (2026-12-05): the kernels a verdict was measured on changed and
+         * no level in the key did.  The NEON ML-KEM and ML-DSA transforms
+         * were rewritten, and the single-state NEON Keccak stopped being a
+         * default, so a v2 file holds verdicts about kernels this library
+         * does not run: a transform it once found slower than scalar code
+         * would stay reverted here, where the kernel in its place is six
+         * times shorter.  The header promises that a release which changes
+         * what owns a slot invalidates the file; the version is how a
+         * release that changes the kernel itself keeps that promise.  Every
+         * v2 file misses and is re-measured once.
+         * tests/c/test_dispatch_cache_file.c plants the previous version's
+         * file for the very host it runs on and requires it replaced.
+         *
+         * v2: the verdict record gained `keccak_fallback_regressed`, which
          * decides whether a regressed top tier falls to the intermediate
          * kernel or to the scalar baseline.  A v1 cache file does not carry
          * it, and an absent key parses as 0 = "did not regress" = "install
          * the intermediate tier" — the exact fail-open the field was added to
          * close.  Bumping the version makes every v1 file miss and re-bench
          * instead of replaying a verdict that is silently incomplete. */
-        "v2|%s|sha3=%d|kyber=%d|dilithium=%d|aes_gcm=%d|chacha20=%d|argon2=%d|"
+        "v3|%s|sha3=%d|kyber=%d|dilithium=%d|aes_gcm=%d|chacha20=%d|argon2=%d|"
         "x25519=%d|ed25519=%d|sphincs=%d|"
         "avx2=%d|avx512f=%d|avx512kc=%d|aesni=%d|pclmul=%d|vaes=%d|"
         "kbmi=%d|arm_aes=%d|arm_pmull=%d",
@@ -1827,7 +1873,7 @@ static int dispatch_cache_load_at(int dfd, const char *basename,
     }
 
     if (!fp_matched) return -2;
-    *v = tmp;
+    memcpy(v, &tmp, sizeof(*v));
     return 0;
 }
 
@@ -1932,7 +1978,7 @@ static int dispatch_cache_save_at(int dfd, const char *basename,
         (void)unlinkat(dfd, tmpbase, 0);
         return -1;
     }
-    fprintf(fp, "# AMA Cryptography dispatch auto-tune cache v2\n");
+    fprintf(fp, "# AMA Cryptography dispatch auto-tune cache v3\n");
     fprintf(fp, "# Generated automatically; safe to delete (a future "
                 "process will re-bench).\n");
     fprintf(fp, "fingerprint=%s\n", fingerprint);
@@ -1973,21 +2019,25 @@ static int dispatch_cache_save_at(int dfd, const char *basename,
     return 0;
 }
 #else  /* _WIN32 — no POSIX *at family, no microbench, no cache. */
-static void dispatch_cache_fingerprint(char *out, size_t outlen) {
-    if (out && outlen) out[0] = '\0';
-}
-static int dispatch_cache_load_at(int dfd, const char *basename,
-                                  const char *fingerprint,
-                                  dispatch_autotune_verdicts_t *v) {
-    (void)dfd; (void)basename; (void)fingerprint; (void)v;
+/* Nothing on this side calls the cache: its three entry points had stubs
+ * here that no Windows build referenced (the callers are inside the
+ * `!defined(_WIN32)` region of dispatch_init_internal), each an unused
+ * function to MinGW.  Removed 2026-12-05. */
+#ifdef AMA_TESTING_MODE
+/* dispatch_cache_path_sanitize_for_tests() below is compiled on every target
+ * and calls this.  There is no cache file here, so every path is refused.
+ * Until 2026-11-10 nothing on this side declared it: the call was an
+ * implicit declaration (an error from GCC 14 on), and the test archive
+ * linked only where -flto discarded the caller (MinGW gcc 13.2 with
+ * AMA_ENABLE_LTO=OFF: "undefined reference to `dispatch_cache_path_split'").
+ * Test builds only, so that a production build carries no unused function. */
+static int dispatch_cache_path_split(const char *path,
+                                     char *dir_out, size_t dir_outlen,
+                                     char *base_out, size_t base_outlen) {
+    (void)path; (void)dir_out; (void)dir_outlen; (void)base_out; (void)base_outlen;
     return -1;
 }
-static int dispatch_cache_save_at(int dfd, const char *basename,
-                                  const char *fingerprint,
-                                  const dispatch_autotune_verdicts_t *v) {
-    (void)dfd; (void)basename; (void)fingerprint; (void)v;
-    return -1;
-}
+#endif
 #endif /* !_WIN32 */
 
 /* ============================================================================
@@ -2173,13 +2223,23 @@ static void dispatch_init_internal(void) {
     dispatch_table.kyber_ntt         = NULL;  /* NULL = caller uses inline generic */
     dispatch_table.kyber_invntt      = NULL;
     dispatch_table.kyber_pointwise   = NULL;
-    dispatch_table.kyber_poly_add    = NULL;  /* NULL = caller uses inline scalar; today only the SVE2 init below wires this */
+    dispatch_table.kyber_poly_add    = NULL;  /* NULL = caller uses inline scalar; the NEON and SVE2 init below wire this */
     dispatch_table.kyber_poly_sub    = NULL;
     dispatch_table.kyber_poly_reduce = NULL;
+    dispatch_table.kyber_poly_tomont = NULL;
+    dispatch_table.kyber_poly_normalize = NULL;
     dispatch_table.kyber_cbd2        = NULL;  /* NULL = caller uses inline generic */
     dispatch_table.dilithium_ntt     = NULL;
     dispatch_table.dilithium_invntt  = NULL;
     dispatch_table.dilithium_pointwise = NULL;
+    dispatch_table.dilithium_poly_add  = NULL;  /* NULL = caller uses its inline loop; the NEON init below wires these eight */
+    dispatch_table.dilithium_poly_sub  = NULL;
+    dispatch_table.dilithium_poly_reduce = NULL;
+    dispatch_table.dilithium_poly_caddq  = NULL;
+    dispatch_table.dilithium_poly_chknorm = NULL;
+    dispatch_table.dilithium_poly_power2round = NULL;
+    dispatch_table.dilithium_poly_decompose = NULL;
+    dispatch_table.dilithium_poly_use_hint = NULL;
     dispatch_table.dilithium_rej_uniform = NULL;  /* NULL = caller uses 3-byte scalar loop */
     dispatch_table.aes_gcm_encrypt     = NULL;  /* NULL = caller uses schoolbook GHASH */
     dispatch_table.aes_gcm_decrypt     = NULL;
@@ -2308,20 +2368,25 @@ static void dispatch_init_internal(void) {
     if (dispatch_info.kyber >= AMA_IMPL_AVX2) {
         dispatch_table.kyber_ntt       = ama_kyber_ntt_avx2;
         dispatch_table.kyber_invntt    = ama_kyber_invntt_avx2;
-        /* kyber_pointwise is deliberately NOT wired on any tier, and no tier
-         * ships a kernel for it any more.  The former "AVX2" / NEON / SVE2
-         * basemul kernels were scalar code (no vector instruction in their
-         * object code), the Phase-3 auto-tune never benchmarks the slot, and
-         * under callgrind the AVX2 one retired about 35% more instructions
-         * per call than the inline scalar basemul it displaced — which the
-         * compiler auto-vectorises (SSE2 / NEON) when the slot is NULL.
-         * Wiring it was a regression that the per-kernel gate could not
-         * see.  Left unwired, the three kernels had no caller and no test
-         * (nothing under tests/c/ named them), so they were deleted rather
-         * than shipped dead.  A real vectorised basemul (interleaved
-         * even/odd coefficients, vpmullw/vpmulhw Montgomery products)
-         * belongs here together with an auto-tune slot and an equivalence
-         * test; until one exists the slot stays NULL. */
+        /* kyber_pointwise is deliberately NOT wired on this tier.  The
+         * former "AVX2" / NEON / SVE2 basemul kernels were scalar code (no
+         * vector instruction in their object code), the Phase-3 auto-tune
+         * never benchmarks the slot, and under callgrind the AVX2 one
+         * retired about 35% more instructions per call than the inline
+         * scalar basemul it displaced — which the compiler auto-vectorises
+         * to SSE2 when the slot is NULL.  Wiring it was a regression that
+         * the per-kernel gate could not see.  Left unwired, the three
+         * kernels had no caller and no test, so they were deleted rather
+         * than shipped dead.
+         *
+         * (Corrected per AGENTS.md section 6.6 on 2026-12-05.  This comment
+         * said "(SSE2 / NEON)" and that the slot stays NULL on any tier.
+         * On AArch64 the portable source has been compiled without the SIMD
+         * register file since 2026-11-08, so there the compiler vectorises
+         * nothing and the inline basemul ran three times the instructions;
+         * the NEON tier now has the real one this comment asked for --
+         * interleaved even and odd coefficients, five Montgomery products
+         * a step, an equivalence test -- in dispatch_wire_kyber_neon().) */
         dispatch_table.kyber_cbd2      = ama_kyber_cbd2_avx2;
     }
     if (dispatch_info.dilithium >= AMA_IMPL_AVX2) {
@@ -2370,18 +2435,48 @@ static void dispatch_init_internal(void) {
 #endif
 
 #ifdef AMA_HAVE_NEON_IMPL
-    if (dispatch_info.sha3 >= AMA_IMPL_NEON) {
-        dispatch_table.keccak_f1600 = ama_keccak_f1600_neon;
-    }
+    /* keccak_f1600 deliberately STAYS on the scalar baseline on AArch64,
+     * as it does on x86-64 (see the AVX2 block above).
+     *
+     * Until 2026-12-05 this block installed ama_keccak_f1600_neon and left
+     * it to the Phase-3 auto-tune to take it out again.  The auto-tune did,
+     * on every AArch64 host CI has a reading from -- its own verdict lines,
+     * best of five runs of 2000 permutations, NEON against the portable
+     * permutation:
+     *
+     *   Neoverse-N2  1,167,685 ns vs 488,757 ns  2.39x  (job 128658559911)
+     *   Neoverse-V3  1,015,117 ns vs 317,006 ns  3.20x  (job 145495866875)
+     *   Neoverse-V3  1,011,488 ns vs 326,467 ns  3.10x  (job 145792650611)
+     *
+     * -- and the instruction counts agree: SHA3-256 of 1024 octets retires
+     * 66,562 instructions through the NEON kernel and 29,924 through the
+     * portable one (gcc 13.3, counted under qemu-aarch64 -cpu neoverse-n1).
+     * The kernel does theta's column parity two lanes at a time and
+     * everything else in general registers, so each round moves five
+     * parities out of the SIMD file and five differences back in; a
+     * permutation that never leaves the general registers does less work.
+     *
+     * So the default was the slower kernel, and what a process ran depended
+     * on a timing measurement taken at its first call:
+     *   - with AMA_DISPATCH_NO_AUTOTUNE=1, the documented way to avoid the
+     *     start-up cost, every SHA-3, SHAKE, HMAC-SHA3, HKDF, ML-KEM and
+     *     ML-DSA call ran the NEON kernel;
+     *   - the lanes that measure this library on AArch64 with the
+     *     auto-tune off (the secret-operand gate, dudect, the instruction
+     *     counts) measured a kernel a default process does not run;
+     *   - and every other process paid for two Keccak benches to learn
+     *     what is written here.
+     *
+     * The kernel is still built, still pinned by test_keccak_equiv.c and
+     * still selectable: AMA_DISPATCH_ONLY=sha3-neon installs it, and the
+     * KAT and stack sweeps run under that pin (INVARIANT-45).  What it is
+     * not is anyone's default.  tests/c/test_dispatch_keccak_default.c
+     * holds that. */
     if (dispatch_info.kyber >= AMA_IMPL_NEON) {
-        dispatch_table.kyber_ntt       = ama_kyber_ntt_neon;
-        dispatch_table.kyber_invntt    = ama_kyber_invntt_neon;
-        /* kyber_pointwise stays NULL on every tier — see the AVX2 wiring. */
+        dispatch_wire_kyber_neon();
     }
     if (dispatch_info.dilithium >= AMA_IMPL_NEON) {
-        dispatch_table.dilithium_ntt       = ama_dilithium_ntt_neon;
-        dispatch_table.dilithium_invntt    = ama_dilithium_invntt_neon;
-        dispatch_table.dilithium_pointwise = ama_dilithium_poly_pointwise_neon;
+        dispatch_wire_dilithium_neon();
     }
     /* NEON AES-GCM, ChaCha20, Argon2 wiring (2026-05).
      *
@@ -2436,21 +2531,30 @@ static void dispatch_init_internal(void) {
     }
 #endif
 
-    /* Save the pre-SVE2 keccak pointer (could be NEON or generic) so
-     * the auto-tuning fallback reverts to this rather than always
-     * falling back to generic C — which would skip the NEON tier. */
+    /* Save the pre-SVE2 keccak pointer so the auto-tuning fallback
+     * reverts to the tier below SVE2 rather than assuming what it is.
+     * Since 2026-12-05 that tier is the scalar baseline on every build
+     * (the NEON kernel is no longer a default, see above), so no host has
+     * a distinct intermediate tier today and the fallback bench below does
+     * not run; the machinery is kept general, and
+     * tests/c/test_dispatch_keccak_revert_target.c drives it through the
+     * testing hooks with a tier that is distinct. */
+#if !defined(_WIN32) /* read by the auto-tune's reverts, which Windows does not build */
     ama_keccak_f1600_fn pre_sve2_keccak = dispatch_table.keccak_f1600;
     /* Save the pre-SVE2 kyber_poly_{add,sub,reduce} slots for the same
-     * lockstep revert reason: today no other tier wires these (AVX2 /
-     * NEON let the compiler auto-vectorise the trivial int16 add/sub
-     * loop), so the pre-SVE2 values are NULL on every host.  Saving
-     * them anyway keeps the revert path future-proof: if a NEON or
-     * AVX2 helper is wired in a later release, the SVE2 auto-tune
-     * fallback will demote to that tier instead of all the way to
-     * scalar.  Mirrors the pre_sve2_keccak pattern above. */
+     * lockstep revert reason: they hold the NEON kernels where NEON is
+     * wired (since 2026-12-05) and NULL otherwise, and the SVE2
+     * auto-tune fallback demotes to what is saved here rather than all
+     * the way to scalar.  Mirrors the pre_sve2_keccak pattern above.
+     * (Corrected per AGENTS.md section 6.6: this said no other tier
+     * wires these because NEON lets the compiler vectorise the loop,
+     * and that the saved values are NULL on every host.  The portable
+     * source is compiled without the SIMD register file on AArch64,
+     * so nothing vectorised it there.) */
     ama_kyber_poly_add_fn    pre_sve2_kyber_poly_add    = dispatch_table.kyber_poly_add;
     ama_kyber_poly_sub_fn    pre_sve2_kyber_poly_sub    = dispatch_table.kyber_poly_sub;
     ama_kyber_poly_reduce_fn pre_sve2_kyber_poly_reduce = dispatch_table.kyber_poly_reduce;
+#endif
 
 #ifdef AMA_HAVE_SVE2_IMPL
     if (dispatch_info.sha3 >= AMA_IMPL_SVE2) {
@@ -2459,7 +2563,8 @@ static void dispatch_init_internal(void) {
     if (dispatch_info.kyber >= AMA_IMPL_SVE2) {
         dispatch_table.kyber_ntt        = ama_kyber_ntt_sve2;
         dispatch_table.kyber_invntt     = ama_kyber_invntt_sve2;
-        /* kyber_pointwise stays NULL on every tier — see the AVX2 wiring. */
+        /* kyber_pointwise is not an SVE2 kernel: where the NEON tier wired
+         * one above, it stays. */
         /* Promoted from compiled-but-unwired in this PR.  All three
          * are algorithmically straightforward (svadd_s16_x,
          * svsub_s16_x, and the Barrett reduction reused from the
@@ -2469,15 +2574,15 @@ static void dispatch_init_internal(void) {
          * src/c/sve2/ama_kyber_sve2.c for the historical wiring
          * checklist; every item is now resolved.
          *
-         * NOTE on benchmarking: modern GCC/Clang already auto-vectorise
-         * short int16 add/sub loops at -O3, so the SVE2 win over
-         * scalar may be marginal on real ARMv9 hardware.  If a future
+         * NOTE on benchmarking: the tier below this one is the NEON
+         * kernels, so the SVE2 win over it may be marginal or absent on
+         * real ARMv9 hardware at a 128-bit vector length.  If a future
          * measurement on a real ARMv9 host shows SVE2 regressing past
          * the 10% hysteresis band, the auto-tune lockstep revert
          * below (the SVE2 keccak proxy) will demote these three slots
-         * back to NULL — production code in src/c/ama_kyber.c then
-         * falls through to its inline scalar loop, which the compiler
-         * auto-vectorises on AArch64.  kyber_ntt / kyber_invntt are NOT
+         * back to what the tier below installed (pre_sve2_kyber_poly_*:
+         * the NEON kernels where NEON is wired, NULL and the inline scalar
+         * loop otherwise).  kyber_ntt / kyber_invntt are NOT
          * reverted in lockstep today (their
          * arithmetic intensity is high enough that the auto-tune
          * proxy is a worse fit for them than the empirical reality
@@ -2496,8 +2601,8 @@ static void dispatch_init_internal(void) {
     }
     /* SVE2 wired surface (canonical as of this PR):
      *   - keccak_f1600  (single-state Keccak permutation)
-     *   - kyber_ntt / kyber_invntt  (kyber_pointwise is NULL on every
-     *                                tier; no SVE2 basemul kernel exists)
+     *   - kyber_ntt / kyber_invntt  (no SVE2 basemul kernel exists;
+     *                                kyber_pointwise keeps the NEON one)
      *   - kyber_poly_add / kyber_poly_sub / kyber_poly_reduce
      *                   (promoted from compiled-but-unwired in this
      *                    PR; pinned by test_kyber_poly_equiv.c)
@@ -2990,7 +3095,7 @@ static void dispatch_init_internal(void) {
                  dispatch_table.kyber_poly_sub &&
                  dispatch_table.kyber_poly_reduce)
                     ? "SIMD (add/sub/reduce)"
-                    : "scalar (compiler auto-vectorised)");
+                    : "scalar (inline)");
         fprintf(stderr, "[AMA Dispatch] dil_ntt      -> %s\n",
                 dispatch_table.dilithium_ntt ? "SIMD" : "generic (inline)");
         fprintf(stderr, "[AMA Dispatch] chacha20_x8 -> %s\n",
@@ -3244,6 +3349,8 @@ void ama_test_force_kyber_ntt_scalar(void) {
     dispatch_table.kyber_poly_add = NULL;
     dispatch_table.kyber_poly_sub = NULL;
     dispatch_table.kyber_poly_reduce = NULL;
+    dispatch_table.kyber_poly_tomont = NULL;
+    dispatch_table.kyber_poly_normalize = NULL;
 }
 
 /* Force the generic-C Dilithium NTT path by NULLing the SIMD
@@ -3254,6 +3361,14 @@ void ama_test_force_dilithium_ntt_scalar(void) {
     dispatch_table.dilithium_ntt = NULL;
     dispatch_table.dilithium_invntt = NULL;
     dispatch_table.dilithium_pointwise = NULL;
+    dispatch_table.dilithium_poly_add = NULL;
+    dispatch_table.dilithium_poly_sub = NULL;
+    dispatch_table.dilithium_poly_reduce = NULL;
+    dispatch_table.dilithium_poly_caddq = NULL;
+    dispatch_table.dilithium_poly_chknorm = NULL;
+    dispatch_table.dilithium_poly_power2round = NULL;
+    dispatch_table.dilithium_poly_decompose = NULL;
+    dispatch_table.dilithium_poly_use_hint = NULL;
 }
 
 void ama_test_force_x25519_x4_avx2(void);
@@ -3331,6 +3446,8 @@ void ama_test_restore_kyber_ntt(void) {
     dispatch_table.kyber_poly_add = dispatch_table_post_init.kyber_poly_add;
     dispatch_table.kyber_poly_sub = dispatch_table_post_init.kyber_poly_sub;
     dispatch_table.kyber_poly_reduce = dispatch_table_post_init.kyber_poly_reduce;
+    dispatch_table.kyber_poly_tomont = dispatch_table_post_init.kyber_poly_tomont;
+    dispatch_table.kyber_poly_normalize = dispatch_table_post_init.kyber_poly_normalize;
 }
 
 void ama_test_restore_dilithium_ntt(void) {
@@ -3338,6 +3455,14 @@ void ama_test_restore_dilithium_ntt(void) {
     dispatch_table.dilithium_ntt = dispatch_table_post_init.dilithium_ntt;
     dispatch_table.dilithium_invntt = dispatch_table_post_init.dilithium_invntt;
     dispatch_table.dilithium_pointwise = dispatch_table_post_init.dilithium_pointwise;
+    dispatch_table.dilithium_poly_add = dispatch_table_post_init.dilithium_poly_add;
+    dispatch_table.dilithium_poly_sub = dispatch_table_post_init.dilithium_poly_sub;
+    dispatch_table.dilithium_poly_reduce = dispatch_table_post_init.dilithium_poly_reduce;
+    dispatch_table.dilithium_poly_caddq = dispatch_table_post_init.dilithium_poly_caddq;
+    dispatch_table.dilithium_poly_chknorm = dispatch_table_post_init.dilithium_poly_chknorm;
+    dispatch_table.dilithium_poly_power2round = dispatch_table_post_init.dilithium_poly_power2round;
+    dispatch_table.dilithium_poly_decompose = dispatch_table_post_init.dilithium_poly_decompose;
+    dispatch_table.dilithium_poly_use_hint = dispatch_table_post_init.dilithium_poly_use_hint;
 }
 
 /* Test-only access to the Keccak auto-tune decisions for
@@ -3428,7 +3553,7 @@ void ama_print_dispatch_info(void) {
      * not is worse than no diagnostic: on a host where an ISA-bundle gate
      * fails, or under AMA_DISPATCH_ONLY, or after an auto-tune revert, a row
      * here can say AVX2 while the table holds the portable path.  See
-     * include/ama_dispatch.h for the four divergences and for the accessors
+     * include/ama_dispatch.h for the five divergences and for the accessors
      * that report the wiring. */
     fprintf(stderr, "\n");
     fprintf(stderr, "╔══════════════════════════════════════════════╗\n");

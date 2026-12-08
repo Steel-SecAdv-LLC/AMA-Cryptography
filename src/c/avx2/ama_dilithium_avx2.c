@@ -15,6 +15,7 @@
  * AI Co-Architects: Eris + | Eden ~ | Devin * | Claude @
  */
 
+#include "../internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -55,36 +56,6 @@ static inline unsigned int ama_popcount_u32(uint32_t x) {
 #define DILITHIUM_QINV     58728449 /* q^{-1} mod 2^32 */
 
 /* ============================================================================
- * AVX2 Montgomery reduction for Dilithium (q = 8380417)
- *
- * For 32-bit input a:
- *   t = (int32_t)(a * QINV)   (low 32 bits)
- *   r = (a - t * q) >> 32
- * ============================================================================ */
-static inline AMA_MAYBE_UNUSED
-__m256i montgomery_reduce_avx2(__m256i a_lo, __m256i a_hi) {
-    const __m256i q    = _mm256_set1_epi32(DILITHIUM_Q);
-    const __m256i qinv = _mm256_set1_epi32(DILITHIUM_QINV);
-
-    /* t = a_lo * qinv (low 32 bits) */
-    __m256i t = _mm256_mullo_epi32(a_lo, qinv);
-    /* t * q (need high 32 bits of 32x32->64 multiply) */
-    /* Use _mm256_mul_epi32 for signed 32->64 on even lanes,
-     * then shuffle and repeat for odd lanes */
-    __m256i tq_even = _mm256_mul_epi32(t, q);
-    __m256i t_odd   = _mm256_srli_epi64(t, 32);
-    __m256i q_odd   = _mm256_srli_epi64(q, 0); /* q broadcast, odd lanes */
-    __m256i tq_odd  = _mm256_mul_epi32(t_odd, q_odd);
-
-    /* Extract high 32 bits */
-    __m256i tq_hi_even = _mm256_srli_epi64(tq_even, 32);
-    __m256i tq_hi_odd  = _mm256_and_si256(tq_odd, _mm256_set1_epi64x(-0x100000000LL) /* 0xFFFFFFFF00000000 */);
-    __m256i tq_hi = _mm256_or_si256(tq_hi_even, tq_hi_odd);
-
-    return _mm256_sub_epi32(a_hi, tq_hi);
-}
-
-/* ============================================================================
  * Conditional addition of q (reduce to [0, q))
  * ============================================================================ */
 static inline AMA_MAYBE_UNUSED __m256i caddq_avx2(__m256i a) {
@@ -97,365 +68,348 @@ static inline AMA_MAYBE_UNUSED __m256i caddq_avx2(__m256i a) {
 }
 
 /* ============================================================================
- * 64-bit Montgomery multiply helper for AVX2
+ * Montgomery products for ML-DSA on eight lanes
  *
- * Computes montgomery_reduce(zeta * b) using 64-bit intermediates:
- *   - Even lanes: _mm256_mul_epi32 gives 64-bit signed products
- *   - Odd lanes: shift to even position, multiply, recombine
- * This avoids the catastrophic 32-bit truncation of _mm256_mullo_epi32
- * which loses high bits for q=8380417 (products up to ~46 bits).
+ * dil_montgomery_reduce((int64_t)a * b) of src/c/ama_dilithium.c, bit for
+ * bit:
+ *
+ *     t = (int32_t)(a * b * q^-1)           low 32 bits
+ *     r = (a * b - (int64_t)t * q) >> 32
+ *
+ * VPMULDQ multiplies the low signed dword of each 64-bit lane, so one
+ * product covers lanes 0, 2, 4 and 6 and a second, on operands shifted down
+ * by 32, covers the odd ones.  a * b and t * q agree in their low 32 bits
+ * (that is what t is), so the 64-bit difference has a zero low half and r
+ * in its high half: for the odd lanes r is already where it belongs, and
+ * for the even ones a shift brings it down.
+ *
+ * Eleven instructions a vector where one operand is a zeta, whose q^-1
+ * multiple is formed once and not per vector, and twelve where neither is.
+ * Until 2026-12-06 the product took apart both 64-bit halves with AND,
+ * shift and OR before reducing them, about twenty a vector; the three
+ * layers of each transform that pair coefficients inside one register were
+ * scalar code behind three value barriers a coefficient (which is what kept
+ * clang from re-vectorising them through VSHUFPS); and the polynomial was
+ * staged through a 1 KiB stack array that then had to be scrubbed.  The
+ * two trees are measured against each other in CHANGELOG.md's entry of
+ * that date.
  * ============================================================================ */
-static inline __m256i montgomery_mul_dil_avx2(__m256i a, __m256i b) {
-    /* 64-bit products via even/odd lane split */
-    __m256i prod_lo_even = _mm256_mul_epi32(a, b);
-    __m256i a_odd = _mm256_srli_epi64(a, 32);
-    __m256i b_odd = _mm256_srli_epi64(b, 32);
-    __m256i prod_lo_odd = _mm256_mul_epi32(a_odd, b_odd);
 
-    /* Recombine low/high 32-bit halves for Montgomery reduction */
-    __m256i lo_even = _mm256_and_si256(prod_lo_even, _mm256_set1_epi64x(0xFFFFFFFF));
-    __m256i hi_even = _mm256_srli_epi64(prod_lo_even, 32);
-    __m256i lo_odd = _mm256_slli_epi64(
-        _mm256_and_si256(prod_lo_odd, _mm256_set1_epi64x(0xFFFFFFFF)), 32);
-    __m256i hi_odd = _mm256_and_si256(prod_lo_odd,
-        _mm256_set1_epi64x((int64_t)0xFFFFFFFF00000000LL));
+/* A zeta as the product wants it: itself and its q^-1 multiple, each with
+ * its odd lanes also moved down to even.  Zetas are public. */
+typedef struct {
+    __m256i z;
+    __m256i zq;
+    __m256i z_odd;
+    __m256i zq_odd;
+} dil_zeta_avx2;
 
-    __m256i lo = _mm256_or_si256(lo_even, lo_odd);
-    __m256i hi = _mm256_or_si256(hi_even, hi_odd);
-
-    return montgomery_reduce_avx2(lo, hi);
+/* One zeta for all eight lanes.  Filled in place, here and below: a
+ * structure of four vectors returned by value is a call to memcpy in an
+ * unoptimised clang build, and this library calls no libc copy routine. */
+static inline void dil_zeta_all_avx2(dil_zeta_avx2 *r, int32_t zeta) {
+    r->z = _mm256_set1_epi32(zeta);
+    r->zq = _mm256_set1_epi32((int32_t)((uint32_t)zeta * (uint32_t)DILITHIUM_QINV));
+    r->z_odd = r->z;
+    r->zq_odd = r->zq;
 }
 
-/* ============================================================================
- * NTT butterfly for Dilithium (32-bit coefficients)
- *
- * Uses proper 64-bit Montgomery multiply to avoid truncation.
- * t = montgomery_reduce_64(zeta * b)
- * a' = a + t,  b' = a - t
- * ============================================================================ */
-static inline void ntt_butterfly_dil_avx2(__m256i *a, __m256i *b, int32_t zeta) {
-    __m256i z = _mm256_set1_epi32(zeta);
-    __m256i t = montgomery_mul_dil_avx2(z, *b);
+/* A zeta a lane. */
+static inline void dil_zeta_lanes_avx2(dil_zeta_avx2 *r, __m256i zeta) {
+    r->z = zeta;
+    r->zq = _mm256_mullo_epi32(zeta, _mm256_set1_epi32(DILITHIUM_QINV));
+    r->z_odd = _mm256_srli_epi64(r->z, 32);
+    r->zq_odd = _mm256_srli_epi64(r->zq, 32);
+}
+
+static inline __m256i dil_neg_avx2(__m256i zeta) {
+    return _mm256_sub_epi32(_mm256_setzero_si256(), zeta);
+}
+
+/* dil_montgomery_reduce((int64_t)zeta * b). */
+static inline __m256i dil_mont_zeta_avx2(__m256i b, const dil_zeta_avx2 *zeta) {
+    const __m256i q = _mm256_set1_epi32(DILITHIUM_Q);
+    const __m256i b_odd = _mm256_srli_epi64(b, 32);
+    const __m256i p_even = _mm256_mul_epi32(b, zeta->z);
+    const __m256i p_odd = _mm256_mul_epi32(b_odd, zeta->z_odd);
+    const __m256i t_even = _mm256_mul_epi32(b, zeta->zq);
+    const __m256i t_odd = _mm256_mul_epi32(b_odd, zeta->zq_odd);
+    const __m256i r_even = _mm256_sub_epi64(p_even, _mm256_mul_epi32(t_even, q));
+    const __m256i r_odd = _mm256_sub_epi64(p_odd, _mm256_mul_epi32(t_odd, q));
+    return _mm256_blend_epi32(_mm256_srli_epi64(r_even, 32), r_odd, 0xAA);
+}
+
+/* dil_montgomery_reduce((int64_t)a * b), neither operand a constant. */
+static inline __m256i dil_mont_mul_avx2(__m256i a, __m256i b) {
+    const __m256i q = _mm256_set1_epi32(DILITHIUM_Q);
+    const __m256i qinv = _mm256_set1_epi32(DILITHIUM_QINV);
+    const __m256i p_even = _mm256_mul_epi32(a, b);
+    const __m256i p_odd = _mm256_mul_epi32(_mm256_srli_epi64(a, 32), _mm256_srli_epi64(b, 32));
+    const __m256i t_even = _mm256_mul_epi32(p_even, qinv);
+    const __m256i t_odd = _mm256_mul_epi32(p_odd, qinv);
+    const __m256i r_even = _mm256_sub_epi64(p_even, _mm256_mul_epi32(t_even, q));
+    const __m256i r_odd = _mm256_sub_epi64(p_odd, _mm256_mul_epi32(t_odd, q));
+    return _mm256_blend_epi32(_mm256_srli_epi64(r_even, 32), r_odd, 0xAA);
+}
+
+/* The forward (Cooley-Tukey) butterfly of dil_ntt_scalar. */
+static inline void dil_fwd_avx2(__m256i *a, __m256i *b, const dil_zeta_avx2 *zeta) {
+    const __m256i t = dil_mont_zeta_avx2(*b, zeta);
     *b = _mm256_sub_epi32(*a, t);
     *a = _mm256_add_epi32(*a, t);
 }
 
-/* ============================================================================
- * Scalar 64-bit Montgomery reduction for Dilithium
- * Used for len=1 scalar fallback in NTT/invNTT.
- * ============================================================================ */
-static inline int32_t dil_montgomery_reduce_scalar(int64_t a) {
-    int32_t t = (int32_t)((int64_t)(int32_t)a * DILITHIUM_QINV);
-    return (int32_t)((a - (int64_t)t * DILITHIUM_Q) >> 32);
+/* The inverse (Gentleman-Sande) butterfly of dil_invntt_scalar. */
+static inline void dil_inv_avx2(__m256i *a, __m256i *b, const dil_zeta_avx2 *zeta) {
+    const __m256i t = *a;
+    *a = _mm256_add_epi32(t, *b);
+    *b = dil_mont_zeta_avx2(_mm256_sub_epi32(t, *b), zeta);
+}
+
+static inline __m256i dil_load_avx2(const int32_t *p) {
+    return _mm256_loadu_si256((const __m256i *)p);
+}
+
+static inline void dil_store_avx2(int32_t *p, __m256i v) {
+    _mm256_storeu_si256((__m256i *)p, v);
 }
 
 /* ============================================================================
- * Forward NTT for Dilithium polynomial (256 int32 coefficients)
+ * Forward NTT for an ML-DSA polynomial
  *
- * 8-layer decimation-in-time NTT matching the generic C reference in
- * ama_dilithium.c:dil_ntt_cached.  Uses ++k (pre-increment) zeta indexing;
- * the first zeta consumed is zetas[1].
+ * The eight layers of dil_ntt_scalar (src/c/ama_dilithium.c) with the same
+ * zeta for the same pair, so the result is that function's bit for bit;
+ * tests/c/test_dilithium_ntt_equiv.c holds the two together.  zetas[] is
+ * read as that function reads it: zetas[1] for len 128, [2..3] for 64,
+ * [4..7] for 32, [8..15] for 16, [16..31] for 8, [32..63] for 4,
+ * [64..127] for 2 and [128..255] for 1.
  *
- * Merged layer layout (Seiler 2018, "Faster AVX2 optimized NTT
- * multiplication for Ring-LWE lattice cryptography", §4):
+ * Layers are taken two at a time while a butterfly joins whole registers,
+ * each four-register tuple loaded once and stored once (Seiler 2018, "Faster
+ * AVX2 optimized NTT multiplication for Ring-LWE lattice cryptography",
+ * section 4).  The last four are taken together on sixteen coefficients:
+ * len 8 joins the two registers as they are, and for len 4, 2 and 1 the
+ * halves a butterfly joins are first shuffled into separate registers.
+ * With x0..x15 the sixteen coefficients:
  *
- *   Layers 1+2 (len=128, 64) merged    — four 8-ymm tuples kept in regs
- *   Layers 3+4 (len=32,  16) merged    — four clusters × two 4-ymm tuples
- *   Layer  5   (len=8)       inter-register, single pass
- *   Layers 6+7+8 (len=4,2,1) intra-register, scalar fallback
+ *   len 4   VPERM2I128      [x0..x3 | x8..x11]          [x4..x7 | x12..x15]
+ *   len 2   VPUNPCK[LH]QDQ  [x0 x1 x4 x5 | x8 x9 ..]    [x2 x3 x6 x7 | ..]
+ *   len 1   VPSLLQ/VPSRLQ + VPBLENDD
+ *                           [x0 x2 x4 x6 | x8 x10 ..]   [x1 x3 x5 x7 | ..]
  *
- * Merging pairs of inter-register layers cuts the f[] round-trip traffic
- * roughly in half on those layers by keeping each butterfly tuple live
- * in YMM registers across both layers, instead of writing then re-reading
- * the intermediate polynomial through the f[] working array.
+ * and VPUNPCK[LH]DQ and VPERM2I128 put them back in order.  The zetas of a
+ * layer are laid across the lanes to match, with VPERMD from the table.
+ * Nothing is staged on the stack and the polynomial is transformed in
+ * place.
  * ============================================================================ */
 void ama_dilithium_ntt_avx2(int32_t poly[DILITHIUM_N],
                              const int32_t zetas[256]) {
-    __m256i f[32]; /* 32 vectors of 8 int32 = 256 coefficients */
-
-    for (int i = 0; i < 32; i++) {
-        f[i] = _mm256_loadu_si256((const __m256i *)(poly + i * 8));
-    }
-
-    int k = 0;
-
-    /* ====== Merged layers 1+2: len=128 then len=64 ======
-     * Layer len=128 has one group (zetas[1]); layer len=64 has two groups
-     * (zetas[2], zetas[3]).  For each i in [0..7], the 4-tuple
-     *   (f[i], f[i+8], f[i+16], f[i+24])
-     * is closed under both layers' butterflies: len=128 pairs f[i]↔f[i+16]
-     * and f[i+8]↔f[i+24]; len=64 then pairs f[i]↔f[i+8] and
-     * f[i+16]↔f[i+24].  All four butterflies run with the tuple resident
-     * in registers. */
+    /* len 128 and 64 */
     {
-        int32_t zL1  = zetas[++k]; /* len=128, group 0 */
-        int32_t zL2a = zetas[++k]; /* len=64,  group 0 */
-        int32_t zL2b = zetas[++k]; /* len=64,  group 1 */
-        for (int i = 0; i < 8; i++) {
-            __m256i a = f[i];
-            __m256i b = f[i + 8];
-            __m256i c = f[i + 16];
-            __m256i d = f[i + 24];
-            /* Layer len=128: (a,c) and (b,d) with zL1. */
-            ntt_butterfly_dil_avx2(&a, &c, zL1);
-            ntt_butterfly_dil_avx2(&b, &d, zL1);
-            /* Layer len=64: (a,b) with zL2a, (c,d) with zL2b. */
-            ntt_butterfly_dil_avx2(&a, &b, zL2a);
-            ntt_butterfly_dil_avx2(&c, &d, zL2b);
-            f[i]      = a;
-            f[i + 8]  = b;
-            f[i + 16] = c;
-            f[i + 24] = d;
+        dil_zeta_avx2 z128;
+        dil_zeta_all_avx2(&z128, zetas[1]);
+        dil_zeta_avx2 z64a;
+        dil_zeta_all_avx2(&z64a, zetas[2]);
+        dil_zeta_avx2 z64b;
+        dil_zeta_all_avx2(&z64b, zetas[3]);
+        for (int i = 0; i < 64; i += 8) {
+            __m256i a = dil_load_avx2(poly + i);
+            __m256i b = dil_load_avx2(poly + i + 64);
+            __m256i c = dil_load_avx2(poly + i + 128);
+            __m256i d = dil_load_avx2(poly + i + 192);
+            dil_fwd_avx2(&a, &c, &z128);
+            dil_fwd_avx2(&b, &d, &z128);
+            dil_fwd_avx2(&a, &b, &z64a);
+            dil_fwd_avx2(&c, &d, &z64b);
+            dil_store_avx2(poly + i, a);
+            dil_store_avx2(poly + i + 64, b);
+            dil_store_avx2(poly + i + 128, c);
+            dil_store_avx2(poly + i + 192, d);
         }
     }
 
-    /* ====== Merged layers 3+4: len=32 then len=16 ======
-     * Each of the four 8-ymm clusters (f[0..7], f[8..15], f[16..23],
-     * f[24..31]) sees one zL3 (len=32 for that cluster) and two zL4
-     * subgroups (len=16 with two sub-starts inside the cluster).  Inside
-     * a cluster, for each i in [0..1], the 4-tuple
-     *   (f[base+i], f[base+i+2], f[base+i+4], f[base+i+6])
-     * is closed under both layers' butterflies.
-     *
-     * Zeta consumption order must match the generic reference.  In the
-     * flat zetas[] table, all four len=32 zetas (indices 4..7) come
-     * before any of the eight len=16 zetas (indices 8..15).  We preload
-     * the two strips into local arrays so the per-cluster inner loop can
-     * stay tight without re-interleaving the global k counter. */
-    int32_t zL3[4];
-    for (int c = 0; c < 4; c++) zL3[c] = zetas[++k];
-    int32_t zL4[8];
-    for (int g = 0; g < 8; g++) zL4[g] = zetas[++k];
-    for (int cluster = 0; cluster < 4; cluster++) {
-        int base = cluster * 8;
-        int32_t zl3  = zL3[cluster];
-        int32_t zl4a = zL4[2 * cluster];
-        int32_t zl4b = zL4[2 * cluster + 1];
-        for (int i = 0; i < 2; i++) {
-            __m256i a = f[base + i];
-            __m256i b = f[base + i + 2];
-            __m256i c = f[base + i + 4];
-            __m256i d = f[base + i + 6];
-            /* Layer len=32 on the cluster: (a,c) and (b,d) with zl3. */
-            ntt_butterfly_dil_avx2(&a, &c, zl3);
-            ntt_butterfly_dil_avx2(&b, &d, zl3);
-            /* Layer len=16 within cluster: (a,b) zl4a, (c,d) zl4b. */
-            ntt_butterfly_dil_avx2(&a, &b, zl4a);
-            ntt_butterfly_dil_avx2(&c, &d, zl4b);
-            f[base + i]     = a;
-            f[base + i + 2] = b;
-            f[base + i + 4] = c;
-            f[base + i + 6] = d;
+    /* len 32 and 16, in each quarter of the polynomial */
+    for (int s = 0; s < 4; s++) {
+        int32_t *p = poly + 64 * s;
+        dil_zeta_avx2 z32;
+        dil_zeta_all_avx2(&z32, zetas[4 + s]);
+        dil_zeta_avx2 z16a;
+        dil_zeta_all_avx2(&z16a, zetas[8 + 2 * s]);
+        dil_zeta_avx2 z16b;
+        dil_zeta_all_avx2(&z16b, zetas[9 + 2 * s]);
+        for (int i = 0; i < 16; i += 8) {
+            __m256i a = dil_load_avx2(p + i);
+            __m256i b = dil_load_avx2(p + i + 16);
+            __m256i c = dil_load_avx2(p + i + 32);
+            __m256i d = dil_load_avx2(p + i + 48);
+            dil_fwd_avx2(&a, &c, &z32);
+            dil_fwd_avx2(&b, &d, &z32);
+            dil_fwd_avx2(&a, &b, &z16a);
+            dil_fwd_avx2(&c, &d, &z16b);
+            dil_store_avx2(p + i, a);
+            dil_store_avx2(p + i + 16, b);
+            dil_store_avx2(p + i + 32, c);
+            dil_store_avx2(p + i + 48, d);
         }
     }
 
-    /* ====== Layer 5: len=8 (inter-register, single pass) ======
-     * 16 butterfly pairs, each with its own zeta. */
-    for (int group = 0; group < 16; group++) {
-        int base = group * 2;
-        int32_t zeta = zetas[++k];
-        ntt_butterfly_dil_avx2(&f[base], &f[base + 1], zeta);
-    }
+    /* len 8, 4, 2 and 1, sixteen coefficients at a time.  The table reads
+     * below take eight entries for the two or four a block uses; the last
+     * of them ends at zetas[69] and zetas[131]. */
+    const __m256i spread4 = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+    const __m256i spread2 = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+    for (int s = 0; s < 16; s++) {
+        int32_t *p = poly + 16 * s;
+        __m256i a = dil_load_avx2(p);
+        __m256i b = dil_load_avx2(p + 8);
+        dil_zeta_avx2 z;
+        dil_zeta_all_avx2(&z, zetas[16 + s]);
+        dil_fwd_avx2(&a, &b, &z);
 
-    /* Layers 6+7+8 (len=4, 2, 1): intra-register butterflies fall back to
-     * scalar.  A shuffle-based AVX2 path is feasible but deferred — these
-     * three layers are ~7% of NTT time on x86-64; the merged inter-register
-     * block above is the larger win. */
-    for (int i = 0; i < 32; i++) {
-        _mm256_storeu_si256((__m256i *)(poly + i * 8), f[i]);
-    }
+        __m256i lo = _mm256_permute2x128_si256(a, b, 0x20);
+        __m256i hi = _mm256_permute2x128_si256(a, b, 0x31);
+        dil_zeta_lanes_avx2(
+            &z, _mm256_permutevar8x32_epi32(dil_load_avx2(zetas + 32 + 2 * s), spread4));
+        dil_fwd_avx2(&lo, &hi, &z);
 
-    /* SECRET SCRATCH (INVARIANT-6/12): f staged the complete polynomial —
-     * s1/s2 and the signing mask y on the ML-DSA signing path.  1 KiB is
-     * twice the 16-register YMM file, so most of it lives in the frame;
-     * erase it before the function ends, exactly as the SVE2 kernel
-     * (src/c/sve2/ama_dilithium_sve2.c) erases its staging buffers.  One
-     * barrier per public call, same cost argument as there. */
-    ama_secure_memzero(f, sizeof(f));
+        a = _mm256_unpacklo_epi64(lo, hi);
+        b = _mm256_unpackhi_epi64(lo, hi);
+        dil_zeta_lanes_avx2(
+            &z, _mm256_permutevar8x32_epi32(dil_load_avx2(zetas + 64 + 4 * s), spread2));
+        dil_fwd_avx2(&a, &b, &z);
 
-    for (int len = 4; len > 0; len >>= 1) {
-        for (int start = 0; start < DILITHIUM_N; start += 2 * len) {
-            int32_t zeta = zetas[++k];
-            for (int j = start; j < start + len; ++j) {
-                int32_t t = dil_montgomery_reduce_scalar(
-                    (int64_t)zeta * poly[j + len]);
-                poly[j + len] = poly[j] - t;
-                poly[j] = poly[j] + t;
-            }
-        }
+        lo = _mm256_blend_epi32(a, _mm256_slli_epi64(b, 32), 0xAA);
+        hi = _mm256_blend_epi32(_mm256_srli_epi64(a, 32), b, 0xAA);
+        dil_zeta_lanes_avx2(&z, dil_load_avx2(zetas + 128 + 8 * s));
+        dil_fwd_avx2(&lo, &hi, &z);
+
+        a = _mm256_unpacklo_epi32(lo, hi);
+        b = _mm256_unpackhi_epi32(lo, hi);
+        dil_store_avx2(p, _mm256_permute2x128_si256(a, b, 0x20));
+        dil_store_avx2(p + 8, _mm256_permute2x128_si256(a, b, 0x31));
     }
 }
 
 /* ============================================================================
- * Inverse NTT (Gentleman–Sande) for Dilithium polynomial
+ * Inverse NTT for an ML-DSA polynomial
  *
- * 8-layer inverse NTT matching generic dil_invntt_cached():
- *   k starts at 256 and decrements.
- *   GS butterfly: t = a[j]; a[j] = t + a[j+len];
- *                 a[j+len] = montgomery(-zeta * (t - a[j+len]))
- *   Final multiply by f = 41978 (Mont^{-1} * N^{-1} mod q).
+ * dil_invntt_scalar bit for bit, the final scaling by 41978
+ * (2^32 / 256 mod q, in Montgomery form) included: that function reads the
+ * table downwards from zetas[255] and negates, so the pair starting at
+ * coefficient 2m takes -zetas[255 - m] at len 1, the group starting at 4g
+ * takes -zetas[127 - g] at len 2, and so on up to -zetas[1] at len 128.
  *
- * Merged layer layout (mirrors the forward NTT merging in reverse):
- *   Layers 1+2+3 (len=1, 2, 4) intra-register, scalar fallback
- *   Layer  4    (len=8)        inter-register, single pass
- *   Layers 5+6  (len=16, 32)   merged — four clusters × two 4-ymm tuples
- *   Layers 7+8  (len=64, 128)  merged — eight 4-ymm tuples
- *   Final Montgomery multiply by f=41978 on all 32 YMMs.
+ * The four layers that pair coefficients inside sixteen come first, the
+ * forward transform's shuffles in the other order:
+ *
+ *   len 1   VPSHUFD + VPUNPCK[LH]QDQ
+ *                         [x0 x2 x8 x10 | x4 x6 x12 x14]  [x1 x3 x9 x11 | ..]
+ *   len 2   VPSLLQ/VPSRLQ + VPBLENDD
+ *                         [x0 x1 x8 x9 | x4 x5 x12 x13]   [x2 x3 x10 x11 | ..]
+ *   len 4   VPUNPCK[LH]QDQ + VPERM2I128
+ *                         [x0..x3 | x8..x11]              [x4..x7 | x12..x15]
+ *   len 8   VPERM2I128    [x0..x7]                        [x8..x15]
+ *
+ * The table reads take eight entries each; the lowest starts at zetas[32].
  * ============================================================================ */
-
-/* Inverse GS butterfly operating on two __m256i lanes with an already-
- * broadcast zeta vector.  Matches the body of the original scalar fallback
- * loop, vectorised and inlined so the merged-layer loops below stay
- * readable. */
-static inline void invntt_butterfly_dil_avx2(__m256i *a, __m256i *b,
-                                              int32_t zeta) {
-    __m256i z = _mm256_set1_epi32(zeta);
-    __m256i t = *a;
-    *a = _mm256_add_epi32(t, *b);
-    *b = _mm256_sub_epi32(t, *b);
-    *b = montgomery_mul_dil_avx2(z, *b);
-}
-
 void ama_dilithium_invntt_avx2(int32_t poly[DILITHIUM_N],
                                 const int32_t zetas[256]) {
-    int k = 256;
+    const __m256i order1 = _mm256_setr_epi32(7, 6, 3, 2, 5, 4, 1, 0);
+    const __m256i order2 = _mm256_setr_epi32(3, 3, 1, 1, 2, 2, 0, 0);
+    const __m256i order4 = _mm256_setr_epi32(1, 1, 1, 1, 0, 0, 0, 0);
+    for (int s = 0; s < 16; s++) {
+        int32_t *p = poly + 16 * s;
+        __m256i a = _mm256_shuffle_epi32(dil_load_avx2(p), 0xD8);
+        __m256i b = _mm256_shuffle_epi32(dil_load_avx2(p + 8), 0xD8);
+        __m256i lo = _mm256_unpacklo_epi64(a, b);
+        __m256i hi = _mm256_unpackhi_epi64(a, b);
+        dil_zeta_avx2 z;
+        dil_zeta_lanes_avx2(&z, dil_neg_avx2(_mm256_permutevar8x32_epi32(
+                                    dil_load_avx2(zetas + 248 - 8 * s), order1)));
+        dil_inv_avx2(&lo, &hi, &z);
 
-    /* Layers 1+2+3 (len=1, 2, 4): intra-register butterflies fall back to
-     * scalar (mirrors the forward NTT's tail). */
-    for (int len = 1; len <= 4; len <<= 1) {
-        for (int start = 0; start < DILITHIUM_N; start += 2 * len) {
-            int32_t zeta = -zetas[--k];
-            for (int j = start; j < start + len; ++j) {
-                int32_t t = poly[j];
-                poly[j] = t + poly[j + len];
-                poly[j + len] = t - poly[j + len];
-                poly[j + len] = dil_montgomery_reduce_scalar(
-                    (int64_t)zeta * poly[j + len]);
-            }
+        a = _mm256_blend_epi32(lo, _mm256_slli_epi64(hi, 32), 0xAA);
+        b = _mm256_blend_epi32(_mm256_srli_epi64(lo, 32), hi, 0xAA);
+        dil_zeta_lanes_avx2(&z, dil_neg_avx2(_mm256_permutevar8x32_epi32(
+                                    dil_load_avx2(zetas + 124 - 4 * s), order2)));
+        dil_inv_avx2(&a, &b, &z);
+
+        lo = _mm256_unpacklo_epi64(a, b);
+        hi = _mm256_unpackhi_epi64(a, b);
+        a = _mm256_permute2x128_si256(lo, hi, 0x20);
+        b = _mm256_permute2x128_si256(lo, hi, 0x31);
+        dil_zeta_lanes_avx2(&z, dil_neg_avx2(_mm256_permutevar8x32_epi32(
+                                    dil_load_avx2(zetas + 62 - 2 * s), order4)));
+        dil_inv_avx2(&a, &b, &z);
+
+        lo = _mm256_permute2x128_si256(a, b, 0x20);
+        hi = _mm256_permute2x128_si256(a, b, 0x31);
+        dil_zeta_all_avx2(&z, -zetas[31 - s]);
+        dil_inv_avx2(&lo, &hi, &z);
+        dil_store_avx2(p, lo);
+        dil_store_avx2(p + 8, hi);
+    }
+
+    /* len 16 and 32, in each quarter of the polynomial */
+    for (int s = 0; s < 4; s++) {
+        int32_t *p = poly + 64 * s;
+        dil_zeta_avx2 z16a;
+        dil_zeta_all_avx2(&z16a, -zetas[15 - 2 * s]);
+        dil_zeta_avx2 z16b;
+        dil_zeta_all_avx2(&z16b, -zetas[14 - 2 * s]);
+        dil_zeta_avx2 z32;
+        dil_zeta_all_avx2(&z32, -zetas[7 - s]);
+        for (int i = 0; i < 16; i += 8) {
+            __m256i a = dil_load_avx2(p + i);
+            __m256i b = dil_load_avx2(p + i + 16);
+            __m256i c = dil_load_avx2(p + i + 32);
+            __m256i d = dil_load_avx2(p + i + 48);
+            dil_inv_avx2(&a, &b, &z16a);
+            dil_inv_avx2(&c, &d, &z16b);
+            dil_inv_avx2(&a, &c, &z32);
+            dil_inv_avx2(&b, &d, &z32);
+            dil_store_avx2(p + i, a);
+            dil_store_avx2(p + i + 16, b);
+            dil_store_avx2(p + i + 32, c);
+            dil_store_avx2(p + i + 48, d);
         }
     }
 
-    __m256i f[32];
-    for (int i = 0; i < 32; i++) {
-        f[i] = _mm256_loadu_si256((const __m256i *)(poly + i * 8));
-    }
-
-    /* ====== Layer 4: len=8 (inter-register, single pass) ======
-     * 16 butterfly pairs.  The generic inverse walk iterates starts in
-     * FORWARD order within each layer, with --k decrementing on each
-     * iteration: start=0 consumes -zetas[31], start=16 consumes
-     * -zetas[30], ..., start=240 consumes -zetas[16].  Iterate group
-     * forward to match. */
-    for (int group = 0; group < 16; group++) {
-        int base = group * 2;
-        int32_t zeta = -zetas[--k];
-        invntt_butterfly_dil_avx2(&f[base], &f[base + 1], zeta);
-    }
-
-    /* ====== Merged layers 5+6: len=16 then len=32 ======
-     * Mirror of forward layers 3+4.  Inside each 8-ymm cluster, for each
-     * i in [0..1], the 4-tuple
-     *   (f[base+i], f[base+i+2], f[base+i+4], f[base+i+6])
-     * is closed under both layers' butterflies.  The inverse walk must
-     * consume all len=16 zetas (indices 15..8) before any len=32 zeta
-     * (indices 7..4), matching the generic path.  Preload into local
-     * strips so the per-cluster loop reads them in forward cluster order.
-     *
-     * Mapping (matches the generic inverse's start-increasing walk):
-     *   cluster c ∈ [0..3] uses
-     *     zl4a = iL4[2c]       (len=16 start = 32*2c)
-     *     zl4b = iL4[2c + 1]   (len=16 start = 32*(2c+1))
-     *     zl3  = iL3[c]        (len=32 start = 64*c)
-     */
-    int32_t iL4[8];
-    for (int g = 0; g < 8; g++) iL4[g] = -zetas[--k]; /* zetas[15],[14],...,[8] */
-    int32_t iL3[4];
-    for (int c = 0; c < 4; c++) iL3[c] = -zetas[--k]; /* zetas[7],[6],[5],[4] */
-    for (int cluster = 0; cluster < 4; cluster++) {
-        int base = cluster * 8;
-        int32_t zl4a = iL4[2 * cluster];
-        int32_t zl4b = iL4[2 * cluster + 1];
-        int32_t zl3  = iL3[cluster];
-        for (int i = 0; i < 2; i++) {
-            __m256i a = f[base + i];
-            __m256i b = f[base + i + 2];
-            __m256i c = f[base + i + 4];
-            __m256i d = f[base + i + 6];
-            /* Layer len=16: (a,b) zl4a, (c,d) zl4b. */
-            invntt_butterfly_dil_avx2(&a, &b, zl4a);
-            invntt_butterfly_dil_avx2(&c, &d, zl4b);
-            /* Layer len=32: (a,c) and (b,d) both with zl3. */
-            invntt_butterfly_dil_avx2(&a, &c, zl3);
-            invntt_butterfly_dil_avx2(&b, &d, zl3);
-            f[base + i]     = a;
-            f[base + i + 2] = b;
-            f[base + i + 4] = c;
-            f[base + i + 6] = d;
-        }
-    }
-
-    /* ====== Merged layers 7+8: len=64 then len=128 ======
-     * Mirror of forward layers 1+2.  For each i in [0..7], the 4-tuple
-     *   (f[i], f[i+8], f[i+16], f[i+24])
-     * is closed under both layers' butterflies.
-     *
-     * The generic inverse walks (start=0, then start=128) at len=64 with
-     * --k decrementing from 4.  So the first --k (k:4→3) reads -zetas[3]
-     * for start=0 (the (a,b) butterfly in our 4-tuple — coefficients
-     * [0..127]), and the second --k (k:3→2) reads -zetas[2] for
-     * start=128 (the (c,d) butterfly — coefficients [128..255]).  The
-     * third --k reads -zetas[1] for the single len=128 butterfly. */
+    /* len 64 and 128, and the scaling, before the one store */
     {
-        int32_t zL2a = -zetas[--k]; /* len=64 start=0   (applies to (a,b)) */
-        int32_t zL2b = -zetas[--k]; /* len=64 start=128 (applies to (c,d)) */
-        int32_t zL1  = -zetas[--k]; /* len=128 */
-        for (int i = 0; i < 8; i++) {
-            __m256i a = f[i];
-            __m256i b = f[i + 8];
-            __m256i c = f[i + 16];
-            __m256i d = f[i + 24];
-            /* Layer len=64: (a,b) zL2a, (c,d) zL2b. */
-            invntt_butterfly_dil_avx2(&a, &b, zL2a);
-            invntt_butterfly_dil_avx2(&c, &d, zL2b);
-            /* Layer len=128: (a,c) and (b,d) both with zL1. */
-            invntt_butterfly_dil_avx2(&a, &c, zL1);
-            invntt_butterfly_dil_avx2(&b, &d, zL1);
-            f[i]      = a;
-            f[i + 8]  = b;
-            f[i + 16] = c;
-            f[i + 24] = d;
+        dil_zeta_avx2 z64a;
+        dil_zeta_all_avx2(&z64a, -zetas[3]);
+        dil_zeta_avx2 z64b;
+        dil_zeta_all_avx2(&z64b, -zetas[2]);
+        dil_zeta_avx2 z128;
+        dil_zeta_all_avx2(&z128, -zetas[1]);
+        dil_zeta_avx2 scale;
+        dil_zeta_all_avx2(&scale, 41978);
+        for (int i = 0; i < 64; i += 8) {
+            __m256i a = dil_load_avx2(poly + i);
+            __m256i b = dil_load_avx2(poly + i + 64);
+            __m256i c = dil_load_avx2(poly + i + 128);
+            __m256i d = dil_load_avx2(poly + i + 192);
+            dil_inv_avx2(&a, &b, &z64a);
+            dil_inv_avx2(&c, &d, &z64b);
+            dil_inv_avx2(&a, &c, &z128);
+            dil_inv_avx2(&b, &d, &z128);
+            dil_store_avx2(poly + i, dil_mont_zeta_avx2(a, &scale));
+            dil_store_avx2(poly + i + 64, dil_mont_zeta_avx2(b, &scale));
+            dil_store_avx2(poly + i + 128, dil_mont_zeta_avx2(c, &scale));
+            dil_store_avx2(poly + i + 192, dil_mont_zeta_avx2(d, &scale));
         }
     }
-
-    /* Final multiply by f = 41978 (Mont^{-1} * N^{-1} mod q). */
-    __m256i finv = _mm256_set1_epi32(41978);
-    for (int i = 0; i < 32; i++) {
-        f[i] = montgomery_mul_dil_avx2(finv, f[i]);
-    }
-
-    for (int i = 0; i < 32; i++) {
-        _mm256_storeu_si256((__m256i *)(poly + i * 8), f[i]);
-    }
-
-    /* SECRET SCRATCH (INVARIANT-6/12): same staging buffer as the forward
-     * NTT above — erase before returning. */
-    ama_secure_memzero(f, sizeof(f));
 }
 
 /* ============================================================================
- * Polynomial pointwise multiplication (NTT domain)
- *
- * Uses proper 64-bit Montgomery multiply via even/odd lane split.
+ * Pointwise product in the NTT domain: dil_montgomery_reduce(a[i] * b[i])
  * ============================================================================ */
 void ama_dilithium_poly_pointwise_avx2(int32_t r[DILITHIUM_N],
                                         const int32_t a[DILITHIUM_N],
                                         const int32_t b[DILITHIUM_N]) {
-    for (int i = 0; i < 32; i++) {
-        __m256i va = _mm256_loadu_si256((const __m256i *)(a + i * 8));
-        __m256i vb = _mm256_loadu_si256((const __m256i *)(b + i * 8));
-        __m256i vr = montgomery_mul_dil_avx2(va, vb);
-        _mm256_storeu_si256((__m256i *)(r + i * 8), vr);
-    }
+    for (int i = 0; i < DILITHIUM_N; i += 8)
+        dil_store_avx2(r + i, dil_mont_mul_avx2(dil_load_avx2(a + i), dil_load_avx2(b + i)));
 }
 
 /* ============================================================================

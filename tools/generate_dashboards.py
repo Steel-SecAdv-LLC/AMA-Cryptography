@@ -856,7 +856,7 @@ def create_defense_layers() -> None:
             name="Layer 1: SHA3-256 Content Hash",
             color="#00d2ff",
             desc="Quantum-resistant 256-bit hash of canonical data",
-            detail="FIPS 202 • Keccak sponge • AVX2/NEON accelerated",
+            detail="FIPS 202 • Keccak sponge • native C permutation",
             y=7.8,
         ),
         _DefenseLayer(

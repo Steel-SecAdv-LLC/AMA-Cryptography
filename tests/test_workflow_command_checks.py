@@ -34,9 +34,12 @@ than on release day.
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import textwrap
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Collection
 
 import pytest
 import yaml
@@ -60,6 +63,14 @@ def run_checks(source: str, name: str = "test.yml") -> wf.Report:
     wf.check_cmake_build_type(path, document, report)
     wf.check_pytest_prerequisites(path, document, report)
     wf.check_gate_jobs_run_their_payload(path, document, report)
+    return report
+
+
+def floating(source: str, required: Collection[str] = (), name: str = "test.yml") -> wf.Report:
+    """Run only the floating-label check, against a given required-context list."""
+    document = yaml.safe_load(textwrap.dedent(source))
+    report = wf.Report()
+    wf.check_floating_labels(Path(name), document, report, required)
     return report
 
 
@@ -141,18 +152,296 @@ class TestRunnerLabels:
 
     def test_unresolvable_expression_is_reported_not_assumed_valid(self) -> None:
         # It must land in labels_unresolved, not silently inflate the count of
-        # labels this checker claims to have verified.
+        # labels this checker claims to have verified -- and it is a finding:
+        # this test used to assert `report.findings == []`, which is the
+        # sweep passing a job whose runner nothing had read.
         report = run_checks("""
             jobs:
               build:
                 runs-on: ${{ inputs.runner }}
             """)
-        assert report.findings == []
+        assert len(report.findings) == 1, messages(report)
+        assert "cannot be resolved to literal runner labels" in report.findings[0].message
+        assert "inputs.runner" in report.findings[0].message
         assert report.labels_checked == 0
         assert report.labels_unresolved and "inputs.runner" in report.labels_unresolved[0]
 
+    @pytest.mark.parametrize(
+        "job",
+        [
+            # Each of these names `ubuntu-latest` on the runner and showed the
+            # floating-label check nothing.
+            """
+            runs-on: ${{ github.event_name == 'schedule' && 'ubuntu-latest' || 'macos-15' }}
+            """,
+            """
+            runs-on: ${{ matrix.os }}
+            strategy:
+              matrix:
+                os: ${{ fromJSON('["ubuntu-latest","windows-2025"]') }}
+            """,
+            """
+            runs-on: ${{ matrix.os }}
+            strategy:
+              matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                cfg: [{os: ubuntu-24.04}, {name: no-os-here}]
+            """,
+            """
+            runs-on: {group: default}
+            """,
+            """
+            runs-on: {group: default, labels: []}
+            """,
+        ],
+        ids=[
+            "conditional",
+            "fromjson-dimension",
+            "fromjson-matrix",
+            "nested-gap",
+            "group",
+            "empty",
+        ],
+    )
+    def test_a_runs_on_the_checker_cannot_read_fails_the_sweep(
+        self, job: str, tmp_path: Path
+    ) -> None:
+        """Fail closed: a `runs-on` that resolves to no literal label is a
+        finding of the sweep, not a line printed beside a PASS."""
+        body = textwrap.indent(textwrap.dedent(job).strip(), "    ")
+        (tmp_path / "t.yml").write_text(
+            f"on: push\njobs:\n  build:\n{body}\n    steps:\n      - run: 'true'\n",
+            encoding="utf-8",
+        )
+        report = wf.sweep(tmp_path, required=[])
+        unreadable = [f for f in report.findings if "cannot be resolved" in f.message]
+        assert len(unreadable) == 1, messages(report)
+        assert unreadable[0].location == "job 'build'"
+        assert not report.ok
+
+    @pytest.mark.parametrize(
+        "job",
+        [
+            """
+            runs-on: {group: default, labels: ubuntu-latest}
+            """,
+            """
+            runs-on: {group: default, labels: [ubuntu-latest]}
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                cfg: [{os: ubuntu-latest}, {os: macos-15}]
+            """,
+            """
+            runs-on: ${{ matrix.cfg.os }}
+            strategy:
+              matrix:
+                include:
+                  - cfg: {os: ubuntu-latest}
+            """,
+        ],
+        ids=["labels-string", "labels-list", "nested-dimension", "nested-include"],
+    )
+    def test_a_floating_label_is_read_through_every_literal_form(self, job: str) -> None:
+        source = "jobs:\n  build:\n" + textwrap.indent(textwrap.dedent(job).strip(), "    ")
+        document = yaml.safe_load(source)
+        report = wf.Report()
+        wf.check_runner_labels(Path("t.yml"), document, report)
+        wf.check_floating_labels(Path("t.yml"), document, report, [])
+        assert report.labels_unresolved == []
+        assert [f.message for f in report.findings if "floats" in f.message] == [
+            "runner label 'ubuntu-latest' floats: GitHub re-points it to a new image "
+            "without a commit here"
+        ], messages(report)
+
     def test_supported_and_retired_sets_are_disjoint(self) -> None:
         assert not (wf.SUPPORTED_LABELS & set(wf.RETIRED_LABELS))
+
+    def test_macos_14_is_retired_with_an_arm64_replacement(self) -> None:
+        # Every macOS 14 image was retired on 2026-11-02.  The table said
+        # supported until 2026-11-08, so a job naming it would have queued to
+        # its timeout with this checker green -- the first historical class.
+        report = run_checks("""
+            jobs:
+              build:
+                runs-on: macos-14
+            """)
+        assert len(report.findings) == 1
+        assert "retired" in report.findings[0].message
+        assert "macos-15" in report.findings[0].remedy
+        assert "macos-26" in report.findings[0].remedy
+
+    def test_the_images_the_tree_pins_are_known(self) -> None:
+        report = run_checks("""
+            jobs:
+              build:
+                strategy:
+                  matrix:
+                    os: [ubuntu-26.04, ubuntu-26.04-arm, windows-2025-vs2026,
+                         macos-26, macos-26-intel]
+                runs-on: ${{ matrix.os }}
+            """)
+        assert report.findings == []
+        assert report.labels_checked == 5
+
+
+class TestFloatingLabels:
+    """A ``*-latest`` label is a finding unless the main ruleset holds it.
+
+    Measured 2026-11-08 on pull request #434's runs: every ``ubuntu-latest``
+    job ran on ``ubuntu-26.04`` while GitHub's table still named 24.04 as the
+    label's target, ``macos-latest`` ran on macOS 26 and ``windows-latest`` on
+    the Visual Studio 2026 image.  The tree pins what it can; the three
+    matrices whose names the ruleset requires are the only hold.
+    """
+
+    def test_a_floating_label_on_a_plain_job_is_reported_with_todays_image(self) -> None:
+        report = floating("""
+            jobs:
+              lint:
+                runs-on: ubuntu-latest
+            """)
+        assert len(report.findings) == 1
+        assert "floats" in report.findings[0].message
+        assert "ubuntu-26.04" in report.findings[0].remedy
+        assert report.labels_floating_bound == []
+
+    def test_a_pinned_label_is_not_reported(self) -> None:
+        report = floating("""
+            jobs:
+              lint:
+                runs-on: ubuntu-26.04
+              wheels:
+                strategy:
+                  matrix:
+                    os: [ubuntu-26.04, windows-2025-vs2026, macos-15]
+                runs-on: ${{ matrix.os }}
+            """)
+        assert report.findings == []
+        assert report.labels_floating_bound == []
+
+    def test_a_label_the_ruleset_binds_is_held_and_listed(self) -> None:
+        report = floating(
+            """
+            jobs:
+              test:
+                name: Test ${{ matrix.os }} / Python ${{ matrix.python }}
+                strategy:
+                  matrix:
+                    os: [ubuntu-latest, windows-latest]
+                    python: ["3.10"]
+                runs-on: ${{ matrix.os }}
+            """,
+            required=["Test ubuntu-latest / Python 3.10", "Test windows-latest / Python 3.10"],
+        )
+        assert report.findings == []
+        assert len(report.labels_floating_bound) == 2
+        assert "test.yml:test: ubuntu-latest is in 1 required" in report.labels_floating_bound[0]
+
+    def test_a_label_in_a_name_the_ruleset_does_not_require_is_reported(self) -> None:
+        # dudect's SIMD sweep rendered ubuntu-latest into its name and no
+        # required context carried it, so nothing held it and it was pinned.
+        report = floating(
+            """
+            jobs:
+              sweep:
+                name: sweep (${{ matrix.os }})
+                strategy:
+                  matrix:
+                    os: [ubuntu-latest, ubuntu-24.04-arm]
+                runs-on: ${{ matrix.os }}
+            """,
+            required=["Lint and Format Check"],
+        )
+        assert len(report.findings) == 1
+        assert "'ubuntu-latest'" in report.findings[0].message
+
+    def test_the_hold_is_this_jobs_own_context_not_the_label_alone(self) -> None:
+        # A required context of another job that happens to contain the label
+        # holds nothing here: the benchmark matrix names its CPU class, not its
+        # label, so its ubuntu-latest row was pinned.
+        report = floating(
+            """
+            jobs:
+              bench:
+                name: Benchmark (${{ matrix.cpu }})
+                strategy:
+                  matrix:
+                    include:
+                      - os: ubuntu-latest
+                        cpu: x86_64
+                runs-on: ${{ matrix.os }}
+            """,
+            required=["Test ubuntu-latest / Python 3.10"],
+        )
+        assert len(report.findings) == 1
+
+    def test_the_hold_lasts_only_while_the_snapshot_names_the_context(self) -> None:
+        # The mechanism that finishes the remainder: once the administrator
+        # renames the contexts and the snapshot is refreshed, the same matrix
+        # is a finding until it is pinned.
+        source = """
+            jobs:
+              test:
+                name: Test ${{ matrix.os }}
+                strategy:
+                  matrix:
+                    os: [ubuntu-latest]
+                runs-on: ${{ matrix.os }}
+            """
+        assert floating(source, required=["Test ubuntu-latest"]).findings == []
+        assert len(floating(source, required=["Test ubuntu-26.04"]).findings) == 1
+
+    def test_a_name_that_cannot_be_rendered_holds_nothing(self) -> None:
+        report = floating(
+            """
+            jobs:
+              test:
+                name: Test ${{ matrix.os }}
+                strategy:
+                  matrix: ${{ fromJSON(inputs.matrix) }}
+                runs-on: ubuntu-latest
+            """,
+            required=["Test ubuntu-latest"],
+        )
+        assert len(report.findings) == 1
+
+    def test_the_sweep_reads_the_snapshot_beside_the_workflows(self, tmp_path: Path) -> None:
+        workflows = tmp_path / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        for i in range(wf.MIN_WORKFLOWS):
+            (workflows / f"ok-{i}.yml").write_text(_valid_workflow(i), encoding="utf-8")
+        (workflows / "test.yml").write_text(
+            textwrap.dedent("""
+                name: t
+                on: [push]
+                jobs:
+                  test:
+                    name: Test ${{ matrix.os }}
+                    strategy:
+                      matrix:
+                        os: [ubuntu-latest]
+                    runs-on: ${{ matrix.os }}
+                    timeout-minutes: 5
+                    steps:
+                      - run: echo t
+                """).lstrip(),
+            encoding="utf-8",
+        )
+        # No snapshot: nothing holds the label.
+        assert any("floats" in f.message for f in wf.sweep(workflows).findings)
+        (tmp_path / ".github" / "required-status-checks.json").write_text(
+            '{"contexts": ["Test ubuntu-latest"]}', encoding="utf-8"
+        )
+        report = wf.sweep(workflows)
+        assert not any("floats" in f.message for f in report.findings), messages(report)
+        assert len(report.labels_floating_bound) == 1
 
 
 class TestInlinePythonPayloads:
@@ -1621,7 +1910,7 @@ def _valid_workflow(index: int) -> str:
         on: [push]
         jobs:
           noop:
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-26.04
             timeout-minutes: 5
             steps:
               - run: echo {index}
@@ -1667,6 +1956,43 @@ class TestRepositoryWorkflows:
 
     def test_repository_workflows_pass(self, report: wf.Report) -> None:
         assert report.ok, messages(report)
+
+    def test_every_floating_label_is_held_by_the_ruleset(self, report: wf.Report) -> None:
+        """Measured 2026-11-08: the main ruleset's 55 required contexts render
+        ubuntu-latest, macos-latest and windows-latest into 24 job names from
+        three matrices.  Those seven (job, label) pairs float because pinning
+        them renames a required context; every other job is pinned."""
+        held = {
+            "ci.yml:test: ubuntu-latest",
+            "ci.yml:test: windows-latest",
+            "ci-build-test.yml:c-library: ubuntu-latest",
+            "ci-build-test.yml:c-library: macos-latest",
+            "ci-build-test.yml:python-package: ubuntu-latest",
+            "ci-build-test.yml:python-package: macos-latest",
+            "ci-build-test.yml:python-package: windows-latest",
+        }
+        assert {entry.split(" is in ")[0] for entry in report.labels_floating_bound} == held
+
+    def test_without_the_ruleset_exactly_those_labels_would_float(self) -> None:
+        """The tolerance is the snapshot and nothing else: with an empty
+        required-context list the same seven pairs, and no other job in the
+        tree, are findings."""
+        report = wf.sweep(REPO_ROOT / ".github" / "workflows", required=[])
+        floats = {
+            f"{f.workflow}:{f.location[5:-1]}: {f.message.split(chr(39))[1]}"
+            for f in report.findings
+            if "floats" in f.message
+        }
+        held = {
+            "ci.yml:test: ubuntu-latest",
+            "ci.yml:test: windows-latest",
+            "ci-build-test.yml:c-library: ubuntu-latest",
+            "ci-build-test.yml:c-library: macos-latest",
+            "ci-build-test.yml:python-package: ubuntu-latest",
+            "ci-build-test.yml:python-package: macos-latest",
+            "ci-build-test.yml:python-package: windows-latest",
+        }
+        assert floats == held, messages(report)
 
     def test_every_runner_label_resolved(self, report: wf.Report) -> None:
         # An unresolved label is an unchecked label.  If one appears, either
@@ -1780,8 +2106,44 @@ class TestRunsOnResolution:
         resolved, _ = wf._resolve_runs_on({"group": "g", "labels": ["ubuntu-latest"]}, {})
         assert resolved == ["ubuntu-latest"]
 
-    def test_a_runner_group_without_labels_resolves_to_nothing(self) -> None:
-        assert wf._resolve_runs_on({"group": "g"}, {}) == ([], [])
+    def test_a_runner_group_names_its_label_as_a_string_too(self) -> None:
+        """``labels: ubuntu-latest`` is the same request as ``labels:
+        [ubuntu-latest]``.  The string form used to land in neither list."""
+        resolved, unresolved = wf._resolve_runs_on({"group": "g", "labels": "ubuntu-latest"}, {})
+        assert (resolved, unresolved) == (["ubuntu-latest"], [])
+
+    def test_a_runner_group_without_labels_is_unresolved(self) -> None:
+        """It names no image, so there is nothing to check: reported, where it
+        used to resolve to ``([], [])`` and be reported by nothing."""
+        for raw in ({"group": "g"}, {"group": "g", "labels": []}, {"group": "g", "labels": 3}):
+            resolved, unresolved = wf._resolve_runs_on(raw, {})
+            assert resolved == [] and unresolved == [str(raw)], raw
+
+    def test_a_value_of_no_known_form_is_unresolved(self) -> None:
+        assert wf._resolve_runs_on(7, {}) == ([], ["7"])
+        assert wf._resolve_runs_on(None, {}) == ([], [])
+
+    def test_a_dotted_matrix_reference_resolves_through_the_entries(self) -> None:
+        job = {"strategy": {"matrix": {"cfg": [{"os": "ubuntu-latest"}, {"os": "macos-15"}]}}}
+        assert wf._resolve_runs_on("${{ matrix.cfg.os }}", job) == (
+            ["ubuntu-latest", "macos-15"],
+            [],
+        )
+
+    def test_a_matrix_with_an_entry_it_cannot_read_is_unresolved_whole(self) -> None:
+        """One literal and one entry decided on the runner: a partial answer
+        would count the literal as "the labels" and leave the other unread."""
+        for matrix in (
+            {"os": ["ubuntu-24.04", {"nested": "x"}]},
+            {"os": "${{ fromJSON(inputs.os) }}"},
+            {"os": "${{ fromJSON(inputs.os) }}", "include": [{"os": "ubuntu-24.04"}]},
+            {"os": ["ubuntu-24.04"], "include": "${{ fromJSON(inputs.more) }}"},
+            {"cfg": [{"os": "ubuntu-24.04"}, {"os": ["a", "b"]}]},
+        ):
+            key = "cfg.os" if "cfg" in matrix else "os"
+            reference = "${{ matrix." + key + " }}"
+            resolved, unresolved = wf._resolve_runs_on(reference, {"strategy": {"matrix": matrix}})
+            assert (resolved, unresolved) == ([], [reference]), matrix
 
     def test_a_matrix_reference_resolves_through_the_matrix(self) -> None:
         job = {"strategy": {"matrix": {"os": ["ubuntu-latest", "macos-15"]}}}
@@ -2411,7 +2773,7 @@ class TestTheCommandLineContract:
     ) -> None:
         for index in range(wf.MIN_WORKFLOWS):
             (tmp_path / f"w{index}.yml").write_text(
-                "jobs:\n  b:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+                "jobs:\n  b:\n    runs-on: ubuntu-26.04\n    timeout-minutes: 5\n"
                 "    steps:\n      - run: echo hi\n",
                 encoding="utf-8",
             )
@@ -2421,7 +2783,7 @@ class TestTheCommandLineContract:
     def test_a_directory_with_a_defect_exits_one(self, tmp_path: Path) -> None:
         for index in range(wf.MIN_WORKFLOWS):
             (tmp_path / f"w{index}.yml").write_text(
-                "jobs:\n  b:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+                "jobs:\n  b:\n    runs-on: ubuntu-26.04\n    timeout-minutes: 5\n"
                 "    steps:\n      - run: echo hi\n",
                 encoding="utf-8",
             )
@@ -2436,7 +2798,7 @@ class TestTheCommandLineContract:
     ) -> None:
         for index in range(wf.MIN_WORKFLOWS):
             (tmp_path / f"w{index}.yml").write_text(
-                "jobs:\n  b:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+                "jobs:\n  b:\n    runs-on: ubuntu-26.04\n    timeout-minutes: 5\n"
                 "    steps:\n      - run: echo hi\n",
                 encoding="utf-8",
             )
@@ -2470,36 +2832,70 @@ class TestTheCommandLineContract:
 
 class TestTheCuratedTablesAreWhatTheySay:
     def test_the_supported_runner_labels(self) -> None:
+        # The runner-images README's "Available Images" table on 2026-11-08,
+        # without its preview labels (xcode-27*).
         assert wf.SUPPORTED_LABELS == frozenset(
             {
                 "ubuntu-latest",
+                "ubuntu-26.04",
                 "ubuntu-24.04",
                 "ubuntu-22.04",
+                "ubuntu-slim",
+                "ubuntu-26.04-arm",
                 "ubuntu-24.04-arm",
                 "ubuntu-22.04-arm",
                 "macos-latest",
                 "macos-26",
+                "macos-26-xlarge",
                 "macos-15",
-                "macos-14",
+                "macos-15-xlarge",
+                "macos-latest-large",
                 "macos-26-intel",
+                "macos-26-large",
                 "macos-15-intel",
+                "macos-15-large",
                 "windows-latest",
                 "windows-2025",
+                "windows-2025-vs2026",
                 "windows-2022",
+                "windows-11-arm",
+                "windows-11-vs2026-arm",
             }
         )
 
     def test_the_retired_runner_labels_and_their_replacements(self) -> None:
         macos = "macos-15-intel (Intel x86_64) or macos-15 (Apple Silicon arm64)"
         assert wf.RETIRED_LABELS == {
+            "macos-14": "macos-15 or macos-26 (Apple Silicon arm64)",
+            "macos-14-xlarge": "macos-15-xlarge or macos-26-xlarge (Apple Silicon arm64)",
+            "macos-14-large": "macos-15-intel or macos-26-intel (Intel x86_64)",
             "macos-13": macos,
             "macos-12": macos,
             "macos-11": macos,
-            "ubuntu-20.04": "ubuntu-24.04 or ubuntu-latest",
-            "ubuntu-18.04": "ubuntu-24.04 or ubuntu-latest",
-            "windows-2019": "windows-2025 or windows-latest",
-            "windows-2016": "windows-2025 or windows-latest",
+            "ubuntu-20.04": "ubuntu-26.04 or ubuntu-24.04",
+            "ubuntu-18.04": "ubuntu-26.04 or ubuntu-24.04",
+            "windows-2019": "windows-2025 or windows-2025-vs2026",
+            "windows-2016": "windows-2025 or windows-2025-vs2026",
         }
+
+    def test_no_replacement_is_a_floating_label(self) -> None:
+        """A remedy that said ``ubuntu-latest`` would send the reader straight
+        into the floating-label finding."""
+        for retired, replacement in wf.RETIRED_LABELS.items():
+            assert "-latest" not in replacement, retired
+
+    def test_the_floating_label_images(self) -> None:
+        # Read from the Runner Image group of the job logs on runs 42503992041,
+        # 42503992064 and 42503992236 (pull request #434), 2026-11-08.
+        assert wf.FLOATING_LABEL_IMAGE == {
+            "ubuntu-latest": "ubuntu-26.04",
+            "macos-latest": "macos-26",
+            "macos-latest-large": "macos-26-intel",
+            "windows-latest": "windows-2025-vs2026",
+        }
+        for label, image in wf.FLOATING_LABEL_IMAGE.items():
+            assert wf._is_floating(label), label
+            assert image in wf.SUPPORTED_LABELS and not wf._is_floating(image), image
 
     def test_every_replacement_names_a_supported_label(self) -> None:
         """The remedy has to be actionable: a replacement naming an image that
@@ -2668,6 +3064,7 @@ class TestCountersStartAtZero:
             "gate_required_jobs_checked",
             "gated_binaries_checked",
             "payloads_checked",
+            "build_targets_checked",
         ):
             assert getattr(report, field) == 0, field
         assert report.findings == []
@@ -2941,7 +3338,6 @@ class TestTheGateRunsAsCiRunsIt:
         """CI runs `python tools/check_workflow_commands.py`.  If the script
         entry point stopped dispatching to main() the process would exit 0
         having checked nothing."""
-        import subprocess
         import sys
 
         result = subprocess.run(
@@ -3363,7 +3759,6 @@ class TestSmallDetectorContracts:
         assert "AMA_ENABLE_DUDECT" in report.findings[0].message
 
     def test_the_command_line_describes_itself(self) -> None:
-        import subprocess
         import sys
 
         result = subprocess.run(
@@ -3376,3 +3771,435 @@ class TestSmallDetectorContracts:
         assert result.returncode == 0
         assert "Verify GitHub Actions runner labels" in result.stdout
         assert "directory of workflow files to check" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# A build target a workflow names is one the tree declares.
+#
+# On 2026-12-05 the benchmark job's harness step was edited to build the
+# shared library as well, under the name `ama_cryptography`.  The target is
+# `ama_cryptography_shared`; the build stopped at the unknown name and the
+# step ran nothing (job 145771639598).  `check_cmake_build_targets` reads the
+# declared targets from the CMake files and holds every `--target` to them.
+#
+# Labels (AGENTS.md section 6.4).  Every row below is a PIN unless it says
+# otherwise: each fails under at least one of the twenty mutations of the
+# check recorded in CHANGELOG, 2026-12-05 ("A build target that did not
+# exist").  The comparison against CMake's own target list is the row that
+# does not test the reader against itself.
+# ---------------------------------------------------------------------------
+
+
+class TestBuildTargetsNameSomethingTheTreeBuilds:
+    @staticmethod
+    def _tree(tmp_path: Path) -> Path:
+        (tmp_path / ".github" / "workflows").mkdir(parents=True)
+        (tmp_path / "CMakeLists.txt").write_text(
+            textwrap.dedent("""\
+                project(demo C)
+                add_library(demo_shared SHARED a.c)   # the library
+                add_library(demo_static
+                    STATIC
+                    a.c)
+                # add_executable(commented_out a.c)
+                #[[ add_executable(in_a_bracket_comment a.c) ]]
+                message(STATUS "add_executable(in_a_string a.c)")
+                add_custom_target(docs COMMAND true)
+                ADD_EXECUTABLE(upper_case a.c)
+                if(DEMO_FUZZ)
+                    add_subdirectory(fuzz)
+                endif()
+                add_subdirectory(tests/c)
+                """),
+            encoding="utf-8",
+        )
+        (tmp_path / "tests" / "c").mkdir(parents=True)
+        (tmp_path / "tests" / "c" / "CMakeLists.txt").write_text(
+            textwrap.dedent("""\
+                macro(add_demo_test test_name test_source)
+                    add_executable(${test_name} ${test_source})
+                endmacro()
+                function(add_demo_probe label test_name)
+                    add_demo_test(${test_name} ${test_name}.c)
+                endfunction()
+                add_demo_test(test_one one.c)
+                add_demo_probe("a probe" test_probe)
+                foreach(_fe fe51 fe64)
+                    add_library(equiv_${_fe} OBJECT e.c)
+                endforeach()
+                foreach(_name IN LISTS NOT_SET_ANYWHERE)
+                    add_executable(dynamic_${_name} d.c)
+                endforeach()
+                """),
+            encoding="utf-8",
+        )
+        (tmp_path / "fuzz").mkdir()
+        (tmp_path / "fuzz" / "CMakeLists.txt").write_text(
+            textwrap.dedent("""\
+                set(FUZZ_TARGETS
+                    fuzz_a   # the first
+                    fuzz_b)
+                list(APPEND MORE_TARGETS fuzz_c)
+                macro(add_fuzz_target target_name source_file)
+                    add_executable(${target_name} ${source_file})
+                endmacro()
+                foreach(target ${FUZZ_TARGETS})
+                    add_fuzz_target(${target} ${target}.c)
+                endforeach()
+                foreach(target IN LISTS MORE_TARGETS ITEMS fuzz_d)
+                    add_fuzz_target(${target} ${target}.c)
+                endforeach()
+                """),
+            encoding="utf-8",
+        )
+        return tmp_path / ".github" / "workflows" / "test.yml"
+
+    @staticmethod
+    def _job(run: str, matrix: dict[str, object] | None = None) -> dict[str, object]:
+        job: dict[str, object] = {"runs-on": "ubuntu-26.04", "steps": [{"run": run}]}
+        if matrix is not None:
+            job["strategy"] = {"matrix": matrix}
+        return {"jobs": {"build": job}}
+
+    def _check(
+        self, tmp_path: Path, run: str, matrix: dict[str, object] | None = None
+    ) -> wf.Report:
+        report = wf.Report()
+        wf.check_cmake_build_targets(self._tree(tmp_path), self._job(run, matrix), report)
+        return report
+
+    # -- the defect, and its repair ------------------------------------------
+
+    def test_the_library_s_own_name_is_not_a_target(self, tmp_path: Path) -> None:
+        """The step as it was pushed: three names, the first of them the
+        project's name and no target."""
+        report = self._check(
+            tmp_path,
+            'cmake --build build-harness --target demo test_one test_probe -j"$(nproc)"',
+        )
+        assert len(report.findings) == 1, messages(report)
+        finding = report.findings[0]
+        assert "--target demo`" in finding.message
+        assert finding.location == "jobs.build.steps[0]"
+        assert "demo_shared, demo_static" in finding.remedy
+        assert report.build_targets_checked == 3
+
+    def test_the_declared_names_pass(self, tmp_path: Path) -> None:
+        report = self._check(
+            tmp_path,
+            'cmake --build build-harness --target demo_shared test_one test_probe -j"$(nproc)"',
+        )
+        assert report.findings == [], messages(report)
+        assert report.build_targets_checked == 3
+
+    def test_every_name_after_target_is_judged_not_only_the_first(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b --target demo_shared test_one test_two")
+        assert len(report.findings) == 1, messages(report)
+        assert "--target test_two`" in report.findings[0].message
+
+    def test_the_short_option_is_read_too(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b -t test_two")
+        assert len(report.findings) == 1, messages(report)
+
+    def test_each_target_option_of_one_command_is_read(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b --target test_one -j4 --target test_two")
+        assert len(report.findings) == 1, messages(report)
+        assert report.build_targets_checked == 2
+
+    def test_a_build_behind_a_wrapper_is_still_a_build(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "time /usr/bin/cmake --build b --target test_two")
+        assert len(report.findings) == 1, messages(report)
+
+    def test_a_build_split_over_lines_is_one_command(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b \\\n  --target test_two \\\n  -j4\n")
+        assert len(report.findings) == 1, messages(report)
+
+    # -- what ends the list of names -----------------------------------------
+
+    @pytest.mark.parametrize(
+        "tail",
+        ["-j4", "--parallel", "--config Release", "2>&1 | tee build.log", "> build.log", "&& ls"],
+    )
+    def test_what_follows_the_names_is_not_a_name(self, tmp_path: Path, tail: str) -> None:
+        report = self._check(tmp_path, f"cmake --build b --target test_one {tail}")
+        assert report.findings == [], messages(report)
+        assert report.build_targets_checked == 1
+
+    def test_an_option_between_two_names_ends_the_list(self, tmp_path: Path) -> None:
+        """`--config Release` after the names: `Release` is the option's
+        value, and reading on would make a target of it."""
+        report = self._check(tmp_path, "cmake --build b --target test_one --config Release")
+        assert report.build_targets_checked == 1
+
+    def test_target_with_no_name_is_reported(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b --target -j4")
+        assert len(report.findings) == 1, messages(report)
+        assert "names no target" in report.findings[0].message
+        assert report.build_targets_checked == 0
+
+    # -- what is not a build -------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "run",
+        [
+            "python tools/ct_gate.py --build build --target test_two",
+            "# cmake --build b --target test_two",
+            "cmake -B b -DCMAKE_BUILD_TYPE=Release --target test_two",
+            "cat <<'EOF'\ncmake --build b --target test_two\nEOF",
+            "cmake --build b -j4",
+            "cmake -B b --target test_two\ncmake --build b",
+        ],
+        ids=[
+            "another-tool",
+            "a-comment",
+            "a-configure",
+            "a-here-document",
+            "no-target",
+            "a-configure-beside-a-build",
+        ],
+    )
+    def test_a_command_that_builds_no_named_target_is_not_judged(
+        self, tmp_path: Path, run: str
+    ) -> None:
+        """A step with no `--build` in it is not tokenized at all, so the
+        configure row alone passes with or without the per-command test; the
+        last row is the one that holds it (section 6.3)."""
+        report = self._check(tmp_path, run)
+        assert report.findings == [], messages(report)
+        assert report.build_targets_checked == 0
+
+    # -- names that are not written out --------------------------------------
+
+    def test_a_matrix_name_is_every_value_the_matrix_gives_it(self, tmp_path: Path) -> None:
+        report = self._check(
+            tmp_path,
+            "cmake --build b --target ${{ matrix.target }} -j4",
+            {"target": ["fuzz_a", "fuzz_nope", "fuzz_d"]},
+        )
+        assert len(report.findings) == 1, messages(report)
+        assert "--target fuzz_nope`" in report.findings[0].message
+        assert report.build_targets_checked == 3
+
+    def test_a_matrix_name_from_include_entries_is_read(self, tmp_path: Path) -> None:
+        report = self._check(
+            tmp_path,
+            "cmake --build b --target ${{matrix.cfg.target}}",
+            {"include": [{"cfg": {"target": "fuzz_b"}}, {"cfg": {"target": "fuzz_c"}}]},
+        )
+        assert report.findings == [], messages(report)
+        assert report.build_targets_checked == 2
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "${{ matrix.target }}",
+            "${{ inputs.target }}",
+            "$target",
+            '"${target}"',
+            "test_${{ matrix.target }}",
+            "`pick-a-target`",
+            "$(pick-a-target)",
+        ],
+    )
+    def test_a_name_that_cannot_be_read_is_a_finding_not_a_pass(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        """The first row is a matrix reference in a job whose matrix has no
+        such dimension."""
+        report = self._check(tmp_path, f"cmake --build b --target {name}", {"os": ["a"]})
+        assert len(report.findings) == 1, messages(report)
+        assert "cannot be read" in report.findings[0].message
+        assert report.build_targets_checked == 0
+
+    def test_an_unreadable_name_is_shown_as_it_was_written(self, tmp_path: Path) -> None:
+        report = self._check(tmp_path, "cmake --build b --target ${{  inputs.target  }}")
+        assert "--target ${{ inputs.target }}`" in report.findings[0].message
+        assert "\x00" not in messages(report)
+
+    # -- what the CMake files declare ----------------------------------------
+
+    def test_the_declared_set_is_exactly_what_the_files_declare(self, tmp_path: Path) -> None:
+        self._tree(tmp_path)
+        targets = wf.cmake_declared_targets(tmp_path)
+        assert targets.declared == {
+            "demo_shared",
+            "demo_static",
+            "docs",
+            "upper_case",
+            "test_one",
+            "test_probe",
+            "equiv_fe51",
+            "equiv_fe64",
+            "fuzz_a",
+            "fuzz_b",
+            "fuzz_c",
+            "fuzz_d",
+        }
+        assert targets.unreadable == ["tests/c/CMakeLists.txt: dynamic_${_name}"]
+
+    @pytest.mark.parametrize(
+        "name", ["commented_out", "in_a_bracket_comment", "in_a_string", "dynamic_x", "a.c"]
+    )
+    def test_what_only_looks_like_a_declaration_is_not_a_target(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        report = self._check(tmp_path, f"cmake --build b --target {name}")
+        assert len(report.findings) == 1, messages(report)
+
+    def test_a_finding_says_what_could_not_be_read(self, tmp_path: Path) -> None:
+        """A target whose declaration this cannot read is reported; the
+        message has to say that the reader, not the workflow, may be short."""
+        report = self._check(tmp_path, "cmake --build b --target dynamic_x")
+        assert "1 declaration(s) could not be read" in report.findings[0].message
+        assert "dynamic_${_name}" in report.findings[0].message
+
+    def test_a_directory_the_tree_never_adds_declares_nothing(self, tmp_path: Path) -> None:
+        self._tree(tmp_path)
+        (tmp_path / "stray").mkdir()
+        (tmp_path / "stray" / "CMakeLists.txt").write_text(
+            "add_executable(stray_tool s.c)\n", encoding="utf-8"
+        )
+        assert "stray_tool" not in wf.cmake_declared_targets(tmp_path).declared
+
+    def test_the_targets_a_generator_defines_are_these_four(self) -> None:
+        """Read from `--target help` under Ninja and Unix Makefiles on
+        2026-12-05.  A name added to the set is a name no build is asked to
+        prove, so the set is restated here."""
+        assert frozenset({"all", "clean", "install", "test"}) == wf._CMAKE_GENERATED_TARGETS
+
+    @pytest.mark.parametrize("name", ["all", "clean", "install", "test"])
+    def test_a_generated_target_passes(self, tmp_path: Path, name: str) -> None:
+        report = self._check(tmp_path, f"cmake --build b --target {name}")
+        assert report.findings == [], messages(report)
+
+    # -- the reader of CMake's syntax ----------------------------------------
+
+    def test_invocations_are_read_with_their_arguments(self) -> None:
+        text = textwrap.dedent("""\
+            # leading comment (with parens)
+            set(NAMES one "two words" three;four)   # trailing
+            if((A AND B) OR NOT C)
+                message("a \\"quoted\\" ) paren" [=[ a ]] bracket ]=] tail)
+            endif()
+            Add_Library(x${suffix}
+                STATIC   # mid-call comment )
+                a.c)
+            """)
+        assert wf.cmake_invocations(text) == [
+            ("set", ["NAMES", "one", "two words", "three", "four"]),
+            ("if", ["(", "A", "AND", "B", ")", "OR", "NOT", "C"]),
+            ("message", ['a \\"quoted\\" ) paren', " a ]] bracket ", "tail"]),
+            ("endif", []),
+            ("add_library", ["x${suffix}", "STATIC", "a.c"]),
+        ]
+
+    def test_an_unterminated_call_ends_the_file_without_a_loop(self) -> None:
+        assert wf.cmake_invocations("set(A b\n#[[ never closed") == [("set", ["A", "b"])]
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [
+            (["v", "a", "b"], ["a", "b"]),
+            (["v", "${KNOWN}", "c"], ["x", "y", "c"]),
+            (["v", "IN", "LISTS", "KNOWN"], ["x", "y"]),
+            (["v", "IN", "ITEMS", "a", "${KNOWN}"], ["a", "x", "y"]),
+            (["v", "IN", "LISTS", "KNOWN", "ITEMS", "z"], ["x", "y", "z"]),
+            (["v", "LISTS", "ITEMS"], ["LISTS", "ITEMS"]),
+            (["v"], []),
+            (["v", "RANGE", "3"], None),
+            (["v", "${UNKNOWN}"], None),
+            (["v", "pre_${KNOWN}"], None),
+            (["v", "IN", "LISTS", "UNKNOWN"], None),
+            (["v", "IN", "ZIP_LISTS", "KNOWN"], None),
+        ],
+    )
+    def test_what_a_foreach_gives_its_variable(
+        self, arguments: list[str], expected: list[str] | None
+    ) -> None:
+        assert wf._foreach_items(arguments, {"KNOWN": ["x", "y"]}) == expected
+
+    def test_a_list_is_only_the_literal_values_before_its_keywords(self) -> None:
+        calls = wf.cmake_invocations(textwrap.dedent("""\
+            set(A a1 a2 CACHE STRING "doc")
+            set(B b1 PARENT_SCOPE)
+            set(C ${A} c1)
+            set(D)
+            list(APPEND A a3)
+            list(REMOVE_ITEM A a1)
+            """))
+        assert wf._cmake_list_values(calls) == {"A": ["a1", "a2", "a3"], "B": ["b1"]}
+
+    # -- this repository -----------------------------------------------------
+
+    def test_the_step_as_pushed_fails_on_this_tree(self) -> None:
+        """94408c6's harness step, against the real CMake files."""
+        path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        report = wf.Report()
+        wf.check_cmake_build_targets(
+            path,
+            self._job(
+                "cmake --build build-harness --target ama_cryptography test_stack_scrub "
+                'test_stack_wipe_coverage -j"$(nproc)"'
+            ),
+            report,
+        )
+        assert len(report.findings) == 1, messages(report)
+        assert "--target ama_cryptography`" in report.findings[0].message
+        assert "ama_cryptography_shared" in report.findings[0].remedy
+        assert report.build_targets_checked == 3
+
+    def test_the_workflows_name_targets_and_every_one_is_declared(self) -> None:
+        """Non-vacuity: measured 2026-12-05, the workflows name 48 targets
+        (14 written out, 34 through the two fuzzing matrices).  It was 52
+        while the MinGW lane named four test targets; that lane builds the
+        whole tree now, which names none."""
+        report = wf.sweep(REPO_ROOT / ".github" / "workflows")
+        assert report.ok, messages(report)
+        assert report.build_targets_checked >= 48
+
+    def test_every_declaration_in_this_tree_can_be_read(self) -> None:
+        """An unreadable declaration is a target the check would refuse."""
+        targets = wf.cmake_declared_targets(REPO_ROOT)
+        assert targets.unreadable == []
+        assert {"ama_cryptography_shared", "ama_cryptography_static", "ama_cryptography_test"} < (
+            targets.declared
+        )
+        assert "ama_cryptography" not in targets.declared
+
+    def test_the_reader_finds_every_target_cmake_itself_reports(self, tmp_path: Path) -> None:
+        """The one row that does not test the reader against itself: configure
+        this tree, ask CMake's File API which targets exist, and require each
+        to be in the set read from the files.  The reverse need not hold: the
+        files declare targets under options this configure leaves off."""
+        cmake = shutil.which("cmake")
+        compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        generator = (
+            "Ninja" if shutil.which("ninja") else "Unix Makefiles" if shutil.which("make") else None
+        )
+        if cmake is None or compiler is None or generator is None:
+            pytest.skip("cmake, a C compiler and ninja or make are required to configure the tree")
+        build = tmp_path / "build"
+        query = build / ".cmake" / "api" / "v1" / "query"
+        query.mkdir(parents=True)
+        (query / "codemodel-v2").write_text("", encoding="utf-8")
+        configured = subprocess.run(
+            [
+                cmake,
+                *("-S", str(REPO_ROOT), "-B", str(build), "-G", generator),
+                *("-DCMAKE_BUILD_TYPE=Release", "-DAMA_BUILD_TESTS=ON", "-DAMA_BUILD_EXAMPLES=ON"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert configured.returncode == 0, configured.stdout[-2000:] + configured.stderr[-2000:]
+        replies = list((build / ".cmake" / "api" / "v1" / "reply").glob("codemodel-v2-*.json"))
+        assert len(replies) == 1
+        model = json.loads(replies[0].read_text(encoding="utf-8"))
+        reported = {
+            target["name"]
+            for configuration in model["configurations"]
+            for target in configuration["targets"]
+        }
+        assert len(reported) >= 100, sorted(reported)
+        assert reported - wf.cmake_declared_targets(REPO_ROOT).declared == set()

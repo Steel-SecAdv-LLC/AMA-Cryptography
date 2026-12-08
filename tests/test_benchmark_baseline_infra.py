@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 # One import style throughout: the module object.  This file also patches
 # attributes on the module (monkeypatch through the "benchmarks.benchmark_runner"
@@ -1289,6 +1292,312 @@ class TestTheRecordNamesHowTheMeasuredLibraryWasBuilt:
 
     def test_the_report_carries_the_row(self) -> None:
         assert "build_configuration" in br.generate_report([])["provenance"]
+
+
+class TestARunCanRequireTheBuildItsBaselineDescribes:
+    """``--require-build-option``: the floors describe one build, so measure that one.
+
+    The benchmark job built the library twice: with ``-march=native`` in
+    ``./build`` and, through ``pip install -e``, as setup.py builds it.  Its
+    comments said the figures were the first one's.  They were the second's
+    (the package loads the copy in its own directory first; the provenance of
+    run 47530308051 records ``-DAMA_ENABLE_NATIVE_ARCH=OFF (from
+    build/python-cmake)`` on both architectures), and the baselines were
+    measured on that.  Which of the two the package loads is a search order,
+    and nothing failed if it changed: the floors would have been compared
+    with another library's figures.  The runner knows the configuration of
+    what it loaded, by digest, and with this flag refuses to measure anything
+    else.
+
+    Every row here is a PIN but the two that measure (CHANGELOG, 2026-12-05,
+    seven mutations): the helper answering "nothing unmet" fails eight rows,
+    ``main`` without the check fails the two refusals, and the job without
+    the flag, or with a second configure, fails the workflow row.  The two
+    rows in which the run goes on to measure failed under none of them: they
+    hold that the flag refuses only what it should, and are SMOKE.
+    """
+
+    RECORDED = (
+        "GNU 13.3.0; cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS= "
+        "'-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG' -DAMA_ENABLE_AVX512=OFF "
+        "-DAMA_ENABLE_NATIVE_ARCH=OFF -DAMA_USE_NATIVE_PQC=ON (from build/python-cmake)"
+    )
+
+    def test_an_option_the_configuration_records_is_met(self) -> None:
+        assert br.unmet_build_options(self.RECORDED, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == []
+        assert (
+            br.unmet_build_options(
+                self.RECORDED, ["AMA_ENABLE_NATIVE_ARCH=OFF", "CMAKE_BUILD_TYPE=Release"]
+            )
+            == []
+        )
+        assert br.unmet_build_options(self.RECORDED, []) == []
+
+    def test_another_value_of_the_option_is_not(self) -> None:
+        host_tuned = self.RECORDED.replace("NATIVE_ARCH=OFF", "NATIVE_ARCH=ON")
+        assert br.unmet_build_options(host_tuned, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+        assert br.unmet_build_options(
+            host_tuned, ["CMAKE_BUILD_TYPE=Release", "AMA_ENABLE_NATIVE_ARCH=OFF"]
+        ) == ["AMA_ENABLE_NATIVE_ARCH=OFF"], "only what is unmet is reported"
+
+    @pytest.mark.parametrize(
+        "option",
+        [
+            "AMA_ENABLE_NATIVE_ARCH=OF",  # a prefix of the value
+            "ENABLE_NATIVE_ARCH=OFF",  # a suffix of the name
+            "AMA_ENABLE_NATIVE_ARCH",  # the name alone
+            "NDEBUG",  # a flag inside a quoted CMAKE_C_FLAGS value, not an option
+            "CMAKE_C_FLAGS_RELEASE=-O3",  # part of a quoted value
+            "AMA_ENABLE_SVE2=OFF",  # an option the line does not list
+        ],
+    )
+    def test_only_a_whole_recorded_argument_meets_an_option(self, option: str) -> None:
+        assert br.unmet_build_options(self.RECORDED, [option]) == [option]
+
+    def test_a_quoted_value_is_one_argument(self) -> None:
+        assert br.unmet_build_options(self.RECORDED, ["CMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"]) == []
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            "build/probe -DAMA_ENABLE_NATIVE_ARCH=OFF extra",
+            "-DAMA_ENABLE_NATIVE_ARCH=OFF",
+            "x) cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from y",
+            "it's -DAMA_ENABLE_NATIVE_ARCH=OFF",  # and an unbalanced quote after the arguments
+        ],
+    )
+    def test_the_build_directory_is_not_read_as_arguments(self, where: str) -> None:
+        """PIN (review of 3a7bd9a): the line ends with the tree's path, and a
+        path is not a configure argument whatever it spells."""
+        host_tuned = self.RECORDED.replace("NATIVE_ARCH=OFF", "NATIVE_ARCH=ON").replace(
+            "build/python-cmake", where
+        )
+        assert where in host_tuned
+        assert br.unmet_build_options(host_tuned, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+        assert br.unmet_build_options(host_tuned, ["AMA_ENABLE_NATIVE_ARCH=ON"]) == []
+
+    def test_a_tree_named_like_an_option_is_described_and_still_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """The same, through the function that writes the line: a tree
+        outside the checkout is named by its directory, spaces and all."""
+        tree = tmp_path / "probe -DAMA_ENABLE_NATIVE_ARCH=OFF extra"
+        tree.mkdir()
+        entries = {
+            "CMAKE_BUILD_TYPE": ("STRING", "Release"),
+            "CMAKE_C_FLAGS": ("STRING", ""),
+            "CMAKE_C_FLAGS_RELEASE": ("STRING", "-O3 -DNDEBUG"),
+            "AMA_ENABLE_NATIVE_ARCH": ("BOOL", "ON"),
+        }
+        configuration = br._describe_cmake_tree(tree, entries, "GNU 13.3.0")
+        assert "-DAMA_ENABLE_NATIVE_ARCH=OFF extra" in configuration
+        assert br.unmet_build_options(configuration, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+        assert (
+            br.unmet_build_options(
+                configuration, ["AMA_ENABLE_NATIVE_ARCH=ON", "CMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG"]
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            "cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # no compiler before it
+            "; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # nor here
+            "GNU 13.3.0; -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",  # no cmake
+            "GNU 13.3.0; cmake (from build -DAMA_ENABLE_NATIVE_ARCH=OFF)",  # no arguments
+        ],
+    )
+    def test_a_line_without_its_shape_records_nothing(self, configuration: str) -> None:
+        assert br.unmet_build_options(configuration, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+
+    @pytest.mark.parametrize(
+        "configuration",
+        [
+            br.BUILD_CONFIGURATION_NOT_RECORDED + ": no native library was loaded",
+            # The sentence names the option; it is still not a record of it.
+            br.BUILD_CONFIGURATION_NOT_RECORDED + ": -DAMA_ENABLE_NATIVE_ARCH=OFF",
+            "GNU 13.3.0; cmake '-DCMAKE_C_FLAGS=-O3 -DAMA_ENABLE_NATIVE_ARCH=OFF",  # unbalanced
+            # Unbalanced after an argument that was read: a damaged line, not a shorter one.
+            "GNU 13.3.0; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF '-DCMAKE_C_FLAGS=-O3",
+            # The sentence, with a configure line inside it.
+            br.BUILD_CONFIGURATION_NOT_RECORDED
+            + ": GNU 13.3.0; cmake -DAMA_ENABLE_NATIVE_ARCH=OFF (from build)",
+        ],
+    )
+    def test_a_configuration_that_is_not_recorded_meets_nothing(self, configuration: str) -> None:
+        assert br.unmet_build_options(configuration, ["AMA_ENABLE_NATIVE_ARCH=OFF"]) == [
+            "AMA_ENABLE_NATIVE_ARCH=OFF"
+        ]
+
+    def _main(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        configuration: str,
+        *required: str,
+    ) -> tuple[int, list[str]]:
+        measured: list[str] = []
+
+        def run_all(baseline: object, verbose: bool = False) -> list[br.BenchmarkResult]:
+            measured.append("run")
+            return []
+
+        monkeypatch.setattr(br, "run_all_benchmarks", run_all)
+        monkeypatch.setattr(br, "capture_dispatch_report", lambda: "stub")
+        monkeypatch.setattr(br, "_DISPATCH_REPORT", None)
+        monkeypatch.setattr(br, "_TREE_STATE", None)
+        monkeypatch.setattr(br, "_native_build_configuration", lambda: configuration)
+        path = tmp_path / "baseline.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "metadata": {"runner_cpu_class": "x86_64"},
+                    "thresholds": {"regression_threshold_percent": 10},
+                    "benchmarks": {},
+                    "pqc_benchmarks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        argv = ["benchmark_runner.py", "--baseline", str(path)]
+        for option in required:
+            argv += ["--require-build-option", option]
+        monkeypatch.setattr(sys, "argv", argv)
+        return br.main(), measured
+
+    def test_a_host_tuned_library_is_refused_before_anything_is_measured(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        host_tuned = self.RECORDED.replace("NATIVE_ARCH=OFF", "NATIVE_ARCH=ON").replace(
+            "build/python-cmake", "build"
+        )
+        status, measured = self._main(
+            monkeypatch, tmp_path, host_tuned, "AMA_ENABLE_NATIVE_ARCH=OFF"
+        )
+        out = capsys.readouterr().out
+        assert status == 2, out
+        assert measured == [], "the refusal comes before the first figure"
+        assert "not recorded for it: -DAMA_ENABLE_NATIVE_ARCH=OFF" in out, out
+        assert "-DAMA_ENABLE_NATIVE_ARCH=ON" in out and "(from build)" in out, out
+
+    def test_a_library_of_unrecorded_configuration_is_refused(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        unrecorded = br.BUILD_CONFIGURATION_NOT_RECORDED + ": no CMake build tree searched"
+        status, measured = self._main(
+            monkeypatch, tmp_path, unrecorded, "AMA_ENABLE_NATIVE_ARCH=OFF"
+        )
+        assert status == 2 and measured == [], capsys.readouterr().out
+
+    def test_the_required_build_is_measured(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _status, measured = self._main(
+            monkeypatch, tmp_path, self.RECORDED, "AMA_ENABLE_NATIVE_ARCH=OFF"
+        )
+        assert measured == ["run"]
+
+    def test_a_run_that_requires_nothing_is_not_asked_how_it_was_built(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        unrecorded = br.BUILD_CONFIGURATION_NOT_RECORDED + ": no CMake build tree searched"
+        _status, measured = self._main(monkeypatch, tmp_path, unrecorded)
+        assert measured == ["run"], "a local run without the flag still measures"
+
+    def test_the_benchmark_job_requires_the_build_its_baselines_were_measured_on(self) -> None:
+        """The flag is on CI's command line, and the job builds no second
+        library for the package to find: one configure, the harness tree."""
+        workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        start = workflow.index("\n  benchmark-regression:\n")
+        job = workflow[start : workflow.index("\n  constant-time-check:\n", start)]
+        command = job[job.index("python benchmarks/benchmark_runner.py") :]
+        command = command[: command.index("\n\n")]
+        assert "--require-build-option AMA_ENABLE_NATIVE_ARCH=OFF \\\n" in command, command
+        configures = re.findall(r"^\s+cmake -B (\S+)", job, re.M)
+        assert configures == ["build-harness"], configures
+        assert "pip install -e" in job, "the measured library is the one pip builds"
+
+
+class TestTheHarnessTreeRunsTheReturnAddressTest:
+    """``test_pac_ret_epilogue`` pins a correction only gcc up to 14.2 needs.
+
+    The lanes that run ``ctest`` for AArch64 cross-compile with ubuntu-26.04's
+    gcc 15.2, which emits one authentication and so runs the test's build and
+    refusal rows as SMOKE (measured 2026-12-05).  The hosted AArch64 runner's
+    own gcc is 13.3, and the benchmark job's harness tree is the one tree CI
+    configures with it.  These rows hold the test to that tree: each failed
+    when the thing it names was taken out of the workflow (CHANGELOG,
+    2026-12-05), so each is a PIN of the wiring.  That the image's gcc still
+    has the defect is not something a file can say; the lane's log does.
+    ``ctest`` exits 0 when its pattern matches nothing (measured, cmake
+    4.5.1: 0 without ``--no-tests=error``, 8 with it), which is why the
+    option is part of what is held.
+    """
+
+    @staticmethod
+    def _job() -> dict[str, Any]:
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        job = workflow["jobs"]["benchmark-regression"]
+        assert isinstance(job, dict)
+        return job
+
+    def _harness_commands(self) -> list[list[str]]:
+        steps = [
+            step["run"]
+            for step in self._job()["steps"]
+            if "cmake -B build-harness" in (step.get("run") or "")
+        ]
+        assert len(steps) == 1, f"{len(steps)} steps configure build-harness"
+        joined = steps[0].replace("\\\n", " ")
+        return [shlex.split(line) for line in joined.splitlines() if line.strip()]
+
+    def test_the_harness_step_runs_the_test_and_fails_if_it_is_not_there(self) -> None:
+        commands = self._harness_commands()
+        runs = [command for command in commands if command[0] == "ctest"]
+        assert runs == [
+            [
+                "ctest",
+                *("--test-dir", "build-harness"),
+                *("-R", "^test_pac_ret_epilogue$"),
+                "--no-tests=error",
+                "--verbose",
+            ]
+        ], runs
+
+    def test_the_harness_tree_registers_tests(self) -> None:
+        """Without ``AMA_BUILD_TESTS`` the tree has no test of that name, and
+        ``--no-tests=error`` is what would say so."""
+        configure = self._harness_commands()[0]
+        assert configure[:3] == ["cmake", "-B", "build-harness"], configure
+        assert "-DAMA_BUILD_TESTS=ON" in configure
+        assert "-DAMA_ENABLE_NATIVE_ARCH=ON" in configure
+        registered = (REPO_ROOT / "tests" / "c" / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert "add_test(NAME test_pac_ret_epilogue\n" in registered
+
+    def test_the_aarch64_leg_is_the_image_whose_compiler_has_the_defect(self) -> None:
+        """ubuntu-24.04-arm ships gcc 13.3.  A move of this leg to another
+        image is a change to what the test's PIN rests on, and is made here
+        too, with the new image's compiler measured."""
+        legs = self._job()["strategy"]["matrix"]["include"]
+        arm = [leg["os"] for leg in legs if leg["runner_cpu_class"] == "aarch64"]
+        assert arm == ["ubuntu-24.04-arm"], arm
 
 
 class TestBothRecordsCarryProvenance:

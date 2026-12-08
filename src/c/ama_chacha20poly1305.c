@@ -18,10 +18,13 @@
  * - Conforms to RFC 8439 (supersedes RFC 7539)
  */
 
+#include "internal/ama_string_ops.h"  /* first: no vector register holds what memcpy/memset move */
 #include "../include/ama_cryptography.h"
 #include "../include/ama_dispatch.h"
 #include "../include/ama_uint128.h"
 #include "internal/ama_ct_barrier.h"
+#include "internal/ama_stack_wipe.h"
+#include "internal/ama_ct_declassify.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -596,8 +599,13 @@ static void poly1305_final(poly1305_ctx *ctx, uint8_t tag[16]) {
         uint64_t g2 = h2 + c - (UINT64_C(1) << 42);
 
         /* g2's bit 63 is set exactly when the subtraction underflowed,
-         * i.e. when h < p and h must be kept. */
-        uint64_t mask = (uint64_t)0 - (g2 >> 63);   /* all ones => keep h */
+         * i.e. when h < p and h must be kept.
+         *
+         * Through the value barrier: without it the three lines below
+         * are one select on whether h >= p, which clang 18.1 emits as CMOV
+         * and may emit as a branch (Memcheck reported it with every CMOV
+         * forced to one). */
+        uint64_t mask = ama_ct_value_barrier_u64((uint64_t)0 - (g2 >> 63));   /* all ones => keep h */
         h0 = (h0 & mask) | (g0 & ~mask);
         h1 = (h1 & mask) | (g1 & ~mask);
         h2 = (h2 & mask) | (g2 & ~mask);
@@ -779,6 +787,8 @@ static void chacha20poly1305_compute_tag(const uint8_t poly_key[32],
  * PUBLIC API
  * ============================================================================ */
 
+static AMA_SCRUBBED_BODY ama_error_t ama_chacha20poly1305_encrypt_body(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *plaintext, size_t pt_len, const uint8_t *aad, size_t aad_len, uint8_t *ciphertext, uint8_t tag[16]);
+
 /**
  * @brief ChaCha20-Poly1305 AEAD encryption (RFC 8439)
  *
@@ -795,6 +805,20 @@ static void chacha20poly1305_compute_tag(const uint8_t poly_key[32],
  * @return AMA_SUCCESS or error code
  */
 ama_error_t ama_chacha20poly1305_encrypt(
+    const uint8_t key[32],
+    const uint8_t nonce[12],
+    const uint8_t *plaintext, size_t pt_len,
+    const uint8_t *aad, size_t aad_len,
+    uint8_t *ciphertext,
+    uint8_t tag[16]
+) {
+    ama_error_t rc = ama_chacha20poly1305_encrypt_body(key, nonce, plaintext, pt_len, aad, aad_len, ciphertext, tag);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_AEAD_BYTES);
+    return rc;
+}
+
+/* ama_chacha20poly1305_encrypt(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_chacha20poly1305_encrypt_body(
     const uint8_t key[32],
     const uint8_t nonce[12],
     const uint8_t *plaintext, size_t pt_len,
@@ -826,11 +850,13 @@ ama_error_t ama_chacha20poly1305_encrypt(
                                  tag);
 
     ama_secure_memzero(poly_key, sizeof(poly_key));
-    /* chacha20_block scrubs its own state now; this covers the copies the
-     * compiler made of it (and of the NEON/AVX2 kernels' state). */
-    ama_secure_stack_wipe();
+    /* chacha20_block scrubs its own state; the copies the compiler made of
+     * it (and of the NEON/AVX2 kernels' state) are cleared by the entry
+     * point, which wipes the stack this body used. */
     return AMA_SUCCESS;
 }
+
+static AMA_SCRUBBED_BODY ama_error_t ama_chacha20poly1305_decrypt_body(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *ciphertext, size_t ct_len, const uint8_t *aad, size_t aad_len, const uint8_t tag[16], uint8_t *plaintext);
 
 /**
  * @brief ChaCha20-Poly1305 AEAD decryption (RFC 8439)
@@ -852,6 +878,20 @@ ama_error_t ama_chacha20poly1305_encrypt(
  * @return AMA_SUCCESS or AMA_ERROR_VERIFY_FAILED
  */
 ama_error_t ama_chacha20poly1305_decrypt(
+    const uint8_t key[32],
+    const uint8_t nonce[12],
+    const uint8_t *ciphertext, size_t ct_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t tag[16],
+    uint8_t *plaintext
+) {
+    ama_error_t rc = ama_chacha20poly1305_decrypt_body(key, nonce, ciphertext, ct_len, aad, aad_len, tag, plaintext);
+    AMA_STACK_WIPE_BELOW(AMA_SCRUB_AEAD_BYTES);
+    return rc;
+}
+
+/* ama_chacha20poly1305_decrypt(), run below the frame that clears the stack it used. */
+static AMA_SCRUBBED_BODY ama_error_t ama_chacha20poly1305_decrypt_body(
     const uint8_t key[32],
     const uint8_t nonce[12],
     const uint8_t *ciphertext, size_t ct_len,
@@ -916,6 +956,11 @@ ama_error_t ama_chacha20poly1305_decrypt(
      * would corrupt memory that was never written, so it is still not done.
      */
     int tag_match = (ama_consttime_memcmp(computed_tag, tag, 16) == 0);
+    /* The verdict is the AMA_ERROR_VERIFY_FAILED this returns, and it bounds
+     * the decryption below so a forgery writes no plaintext: public by
+     * contract (internal/ama_ct_declassify.h).  The comparison above is
+     * constant time; the tags and the key stay secret. */
+    AMA_CT_DECLASSIFY(&tag_match, sizeof(tag_match));
     ama_secure_memzero(computed_tag, sizeof(computed_tag));
 
     /* Step 4: Decrypt ciphertext with ChaCha20 (counter starts at 1),
@@ -949,9 +994,9 @@ ama_error_t ama_chacha20poly1305_decrypt(
     {
         ama_error_t rc = (ama_error_t)((int)AMA_ERROR_VERIFY_FAILED &
                                        (int)(int32_t)(uint32_t)~(uint64_t)match_mask);
-        /* Unconditional and identical on both classes — see the AES-GCM
-         * decrypt tail and the aead-verify gate. */
-        ama_secure_stack_wipe();
+        /* The entry point clears the stack after this returns, on both
+         * classes alike — see the AES-GCM decrypt tail and the aead-verify
+         * gate. */
         return rc;
     }
 }

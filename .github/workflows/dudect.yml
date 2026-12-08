@@ -57,6 +57,8 @@ on:
       # re-run dudect, or the change ships unexercised (audit Low).
       - 'tools/check_ghash_constant_time.py'
       - 'tools/check_secret_division.py'
+      - 'tools/check_ct_operand.py'
+      - 'tools/ct_operand/**'
       - 'tools/check_avx_scoping.py'
       - 'tools/constant_time/**'
       - '.github/workflows/dudect.yml'
@@ -95,7 +97,7 @@ jobs:
   # failed detection is a failure, never "not relevant".
   changes:
     name: Relevant changes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       relevant: ${{ steps.match.outputs.relevant }}
@@ -119,6 +121,8 @@ jobs:
             CMakeLists.txt
             tools/check_ghash_constant_time.py
             tools/check_secret_division.py
+            tools/check_ct_operand.py
+            tools/ct_operand/**
             tools/check_avx_scoping.py
             tools/constant_time/**
             .github/workflows/dudect.yml
@@ -143,7 +147,7 @@ jobs:
       github.event_name != 'schedule' ||
       github.event.schedule == '0 2 * * 0'
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 20, matching dudect-pqc: the measurement budget is now 600 s and
     # install + build takes 3-6 min on a hosted runner, so 15 left no
     # margin above the schedule the verdict rule can demand.
@@ -193,7 +197,9 @@ jobs:
           # 600 s, not 300.  The verdict rule may demand up to MAX_ROUNDS
           # rounds (it refuses the early exit once any lane has tripped), and
           # a round of 100,000 measurements over 27 lanes takes about 100 s on
-          # a hosted runner — so a 300 s budget could not cover the schedule
+          # a hosted runner (36 lanes since 2026-11-22: 122 s per round on a
+          # 2.1 GHz Xeon under load, so three rounds still fit in 600 s)
+          # — so a 300 s budget could not cover the schedule
           # the rule can ask for.  It did not: a run that tripped one lane in
           # round 1 was cut short in round 3 and recorded NINE lanes as
           # harness faults, which is not a result anyone can act on.  This is
@@ -216,7 +222,7 @@ jobs:
       github.event_name != 'schedule' ||
       github.event.schedule == '0 2 * * 0'
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # The weekly schedule run does a high-N reading (see the run step) and needs
     # more wall-clock than a PR run; 40 min covers build + the 30-min test cap.
     timeout-minutes: ${{ (github.event_name == 'schedule' && 40) || 20 }}
@@ -271,7 +277,7 @@ jobs:
       github.event_name != 'schedule' ||
       github.event.schedule == '0 2 * * 0'
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
       APT_TOTAL_BUDGET: "450"  # half the job's timeout, at most; see .github/scripts/apt-install.sh
@@ -330,7 +336,7 @@ jobs:
       github.event_name != 'schedule' ||
       github.event.schedule == '0 2 * * 0'
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 20, matching dudect-pqc: the measurement budget is now 600 s and
     # install + build takes 3-6 min on a hosted runner, so 15 left no
     # margin above the schedule the verdict rule can demand.
@@ -390,7 +396,7 @@ jobs:
   #
   # Matrix:
   #
-  #   os = ubuntu-latest     (x86-64 host)
+  #   os = ubuntu-26.04      (x86-64 host)
   #        ubuntu-24.04-arm  (AArch64 / NEON / [SVE2 if available] host)
   #
   #   slot — the full dispatch-table-routable SIMD inventory.  The
@@ -426,7 +432,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [ubuntu-26.04, ubuntu-24.04-arm]
         slot:
           - sha3-avx512x4
           # The AVX2 4-way Keccak and the two x86 AES-GCM hardware kernels had
@@ -462,28 +468,28 @@ jobs:
           - dilithium-ntt-sve2
           - x25519-avx2
         exclude:
-          # x86-64 hosts (ubuntu-latest): exclude NEON + SVE2 slots.
+          # x86-64 hosts (ubuntu-26.04): exclude NEON + SVE2 slots.
           # The kernels are AArch64-only; the dispatcher will report
           # the slot unsupported and CTest will treat the cell as a
           # silent pass — wasting compute and producing a confusing
           # green run.  Skip them at the matrix level instead.
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: aes-gcm-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: chacha20-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: sha3-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: kyber-ntt-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: dilithium-ntt-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: argon2-g-neon
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: kyber-sve2
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: sha3-sve2
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             slot: dilithium-ntt-sve2
           # AArch64 hosts (ubuntu-24.04-arm): exclude AVX-* slots and
           # the AVX2 X25519 lane.  Same rationale as above, with
@@ -663,7 +669,7 @@ jobs:
     name: Scalar AES-GCM instruction-count invariance
     needs: [changes]
     if: needs.changes.outputs.relevant == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # 20 covered the callgrind targets alone; the secret-taint lane (seventeen
     # Memcheck runs, `slhdsa-sign` the longest at roughly a minute of CPU for
     # its two parameter sets) and the shipped-shared-object lane (an LTO build
@@ -960,18 +966,30 @@ jobs:
         # instructions over four signatures, branching on the Montgomery
         # extra-reduction predicate. P-256, P-384 and P-521 share that
         # arithmetic, so this covers the family's scalar core.
+        # Twice: as dispatched under Valgrind (the portable path), and with
+        # --assume-adx, the MULX+ADX kernel production selects on every
+        # ADX-capable CPU and Valgrind's CPUID hides.
         run: |
+          set -euo pipefail
           python tools/check_ghash_constant_time.py \
             --lib build/lib/libama_cryptography_test.a --target nistp-ecdsa
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target nistp-ecdsa --assume-adx
 
       - name: X25519 instruction count must not depend on the scalar
         # The Montgomery ladder's conditional swap is predicated on one bit of
         # the secret scalar per step. The dudect lane for X25519 is wall-clock
         # on a shared runner; this is its deterministic counterpart, the same
         # pairing `ecdsa` has with the `secp256k1 ECDSA sign` lane.
+        # Twice: as dispatched under Valgrind (the portable path), and with
+        # --assume-adx, the MULX+ADX kernel production selects on every
+        # ADX-capable CPU and Valgrind's CPUID hides.
         run: |
+          set -euo pipefail
           python tools/check_ghash_constant_time.py \
             --lib build/lib/libama_cryptography_test.a --target x25519
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target x25519 --assume-adx
 
       - name: Batched X25519 instruction count must not depend on the scalars
         # `ama_x25519_scalarmult_batch` is a separate entry point from
@@ -1028,6 +1046,29 @@ jobs:
           python tools/check_ghash_constant_time.py \
             --lib build/lib/libama_cryptography_test.a --target secp256k1-seckey
 
+      - name: HKDF must not depend on the input keying material
+        # ama_hkdf (SHA3-256) and HKDF over HMAC-SHA-256/-384/-512, through
+        # which the hybrid combiner, the agent binding and every key schedule
+        # derive keys, and each HMAC called directly with a 300-byte key, so
+        # HMAC's key-hash path runs under the class variable too (in HKDF the
+        # IKM is HMAC's message, never its key).
+        run: |
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target hkdf
+
+      - name: Hardware AEAD tiers must not depend on the key
+        # AES-256-GCM and ChaCha20-Poly1305 over 768 bytes (the ChaCha20 x8
+        # kernel runs only from 512 bytes) on the tier the
+        # dispatcher selects -- AES-NI + PCLMULQDQ GCM and the AVX2 ChaCha20 x8
+        # kernel here -- then pinned to aes-gcm-aesni, which the dispatcher
+        # must confirm.  ghash and aead-verify force the scalar AES.
+        run: |
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target aead-bulk
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target aead-bulk \
+            --dispatch-only aes-gcm-aesni
+
       # ---- Secret-taint lane ---------------------------------------------
       # Instruction, data-reference and cache-miss counts cannot see a
       # secret-indexed load that stays cache-resident, a conditional move on
@@ -1061,9 +1102,19 @@ jobs:
                         ed25519-sign-expanded \
                         secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
                         consttime ghash ascon-encrypt agent-binding argon2id-verify \
-                        aead-verify base64 secp256k1-seckey slhdsa-sign; do
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk api-surface; do
             python tools/check_ghash_constant_time.py \
               --lib build/lib/libama_cryptography_test.a --target "$target" --taint
+          done
+          python tools/check_ghash_constant_time.py \
+            --lib build/lib/libama_cryptography_test.a --target aead-bulk --taint \
+            --dispatch-only aes-gcm-aesni
+          # The MULX+ADX kernels Valgrind's CPUID hides (--assume-adx).
+          for target in x25519 nistp-ecdsa; do
+            python tools/check_ghash_constant_time.py \
+              --lib build/lib/libama_cryptography_test.a --target "$target" --taint \
+              --assume-adx
           done
 
       # ---- Shipped machine code ------------------------------------------
@@ -1072,11 +1123,17 @@ jobs:
       # driver linked against the archive re-optimises it at link time, so
       # nothing above ever measured the exact bytes a user runs.  This lane
       # builds the shared object the way the wheel does and runs the taint
-      # gate against it for every target whose driver uses only public
-      # symbols (ghash and aead-verify need the test-only scalar-forcing hook;
-      # ecdsa, nistp-ecdsa, base64 and secp256k1-seckey carry declassification
-      # points that are no-ops outside AMA_TESTING_MODE and would be reported
-      # here by design).
+      # gate against it for every target that can run on one.  Twelve cannot
+      # (measured 2026-12-05 on the wheel compiler's shared object): the
+      # drivers of ghash, aead-verify and ml-kem-keygen call symbols it does
+      # not export and do not link, and ecdsa, nistp-ecdsa, base64,
+      # secp256k1-seckey, slhdsa-sign, ml-dsa-sign, frost-sign, aead-bulk and
+      # api-surface meet branches on a published value that
+      # AMA_CT_DECLASSIFY marks only in AMA_TESTING_MODE, and are reported
+      # here by design.  ed25519-sign-sse2fold was left off this list with
+      # them until that day and needs neither: its override is a public
+      # symbol, so the SSE2 Niels-select fold -- what a non-AVX2 x86-64 host
+      # runs on every key generation and signature -- is measured as shipped.
       - name: Build the shipped shared library (LTO on, as the wheel ships it)
         run: |
           cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON \
@@ -1086,10 +1143,10 @@ jobs:
       - name: Secret-taint on the shipped shared object
         run: |
           set -euo pipefail
-          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
-                        secp256k1-scalarmult \
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded secp256k1-scalarmult \
                         kyber-decaps consttime ascon-encrypt agent-binding \
-                        argon2id-verify; do
+                        argon2id-verify hkdf; do
             python tools/check_ghash_constant_time.py \
               --lib build-shared/lib/libama_cryptography.so \
               --optimized-witness build-shared/CMakeCache.txt \
@@ -1165,6 +1222,584 @@ jobs:
           python tools/check_avx_scoping.py \
             --lib build-shared/lib/libama_cryptography.so
 
+  secret-operand-check:
+    name: Secret-operand instruction gate (Intel DOIT / Arm DIT lists)
+    needs: [changes]
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list || true
+          .github/scripts/apt-install.sh build-essential cmake valgrind binutils clang
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build the AMA_TESTING_MODE static library
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF
+          cmake --build build -j"$(nproc)" --target ama_cryptography_test
+
+      # Blocking, no exemptions: every instruction that consumes a secret must
+      # be on the vendor list.  A site whose only tainted use is a conditional
+      # exit (class (a)) is settled in the same run by bit-exact Memcheck on
+      # the same driver.  argon2id is an operand-only target: its addressing
+      # is data-dependent by RFC 9106, but how the index is computed is not.
+      - name: Every secret operand reaches only a vendor-listed instruction (gcc)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py \
+              --lib build/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          python tools/check_ct_operand.py \
+            --lib build/lib/libama_cryptography_test.a --target aead-bulk \
+            --dispatch-only aes-gcm-aesni \
+            || failed="$failed aead-bulk(aes-gcm-aesni)"
+          # The MULX+ADX kernels production selects on ADX-capable CPUs,
+          # which Valgrind's CPUID hides; --assume-adx selects them and the
+          # run is INCONCLUSIVE unless a MULX consumed the secret.
+          for target in x25519 nistp-ecdsa; do
+            python tools/check_ct_operand.py --assume-adx \
+              --lib build/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target(assume-adx)"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      # clang builds the macOS wheels; its execution-domain pass chooses FP
+      # encodings (VMOVAPS, VXORPS, SHUFPS ...) for integer data that gcc
+      # does not, so it is held to the same rule on its own build.
+      - name: Build the AMA_TESTING_MODE static library (clang)
+        run: |
+          cmake -B build-clang -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF
+          cmake --build build-clang -j"$(nproc)" --target ama_cryptography_test
+
+      - name: Every secret operand reaches only a vendor-listed instruction (clang)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py --cc clang \
+              --lib build-clang/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          for target in x25519 nistp-ecdsa; do
+            python tools/check_ct_operand.py --cc clang --assume-adx \
+              --lib build-clang/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target(assume-adx)"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      # THE ADVERSARIAL BUILD.  A mask written as arithmetic is still a
+      # select to the compiler, and what a select becomes -- a CMOV, a vector
+      # blend or a compare-and-branch -- is a cost-model decision that moves
+      # with the compiler, its version and the CPU it tunes for.  The two
+      # builds above measure one such decision each.  This one takes the
+      # decision away: AMA_CT_ADVERSARIAL_CODEGEN (CMakeLists.txt) builds
+      # with no auto-vectoriser and with every CMOV converted to a branch, so
+      # each select the compiler formed is a conditional jump, and the gate
+      # reports the ones that depend on a secret.  Its first run
+      # (2026-12-05, clang 18.1) failed 11 of the 25 targets, on 119
+      # Memcheck-confirmed sites in 13 functions: the AES S-box scan and
+      # SubBytes, ML-DSA's Decompose and eta range gate, ML-KEM's
+      # conditional subtraction of q, Poly1305's final select, the secp256k1
+      # and X25519 zero tests and Argon2's index wrap -- two of them
+      # branches clang emits on AArch64 with no flag at all.  Each mask is
+      # now opaque to the compiler (src/c/internal/ama_ct_barrier.h).  The
+      # AArch64 job builds its own adversarial library: the pass that makes
+      # the branches there is a different one, and found sites this build
+      # does not.  Neither library ships anywhere; both are measuring
+      # instruments.
+      - name: Build the adversarial library (clang, no vectoriser, every CMOV a branch)
+        run: |
+          cmake -B build-adversarial -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF \
+            -DAMA_CT_ADVERSARIAL_CODEGEN=ON
+          cmake --build build-adversarial -j"$(nproc)" --target ama_cryptography_test
+
+      - name: No select the compiler formed depends on a secret (adversarial build)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py --cc clang \
+              --lib build-adversarial/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed on the adversarial build for:$failed"
+            exit 1
+          fi
+
+      # Valgrind executes neither AVX-512 nor VAES, so those kernels get the
+      # static listing: every instruction of the production object, secret or
+      # not, must be on Intel's list, a control transfer or padding.
+      - name: AVX-512 and VAES kernels list only vendor-listed instructions (static)
+        run: |
+          set -euo pipefail
+          failed=""
+          for cc in gcc clang; do
+            cmake -B "build-avx512-${cc}" -DCMAKE_C_COMPILER="${cc}" \
+              -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=OFF \
+              -DAMA_BUILD_EXAMPLES=OFF -DAMA_ENABLE_LTO=OFF -DAMA_ENABLE_AVX512=ON
+            cmake --build "build-avx512-${cc}" -j"$(nproc)" --target ama_cryptography_static
+            python tools/check_ct_operand.py --static \
+              --lib "build-avx512-${cc}/lib/libama_cryptography_static.a" \
+              --member ama_sha3_x4_avx512.c.o --member ama_aes_gcm_vaes_avx2.c.o \
+              || failed="$failed static-${cc}"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      - name: Build the shipped shared library (LTO on, as the wheel ships it)
+        run: |
+          cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_TESTS=OFF -DAMA_BUILD_EXAMPLES=OFF
+          cmake --build build-shared -j"$(nproc)" --target ama_cryptography_shared
+
+      # Targets whose branch-only sites the library declassifies at a
+      # published value need AMA_TESTING_MODE (AMA_CT_DECLASSIFY is a no-op in
+      # the shipped object), so they run on the archive above only.
+      - name: Secret-operand gate on the shipped shared object
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded secp256k1-scalarmult \
+                        kyber-decaps consttime ascon-encrypt agent-binding \
+                        argon2id-verify hkdf argon2id; do
+            python tools/check_ct_operand.py \
+              --lib build-shared/lib/libama_cryptography.so \
+              --optimized-witness build-shared/CMakeCache.txt \
+              --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      # The wheel's compiler.  Every step above measures what this runner's
+      # compilers emit, and the Linux wheels are not built by them:
+      # release.yml builds them with cibuildwheel in manylinux_2_28, whose
+      # compiler is the image's own GCC 14 (gcc-toolset-14; 14.2.1 20250110,
+      # Red Hat 14.2.1-11, in this image).  On 2026-12-05 libraries that
+      # compiler made failed this gate where the runner's GCC 13.3 and 15.2
+      # passed, twice.  Its SLP vectoriser built two limbs of X25519's
+      # inversion chain into a vector with MOVHPS, which Intel's DOIT list
+      # does not name (38 secret-consuming executions in one X25519, 76 in a
+      # batch of four); and it loaded the Keccak state two lanes at a time
+      # with MOVQ and MOVHPS in SHA3-512's absorb, where the state is secret
+      # from the second block of a secret message on.  The second was in
+      # the 5.0.0 release commit as that compiler builds it, and no driver
+      # hashed a secret longer than a block through that entry point (the
+      # hkdf driver does now).  src/c/ama_x25519.c and src/c/ama_sha3.c are
+      # compiled with the vectoriser off since (CMakeLists.txt has the
+      # measurements), and these steps are what holds the libraries users
+      # install to the gates: built in the image, measured here.
+      #
+      # Two libraries, as for the runner's compiler.  The shared object is
+      # the wheel's, LTO on, and takes the thirteen targets a shared object
+      # can take.  The other twelve call symbols it does not export or
+      # meet a branch that AMA_CT_DECLASSIFY marks only in AMA_TESTING_MODE,
+      # so the image also builds that archive (LTO off, as every archive
+      # lane here), and it takes all twenty-five.
+      #
+      # The image is the one pypa/cibuildwheel
+      # b9e566a2b284570af229f6c2a33673410d0389a3 (v4.3.4, release.yml's pin)
+      # resolves `manylinux_2_28` to on x86-64
+      # (cibuildwheel/resources/pinned_docker_images.cfg), by digest;
+      # tests/test_ct_operand_gate.py fails when release.yml's pin moves and
+      # this commit does not, so the image is read again whenever the
+      # wheels' compiler can have changed.  The build script refuses a
+      # compiler outside the image's toolset.
+      - name: Build the shared library in the image the Linux wheels are built in
+        uses: docker://quay.io/pypa/manylinux_2_28_x86_64:2026.10.21-1@sha256:b74a5b6f1705ecff17be8bd792589bef9b3b039766d12205720ecd2a9e919192
+        with:
+          args: bash .github/scripts/build-in-wheel-image.sh shared build-wheelcc
+
+      - name: Secret-operand gate on the shared object the wheel compiler makes
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded secp256k1-scalarmult \
+                        kyber-decaps consttime ascon-encrypt agent-binding \
+                        argon2id-verify hkdf argon2id; do
+            python tools/check_ct_operand.py \
+              --lib build-wheelcc/lib/libama_cryptography.so \
+              --optimized-witness build-wheelcc/CMakeCache.txt \
+              --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      # The taint lane's question of the same library: no branch and no
+      # address may depend on a secret (ghash-scalar-invariance asks it of
+      # the runner's build; the target list is that step's).
+      - name: Secret-taint on the shared object the wheel compiler makes
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded secp256k1-scalarmult \
+                        kyber-decaps consttime ascon-encrypt agent-binding \
+                        argon2id-verify hkdf; do
+            python tools/check_ghash_constant_time.py \
+              --lib build-wheelcc/lib/libama_cryptography.so \
+              --optimized-witness build-wheelcc/CMakeCache.txt \
+              --target "$target" --taint \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-taint gate failed for:$failed"
+            exit 1
+          fi
+
+      - name: Build the AMA_TESTING_MODE archive in the image the Linux wheels are built in
+        uses: docker://quay.io/pypa/manylinux_2_28_x86_64:2026.10.21-1@sha256:b74a5b6f1705ecff17be8bd792589bef9b3b039766d12205720ecd2a9e919192
+        with:
+          args: bash .github/scripts/build-in-wheel-image.sh archive build-wheelcc-archive
+
+      # Every target and every extra run the runner's gcc archive gets
+      # above; the drivers are compiled and linked here, by the runner's
+      # compiler, against the archive the image left.
+      - name: Every secret operand reaches only a vendor-listed instruction (wheel compiler)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py \
+              --lib build-wheelcc-archive/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          python tools/check_ct_operand.py \
+            --lib build-wheelcc-archive/lib/libama_cryptography_test.a --target aead-bulk \
+            --dispatch-only aes-gcm-aesni \
+            || failed="$failed aead-bulk(aes-gcm-aesni)"
+          for target in x25519 nistp-ecdsa; do
+            python tools/check_ct_operand.py --assume-adx \
+              --lib build-wheelcc-archive/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target(assume-adx)"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed on the wheel compiler's archive for:$failed"
+            exit 1
+          fi
+
+      # The taint lane's question of that archive, for the targets and the
+      # extra runs ghash-scalar-invariance gives the runner's.
+      - name: Secret-taint on the archive the wheel compiler makes
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-sse2fold \
+                        ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk api-surface; do
+            python tools/check_ghash_constant_time.py \
+              --lib build-wheelcc-archive/lib/libama_cryptography_test.a \
+              --target "$target" --taint \
+              || failed="$failed $target"
+          done
+          python tools/check_ghash_constant_time.py \
+            --lib build-wheelcc-archive/lib/libama_cryptography_test.a \
+            --target aead-bulk --taint --dispatch-only aes-gcm-aesni \
+            || failed="$failed aead-bulk(aes-gcm-aesni)"
+          for target in x25519 nistp-ecdsa; do
+            python tools/check_ghash_constant_time.py \
+              --lib build-wheelcc-archive/lib/libama_cryptography_test.a \
+              --target "$target" --taint --assume-adx \
+              || failed="$failed $target(assume-adx)"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-taint gate failed on the wheel compiler's archive for:$failed"
+            exit 1
+          fi
+
+  # The same gate on AArch64, against Arm's DIT list.  Native, not emulated:
+  # Valgrind runs on the ubuntu-24.04-arm runners (aead-verify-invariance
+  # below uses it).  The static AVX-512 step has no AArch64 counterpart (the
+  # SVE2 listing is its analogue); the NEON and Crypto Extensions tiers are
+  # what the dispatcher selects here.  Both compilers are measured, and
+  # clang a second time in the adversarial build.
+  secret-operand-check-arm64:
+    name: Secret-operand instruction gate (AArch64, Arm DIT list)
+    needs: [changes]
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/azure-cli.list || true
+          .github/scripts/apt-install.sh build-essential clang cmake valgrind binutils
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build the AMA_TESTING_MODE static library
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON \
+            -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF
+          cmake --build build -j"$(nproc)" --target ama_cryptography_test
+
+      # The instrument's own tests, on this architecture.  ci.yml's
+      # security-checks job runs this module under Valgrind on x86-64, where
+      # the store-conditional probe cannot run: an amd64 guest has no
+      # exclusive pair.  Until this step no lane executed it here, nor the
+      # guarded-write test, which was written 2026-11-08 for this
+      # architecture alone, could not have failed if a lane had run it, and
+      # on its first run here (6cc2d14) found that its probe was not the
+      # shape VEX guards (its docstring says why, and why it now runs on
+      # x86-64 as well).  They run before the gate below uses the
+      # instrument.
+      # tests/conftest.py imports the package, whose self-test needs the
+      # shared library and the artefact that binds it, so both are made
+      # first, as security-checks makes them.
+      - name: Build the shared library and bind it (pytest imports the package)
+        env:
+          AMA_BUILD_PIPELINE: "1"
+        run: |
+          python -m pip install "PyYAML==6.0.4" "pytest==9.2.0"
+          cmake --build build -j"$(nproc)" --target ama_cryptography_shared
+          python -m ama_cryptography.integrity --update --sign
+
+      # AMA_CI_REQUIRE_MEMCHECK turns a skip into a failure (INVARIANT-47):
+      # this job installs Valgrind, so a tool test that does not run here is
+      # a broken lane.  The module's x86-64 tests name their instruction set
+      # (requires_host_isa) and stay skipped.  The count gate's module is
+      # here for its two Callgrind tests: that the four stack offsets that
+      # gate measures at are four places in a cache line on this
+      # architecture too, and that the secp256k1-scalarmult driver's own
+      # code counts the same for every class whether gcc or clang (both
+      # installed above) compiled it.
+      - name: The instrument's own tests, on the architecture they are written for
+        env:
+          AMA_CI_REQUIRE_MEMCHECK: "1"
+        run: |
+          python -m pytest tests/test_ct_operand_gate.py \
+            tests/test_ghash_constant_time_gate.py -m requires_memcheck -q
+
+      # Valgrind executes no SVE, and this runner's CPU has none for the
+      # dispatcher to select, so the gate below never reaches an SVE2 kernel.
+      # They get the static listing the AVX-512 and VAES kernels get on
+      # x86-64: every instruction of the production object, secret or not,
+      # must be on Arm's DIT list, a control transfer or hint, or one that
+      # reads no register (tools/check_ct_operand.py, static_listing).  Every
+      # file of src/c/sve2 is named, the five that hold no kernel yet
+      # included, so one that gains a kernel is listed from that commit.
+      # Until 2026-11-10 nothing held these objects to the list at all.
+      - name: SVE2 kernels list only DIT-listed or operand-free instructions (static)
+        run: |
+          set -euo pipefail
+          failed=""
+          for cc in gcc clang; do
+            cmake -B "build-sve2-${cc}" -DCMAKE_C_COMPILER="${cc}" \
+              -DCMAKE_BUILD_TYPE=Release -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=OFF \
+              -DAMA_BUILD_EXAMPLES=OFF -DAMA_ENABLE_LTO=OFF -DAMA_ENABLE_SVE2=ON
+            cmake --build "build-sve2-${cc}" -j"$(nproc)" --target ama_cryptography_static
+            python tools/check_ct_operand.py --static \
+              --lib "build-sve2-${cc}/lib/libama_cryptography_static.a" \
+              --member ama_sha3_sve2.c.o --member ama_kyber_sve2.c.o \
+              --member ama_dilithium_sve2.c.o --member ama_sphincs_sve2.c.o \
+              --member ama_aes_gcm_sve2.c.o --member ama_ed25519_sve2.c.o \
+              --member ama_chacha20poly1305_sve2.c.o --member ama_argon2_sve2.c.o \
+              || failed="$failed static-${cc}"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      - name: Every secret operand reaches only a DIT-listed instruction
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py \
+              --lib build/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      # clang on AArch64.  Until 2026-12-05 this job ran the gate on the
+      # default compiler's archive only, and used clang for the static SVE2
+      # listing alone.  clang 18.1 for AArch64 runs LLVM's select
+      # optimisation at -O3 under generic, Neoverse and Cortex-A72 tuning
+      # (not Apple's), and it compiled ML-DSA's Decompose, on the secret
+      # w = A*y, to `cmp w13, #43; b.le` and `cmp w14, #1023, lsl #12; b.le`,
+      # and the base64 encoder's five range masks to `tbnz w, #31`,
+      # thirty-two branches on the sextets of a private key: branches on
+      # secrets that no lane here could see, read from a cross compiler's
+      # listing.  The masks are opaque now, and these steps are what
+      # executes a clang-built AArch64 library under the gate: first as
+      # clang builds it, then with the select optimisation given every
+      # reason to convert (AMA_CT_ADVERSARIAL_CODEGEN; the x86-64 job says
+      # what that build is for).
+      - name: Build the AMA_TESTING_MODE static library (clang)
+        run: |
+          cmake -B build-clang -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF
+          cmake --build build-clang -j"$(nproc)" --target ama_cryptography_test
+
+      - name: Every secret operand reaches only a DIT-listed instruction (clang)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py --cc clang \
+              --lib build-clang/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      - name: Build the adversarial library (clang, select optimisation always converts)
+        run: |
+          cmake -B build-adversarial -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release \
+            -DAMA_USE_NATIVE_PQC=ON -DAMA_BUILD_TESTS=ON -DAMA_ENABLE_LTO=OFF \
+            -DAMA_CT_ADVERSARIAL_CODEGEN=ON
+          cmake --build build-adversarial -j"$(nproc)" --target ama_cryptography_test
+
+      - name: No select the compiler formed depends on a secret (adversarial build)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py --cc clang \
+              --lib build-adversarial/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed on the adversarial build for:$failed"
+            exit 1
+          fi
+
+      # The wheel's compiler, as in the x86-64 job, whose comment says why:
+      # the AArch64 wheels are built in manylinux_2_28_aarch64 by that
+      # image's GCC 14, not by this runner's compiler, and until 2026-12-05
+      # no lane on this architecture measured a shared object at all, the
+      # runner's included -- the archive above is built without LTO, and
+      # the wheel's library is built with it.  The image is the one the
+      # same cibuildwheel commit (b9e566a2b284570af229f6c2a33673410d0389a3)
+      # resolves `manylinux_2_28` to on AArch64.  The shared object takes
+      # the twelve targets that can run on one (x86-64's thirteen less the
+      # SSE2 fold), and the image's AMA_TESTING_MODE archive takes every target
+      # the runner's archive gets above.
+      - name: Build the shared library in the image the Linux wheels are built in
+        uses: docker://quay.io/pypa/manylinux_2_28_aarch64:2026.10.21-1@sha256:0333f44c4eb759ec8f47b27bc9dc27b1c929932a267cf13ce0cff1a4b758cccb
+        with:
+          args: bash .github/scripts/build-in-wheel-image.sh shared build-wheelcc
+
+      - name: Secret-operand gate on the shared object the wheel compiler makes
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
+                        secp256k1-scalarmult \
+                        kyber-decaps consttime ascon-encrypt agent-binding \
+                        argon2id-verify hkdf argon2id; do
+            python tools/check_ct_operand.py \
+              --lib build-wheelcc/lib/libama_cryptography.so \
+              --optimized-witness build-wheelcc/CMakeCache.txt \
+              --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed for:$failed"
+            exit 1
+          fi
+
+      - name: Build the AMA_TESTING_MODE archive in the image the Linux wheels are built in
+        uses: docker://quay.io/pypa/manylinux_2_28_aarch64:2026.10.21-1@sha256:0333f44c4eb759ec8f47b27bc9dc27b1c929932a267cf13ce0cff1a4b758cccb
+        with:
+          args: bash .github/scripts/build-in-wheel-image.sh archive build-wheelcc-archive
+
+      - name: Every secret operand reaches only a DIT-listed instruction (wheel compiler)
+        run: |
+          set -euo pipefail
+          failed=""
+          for target in x25519 x25519-batch ed25519-sign ed25519-sign-expanded \
+                        secp256k1-scalarmult ecdsa nistp-ecdsa kyber-decaps \
+                        consttime ghash ascon-encrypt agent-binding argon2id-verify \
+                        aead-verify base64 secp256k1-seckey slhdsa-sign \
+                        ml-dsa-sign ml-kem-keygen hkdf frost-sign aead-bulk argon2id api-surface; do
+            python tools/check_ct_operand.py \
+              --lib build-wheelcc-archive/lib/libama_cryptography_test.a --target "$target" \
+              || failed="$failed $target"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::secret-operand gate failed on the wheel compiler's archive for:$failed"
+            exit 1
+          fi
+
   aead-verify-invariance:
     # The AEAD accept/reject pair at ct_len == 0, pinned by retired
     # instruction counts.  Runs on the ARM runner deliberately: the
@@ -1238,8 +1873,10 @@ jobs:
       - dudect-x25519-avx2-batch
       - dudect-simd-sweep
       - ghash-scalar-invariance
+      - secret-operand-check
+      - secret-operand-check-arm64
       - aead-verify-invariance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 3
     steps:
     - name: Fail unless every job reached the state this trigger requires
@@ -1274,6 +1911,8 @@ jobs:
         R_X25519:  ${{ needs.dudect-x25519-avx2-batch.result }}
         R_SWEEP:   ${{ needs.dudect-simd-sweep.result }}
         R_GHASH:   ${{ needs['ghash-scalar-invariance'].result }}
+        R_CTOPND:  ${{ needs['secret-operand-check'].result }}
+        R_CTOPNDA: ${{ needs['secret-operand-check-arm64'].result }}
         R_AEADVER: ${{ needs['aead-verify-invariance'].result }}
       run: |
         set -euo pipefail
@@ -1336,6 +1975,8 @@ jobs:
         # No trigger condition of their own: success whenever the change is
         # relevant, skipped when it is not.
         check ghash-scalar-invariance   "${R_GHASH}"   "${always_expected}"
+        check secret-operand-check      "${R_CTOPND}"  "${always_expected}"
+        check secret-operand-check-arm64 "${R_CTOPNDA}" "${always_expected}"
         check aead-verify-invariance    "${R_AEADVER}" "${always_expected}"
 
         if [ "${rc}" -ne 0 ]; then

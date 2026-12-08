@@ -46,6 +46,16 @@ direction of the drift, as is a list entry with no corresponding source file.
 
 Both directions are pinned by ``tests/test_fuzz_target_registration.py``.
 
+A harness's header may say how to build it, and the registered CMake target
+is the only route that is built by anything.  Thirteen headers instead
+carried a compiler command with the library's translation units listed by
+hand.  Measured on 2026-12-05 against the tree those commands were written
+for, twelve of the thirteen no longer linked (undefined ``ama_get_dispatch_table``,
+``ama_hmac_sha256_inner``, the hybrid-signature dependencies of ``ama_core.c``),
+and the thirteenth stopped the day ``ama_consttime.c`` took a dependency on
+``ama_cpuid.c``.  Nothing ran them, so nothing said so.  A hand-listed compile
+command in a harness is now a failure: the header names the CMake target.
+
 Usage
 -----
 ::
@@ -100,6 +110,48 @@ _PY_HARNESS_RE = re.compile(
     r"|atheris\.Setup\s*\(",
     re.M,
 )
+
+
+#: A compile command kept by hand in a harness's header: a library source
+#: named by the relative path a command run from ``fuzz/`` uses, or a direct
+#: libFuzzer compiler invocation.  Prose that names ``src/c/ama_lms.c`` is
+#: neither, and is not matched.  ``fuzzer`` is looked for anywhere in the
+#: sanitizer list: ``-fsanitize=address,fuzzer`` is the same command as
+#: ``-fsanitize=fuzzer,address``, and until 2026-12-05 only the second was
+#: seen (review of #434).  Each list item ends at its comma, so the
+#: repetition has one way to match.
+#:
+#: The line is read as a shell reads it.  ``-fsanitize="address,fuzzer"``,
+#: ``'-fsanitize=fuzzer'`` and ``-fsanitize=address,"fuzzer"`` are the same
+#: argument vector as the unquoted spelling, and until 2026-12-05 none of
+#: them was seen, because an item was word characters only (second review of
+#: #434).  So the quoting characters are taken out of the line first
+#: (:data:`_SHELL_QUOTING`), and an item is whatever stands between two
+#: commas of one word, which also reads ``-fsanitize=$SANITIZERS,fuzzer``.
+#: An item cannot hold white space: ``-fsanitize=address (see above),fuzzer``
+#: is prose, and the list ended at ``address``.
+_HAND_BUILD_RE = re.compile(r"\.\./src/c/[\w./-]+\.c\b|-fsanitize=(?:[^\s,]*,)*fuzzer")
+
+#: The characters a POSIX shell removes from a word: both quotes and the
+#: backslash.  Deleting them from a line gives the text the compiler would
+#: be handed, for the purpose of recognising an option in it.
+_SHELL_QUOTING = str.maketrans("", "", "\"'\\")
+
+
+def _hand_listed_builds(root: Path) -> dict[str, int]:
+    """Harness sources whose text carries a hand-kept compile command.
+
+    Maps the file name to the number of lines that match.  Every ``fuzz_*.c``
+    file is read, support translation units included: a stale command in one
+    of them is the same unrun claim.
+    """
+    found: dict[str, int] = {}
+    for path in sorted((root / FUZZ_DIR).glob("fuzz_*.c")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        count = sum(1 for line in lines if _HAND_BUILD_RE.search(line.translate(_SHELL_QUOTING)))
+        if count:
+            found[path.name] = count
+    return found
 
 
 def _sources(root: Path) -> set[str]:
@@ -326,6 +378,19 @@ def audit(root: Path = Path(".")) -> list[str]:
                 f"that reach the harness's interesting states (see "
                 f"tools/build_ascon_seed_corpus.py for the pattern)."
             )
+
+    # The documented build route.  A compile command with the library's
+    # translation units listed by hand is run by nothing, so it stops linking
+    # the first time the library's internal dependencies move and stays that
+    # way (INVARIANT-53).  The CMake target is what every lane builds.
+    for name, count in _hand_listed_builds(root).items():
+        failures.append(
+            f"fuzz/{name}: {count} line(s) of a hand-kept compile command "
+            f"(a ../src/c/*.c source or a -fsanitize=fuzzer invocation). No "
+            f"lane runs such a command, so nothing reports it when it stops "
+            f"linking. Name the CMake target instead: "
+            f"`cmake --build build-fuzz --target {Path(name).stem}`."
+        )
 
     for name, registered in registries.items():
         missing = sorted(sources - registered)

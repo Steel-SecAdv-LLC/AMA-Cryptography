@@ -221,6 +221,95 @@ class TestTheDudectHarnessMakefileBuildsWhatItSaysItBuilds:
                 f"(last -O wins with gcc).  CFLAGS = {cflags!r}"
             )
 
+    def test_the_utility_harness_lists_the_cpuid_unit(self) -> None:
+        """``ama_consttime.c`` does not link alone, and the list has to say so.
+
+        ``ama_secure_stack_wipe()`` clears the vector and mask registers
+        first, and reads how far it may go from ``ama_regs_wipe_level()`` in
+        ``ama_cpuid.c``.  The first build after that change failed in this
+        Makefile with an undefined reference; this is the assertion that runs
+        on every platform, the build below is the measurement.
+        """
+        srcs = self._assignment("CONSTTIME_SRC")
+        for src in ("ama_consttime.c", "ama_cpuid.c"):
+            assert src in srcs, f"{src} is not in CONSTTIME_SRC = {srcs!r}"
+
+    def _compiler(self) -> str:
+        """The compiler ``make`` will invoke for this Makefile.
+
+        The Makefile assigns ``CC``; an assignment in a makefile outranks the
+        environment, and the build below does not override it on the command
+        line.  So that name, and not ``cc``, is what has to be installed.
+        """
+        return self._assignment("CC").strip()
+
+    def test_the_makefile_names_one_compiler(self) -> None:
+        """RANGE.  The prerequisite below looks this name up; a ``CC`` built
+        from another variable or carrying arguments would be looked up as
+        written, not found, and the build would skip without having been
+        asked for."""
+        compiler = self._compiler()
+        assert re.fullmatch(r"[A-Za-z0-9_.+-]+", compiler), f"CC = {compiler!r}"
+
+    def test_the_build_asks_for_the_compiler_the_makefile_invokes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A host with ``cc`` and without the Makefile's ``CC`` has not got
+        what the build needs, and the build must say so instead of failing.
+
+        Until 2026-12-05 the prerequisite was ``cc`` while the Makefile ran
+        ``gcc``: on a Linux host whose ``cc`` is clang and which has no gcc,
+        the check passed and ``make`` died on ``gcc: No such file or
+        directory`` (second review of #434).  Here every other tool is
+        reported present and that one absent.  PIN on Linux, where the build
+        runs with the old check and so does not skip; elsewhere the platform
+        test skips first and this row holds either way (SMOKE).
+        """
+        compiler = self._compiler()
+        asked: list[str] = []
+
+        def which(name: str) -> str | None:
+            asked.append(name)
+            return None if name == compiler else f"/usr/bin/{name}"
+
+        monkeypatch.setattr(shutil, "which", which)
+        with pytest.raises(pytest.skip.Exception, match=re.escape(compiler)):
+            self.test_both_harnesses_link_from_the_makefile(tmp_path)
+        if sys.platform == "linux":
+            assert compiler in asked
+
+    def test_both_harnesses_link_from_the_makefile(self, tmp_path: Path) -> None:
+        """Measured, not read: ``make all`` with the binaries sent elsewhere.
+
+        The source lists are kept by hand, so a dependency the library gains
+        is a link failure here and nowhere else in the suite -- CMake builds
+        every translation unit and cannot see it.  Without ``ama_cpuid.c`` in
+        ``CONSTTIME_SRC`` this fails on ``ama_regs_wipe_level``.
+        """
+        compiler = self._compiler()
+        if (
+            sys.platform != "linux"
+            or shutil.which("make") is None
+            or shutil.which(compiler) is None
+        ):
+            pytest.skip(f"tools/constant_time/Makefile is built on Linux with make and {compiler}")
+        binaries = {name: tmp_path / name.lower() for name in ("DUDECT_HARNESS", "DUDECT_CRYPTO")}
+        result = subprocess.run(
+            [
+                "make",
+                "-C",
+                str(self.HARNESS_MAKEFILE.parent),
+                *(f"{name}={path}" for name, path in binaries.items()),
+                "all",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
+        for path in binaries.values():
+            assert path.is_file() and path.stat().st_size > 0, f"{path.name} was not linked"
+
 
 class TestTheBenchmarksMakefileBuildsWithoutAPrebuiltLibrary:
     """``make -C benchmarks benchmark_c_raw`` on a tree with no ``build/``.
