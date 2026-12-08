@@ -29,6 +29,62 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### A package's two dict fields read without running what the package supplies: seven shapes that raised out of the verifier — 2026-12-08
+
+**Why.** Review of `8b892cf` (Copilot) read the comment "a keypairs field
+that is not a mapping ... fails the layer" against `isinstance(keypairs,
+dict)` and asked for `collections.abc.Mapping`. The verifier holds both
+fields to `dict` on purpose: that is their declared type, everything the
+library builds or deserialises is one, and a foreign mapping can only be read
+by calling methods it supplies. `OrderedDict` is a `dict` and was accepted
+already (measured). So the wording was wrong and the check was not. Probing
+the boundary the wording had blurred found what it hid.
+
+**Found** (Medium: a documented contract not held; no invalid package was
+accepted). `verify_crypto_package` documents that a malformed package fails a
+layer rather than raising, and the 2026-12-03 entry says a package of the
+wrong shape now does. Of 44 shapes probed on `8b892cf` (two fields, eleven
+shapes, with and without the add-on layers), seven raised out of it:
+
+- `keypairs` of `None` or an `int`, on a package carrying a SPHINCS+ or KEM
+  add-on: `TypeError` from `"SPHINCS_256F" not in package.keypairs`. The
+  earlier wrong-shape test built its package without an add-on.
+- a `dict` subclass whose `get` raises, in either field, with or without
+  add-ons; and one whose `__contains__` raises, in `keypairs` with add-ons.
+
+**Changed** (`ama_cryptography/crypto_api.py`). Every read the verifier makes
+of the two fields (the signing keypair, the algorithm name, the two add-on
+keypairs and the two commitments) goes through `_package_entry`. A field
+that is not a `dict` by `issubclass(type(field), dict)` yields nothing, so an
+object whose `__class__` claims `dict` is not believed. A `dict` subclass is
+read from `dict`'s own storage, entry by entry, matching only an exact `str`
+key: no overridden method runs, and no key's `__eq__`, which `dict.get` would
+call for a key that shares the name's hash. The scan is linear in a field of
+a handful of entries that the signed transcript already walks. An add-on
+whose keypair entry is present but is not a `KeyPair` is reported by the
+"missing" branch instead of the "verification error" one; the verdict,
+`False`, is the same. The comment and the log line say `dict`.
+
+**Not changed, and why.** A mapping that is not a `dict` (`MappingProxyType`,
+`UserDict`) still fails Layer 3. The signed transcript still reads `keypairs`
+through `items()` and `metadata` through its own encoder; what those raise is
+caught there and fails Layer 3, which the probe also measured.
+
+**Tests** (`tests/test_package_algorithm_resolution.py`, 45 cases in five
+tests). All 44 probed shapes now return a verdict. Twelve mutations, twelve
+caught, so each test is PIN. Five of the reader: the gate through
+`isinstance`, the lookup through `dict.get` and through the field's own
+`get`, any equal key matching, and no gate. Seven of its call sites: each of
+the six reads put back as it was, and the metadata gate alone.
+
+**The depth of the nested-name test stays at 100,000**, which the same review
+asked to lower to `sys.getrecursionlimit() + 50`. Measured on CPython 3.13.18
+with the limit at 1,000: `ascii()` of a list 1,050 deep, and of one 5,000
+deep, returns; `RecursionError` first appears between 5,000 and 20,000, from
+the interpreter's C-level bound. With the old `ascii(name)[:80]` restored the
+test fails at 100,000 and passes at 1,050, where it would pin nothing. It
+runs in 0.02 s. The test's docstring now records this.
+
 ### The two suites without a 256-bit curve documented where a reader looks; an enum listed as its class statement must be whole — 2026-12-08
 
 **Why.** `AlgorithmType.HYBRID_SIG_PQ` and `HYBRID_KEM_P384` (2026-12-03

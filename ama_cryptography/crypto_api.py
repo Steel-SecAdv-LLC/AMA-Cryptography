@@ -36,7 +36,7 @@ from _thread import LockType
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from ama_cryptography._finalizer_health import record_finalizer_error as _record_finalizer_error
 from ama_cryptography._module_state import check_operational as _check_operational
@@ -3989,6 +3989,35 @@ def package_transcript(package: "CryptoPackageResult", content_digest: bytes) ->
     )
 
 
+def _package_entry(field: object, key: str, default: object = None) -> object:
+    """What a package's ``keypairs`` or ``metadata`` stores under ``key``.
+
+    Both fields are declared ``Dict`` and both are the caller's input, so the
+    verifier reads them without running anything they supply:
+
+    * A field that is not a ``dict`` (``None``, a list, a mapping of some
+      other type) stores nothing the verifier reads, and ``default`` comes
+      back.  A foreign mapping could only be read through its own methods.
+    * A ``dict`` subclass is read from ``dict``'s own storage, entry by entry.
+      No method it overrides (``get``, ``__contains__``, ``__getitem__``) is
+      called, and no ``__eq__`` of a key it holds: only an exact ``str`` key
+      is compared.  The scan is linear in the field, as the signed transcript
+      over the same field already is.
+
+    ``issubclass(type(field), dict)``, not ``isinstance``, for the reason
+    :func:`_package_name_text` gives.  Each of these used to raise out of
+    :func:`verify_crypto_package` (``TypeError`` from ``in`` on a field that
+    is not a container, or whatever an overridden method raised), which
+    documents that a malformed package fails a layer rather than raising.
+    """
+    if not issubclass(type(field), dict):
+        return default
+    for stored, value in dict.items(cast(Dict[Any, Any], field)):
+        if type(stored) is str and stored == key:
+            return value
+    return default
+
+
 def _package_name_text(name: object) -> Optional[str]:
     """The characters of a string a package supplied, as an exact ``str``.
 
@@ -4122,12 +4151,11 @@ def _verify_package_signature(
         )
         return False, False
     # The package is the caller's input, not ours: a keypairs field that is
-    # not a mapping, an entry that is not a KeyPair or a public key that is
-    # not bytes fails the layer.  Each of these used to raise (TypeError or
+    # not a dict, an entry that is not a KeyPair or a public key that is not
+    # bytes fails the layer.  Each of these used to raise (TypeError or
     # AttributeError) out of verify_crypto_package, which documents that a
     # malformed package fails a layer rather than raising.
-    keypairs = package.keypairs
-    keypair = keypairs.get(sig_alg.name) if isinstance(keypairs, dict) else None
+    keypair = _package_entry(package.keypairs, sig_alg.name)
     embedded_pk = keypair.public_key if isinstance(keypair, KeyPair) else None
     if not isinstance(embedded_pk, (bytes, bytearray)):
         logger.error(
@@ -4218,28 +4246,29 @@ def _verify_addon_layers(
     # ========================================================================
     # OPTIONAL: Verify SPHINCS+ signature (add-on)
     # ========================================================================
-    if package.sphincs_signature is not None and "SPHINCS_256F" not in package.keypairs:
+    sphincs_keypair = _package_entry(package.keypairs, "SPHINCS_256F")
+    if package.sphincs_signature is not None and not isinstance(sphincs_keypair, KeyPair):
         # Present but unverifiable: the package still CARRIES a SPHINCS+
         # signature, so a caller reading `all_valid: True` would believe it was
         # evaluated.  Omitting the key entirely — which is what this branch used
         # to do — kept it out of the aggregate and let the package pass with a
         # visible signature nobody checked.  The primary-signature path fails
-        # closed for exactly this condition (`sig_alg_name not in
-        # package.keypairs` returns False, False); an add-on must not be more
+        # closed for exactly this condition (no KeyPair stored under the
+        # algorithm's name returns False, False); an add-on must not be more
         # permissive than the layer it supplements (INVARIANT-37).
         logger.error(
             "SPHINCS+ signature present but its public key is missing from the "
             "package — recording the layer as FAILED rather than skipping it"
         )
         results["sphincs"] = False
-    elif package.sphincs_signature is not None and "SPHINCS_256F" in package.keypairs:
+    elif package.sphincs_signature is not None and isinstance(sphincs_keypair, KeyPair):
         if SPHINCS_AVAILABLE:
             try:
                 sphincs_provider = SphincsProvider()
                 results["sphincs"] = sphincs_provider.verify(
                     content,
                     package.sphincs_signature.signature,
-                    package.keypairs["SPHINCS_256F"].public_key,
+                    sphincs_keypair.public_key,
                 )
             except Exception as exc:
                 logger.error("SPHINCS+ signature verification error: %s", exc)
@@ -4250,8 +4279,9 @@ def _verify_addon_layers(
     # ========================================================================
     # OPTIONAL: Verify KEM shared secret (add-on)
     # ========================================================================
+    kyber_keypair = _package_entry(package.keypairs, "KYBER_1024")
     if package.kem_ciphertext is not None and (
-        package.kem_shared_secret is None or "KYBER_1024" not in package.keypairs
+        package.kem_shared_secret is None or not isinstance(kyber_keypair, KeyPair)
     ):
         # Same rule as the SPHINCS+ add-on above: a ciphertext the package still
         # carries, whose counterpart secret or keypair has been stripped, is an
@@ -4265,7 +4295,7 @@ def _verify_addon_layers(
     elif (
         package.kem_ciphertext is not None
         and package.kem_shared_secret is not None
-        and "KYBER_1024" in package.keypairs
+        and isinstance(kyber_keypair, KeyPair)
     ):
         try:
             from ama_cryptography.secure_memory import constant_time_compare as _ct2
@@ -4277,7 +4307,7 @@ def _verify_addon_layers(
             # it, the key and ciphertext beside that secret are unauthenticated
             # input, and a package that fails here is refused without running
             # them through ML-KEM decapsulation.
-            committed = package.metadata.get("kem_shared_secret_commitment")
+            committed = _package_entry(package.metadata, "kem_shared_secret_commitment")
             commitment_ok = isinstance(committed, str) and _ct2(
                 _kem_shared_secret_commitment(package.kem_shared_secret).encode(),
                 committed.encode(),
@@ -4289,7 +4319,7 @@ def _verify_addon_layers(
                 _t0 = time.perf_counter_ns()
                 decapsulated_ss = kyber_provider.decapsulate(
                     package.kem_ciphertext,
-                    package.keypairs["KYBER_1024"].secret_key,
+                    kyber_keypair.secret_key,
                 )
                 _decaps_ns = time.perf_counter_ns() - _t0
                 _monitor.monitor_crypto_operation(
@@ -4462,19 +4492,19 @@ def verify_crypto_package(
     # ========================================================================
     # A package without the field predates it and was signed with the default;
     # a package that names something is held to exactly what it names.
-    if isinstance(package.metadata, dict):
+    if issubclass(type(package.metadata), dict):
         signature_valid, key_pinned = _verify_package_signature(
             content,
             package,
-            package.metadata.get("signature_algorithm", "HYBRID_SIG"),
+            _package_entry(package.metadata, "signature_algorithm", "HYBRID_SIG"),
             expected_public_key,
         )
     else:
-        # No metadata mapping: nothing names the algorithm and nothing the
+        # No metadata dict: nothing names the algorithm and nothing the
         # signature covers can be rebuilt.  Fails the layer; it used to raise
         # AttributeError out of this function.
         logger.error(
-            "Layer 3: the package's metadata is not a mapping - refusing to "
+            "Layer 3: the package's metadata is not a dict - refusing to "
             "verify a signature over it."
         )
         signature_valid, key_pinned = False, False
@@ -4519,7 +4549,7 @@ def verify_crypto_package(
             # The master secret and the keys are both unsigned, so their
             # agreeing proves nothing on its own: the keys must also be the
             # ones the signed commitment names (see _derived_keys_commitment).
-            committed = package.metadata.get("derived_keys_commitment")
+            committed = _package_entry(package.metadata, "derived_keys_commitment")
             results["hkdf_keys"] = (
                 keys_match
                 and isinstance(committed, str)

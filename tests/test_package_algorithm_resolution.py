@@ -22,22 +22,26 @@ or not something else happens to catch it.
 
 from __future__ import annotations
 
+import collections
 import contextlib
-from typing import Any
+import types
+from typing import Any, Callable
 
 import pytest
 
 from ama_cryptography.crypto_api import (
     _PACKAGE_SIGNATURE_ALGORITHMS,
     AlgorithmType,
+    CryptoPackageConfig,
     CryptoPackageResult,
     _describe_package_name,
+    _package_entry,
     _package_name_text,
     _resolve_package_signature_algorithm,
     create_crypto_package,
     verify_crypto_package,
 )
-from ama_cryptography.pqc_backends import DILITHIUM_AVAILABLE
+from ama_cryptography.pqc_backends import DILITHIUM_AVAILABLE, KYBER_AVAILABLE, SPHINCS_AVAILABLE
 
 CONTENT = b"a package is held to the algorithm it names"
 
@@ -142,6 +146,15 @@ def test_a_name_too_deep_to_print_fails_layer_3_and_does_not_raise(
     The refusal used to log ``ascii(name)[:80]``, which builds the whole
     representation first.  For a list nested past the recursion limit that
     raised ``RecursionError`` out of ``verify_crypto_package``.
+
+    The depth is not ``sys.getrecursionlimit()`` plus a margin, because that
+    is not the limit ``ascii()`` of a nested list meets.  Measured on CPython
+    3.13.18 with the limit at 1,000: a list 1,050 deep and one 5,000 deep are
+    both represented without error, and the first ``RecursionError`` comes
+    between 5,000 and 20,000, from the interpreter's C-level bound, which
+    differs by version and platform.  At 1,050 this test passes with the old
+    ``ascii(name)[:80]`` restored and so pins nothing; at 100,000 it fails.
+    Building the list takes about 0.1 s.
     """
     package.metadata["signature_algorithm"] = _nested(100_000)
 
@@ -357,3 +370,158 @@ def test_an_untampered_package_still_verifies(package: CryptoPackageResult) -> N
     pk = package.keypairs["HYBRID_SIG"].public_key
     result = verify_crypto_package(CONTENT, package, expected_public_key=pk)
     assert result["primary_signature"] and result["key_pinned"] and result["all_valid"]
+
+
+# ---------------------------------------------------------------------------
+# The two dict fields, read without running anything the package supplies.
+# ---------------------------------------------------------------------------
+# Review of 8b892cf (Copilot) read "a keypairs field that is not a mapping
+# fails the layer" against ``isinstance(keypairs, dict)``.  The verifier does
+# hold both fields to ``dict``, which is their declared type, and the wording
+# now says so.  Probing that boundary found what the wording had hidden: with
+# an add-on layer present, ``keypairs`` of ``None`` or an ``int`` raised
+# ``TypeError`` out of ``verify_crypto_package`` (from ``in``), and a ``dict``
+# subclass whose ``get`` or ``__contains__`` raised did the same, in both
+# fields: 7 of 44 probed shapes, measured on 8b892cf.
+class _GetRaises(dict[Any, Any]):
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the package's get() was called")
+
+
+class _ContainsRaises(dict[Any, Any]):
+    def __contains__(self, key: object) -> bool:
+        raise RuntimeError("the package's __contains__() was called")
+
+
+class _CollidesAndRaises:
+    """A key that lands in the bucket of a name and refuses to be compared."""
+
+    def __init__(self, name: str) -> None:
+        self._hash = hash(name)
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("the package's key was compared")
+
+
+class _EqualsEverything(str):
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError("the package's key was compared")
+
+    __hash__ = str.__hash__
+
+
+# Not a dict, though isinstance(_, dict) says it is (built with type(), as
+# _ClaimsToBeStr is above).
+_ClaimsToBeADict = type("_ClaimsToBeADict", (), {"__class__": property(lambda _self: dict)})
+
+
+def _with_addons() -> CryptoPackageResult:
+    return create_crypto_package(
+        CONTENT, CryptoPackageConfig(use_kyber=True, use_sphincs=True, include_kem=True)
+    )
+
+
+@pytest.fixture(params=["four layers", "every add-on"])
+def any_package(request: pytest.FixtureRequest) -> CryptoPackageResult:
+    if not (DILITHIUM_AVAILABLE and KYBER_AVAILABLE and SPHINCS_AVAILABLE):
+        pytest.skip("ML-DSA-65, ML-KEM-1024 or SLH-DSA backend unavailable")
+    return create_crypto_package(CONTENT) if request.param == "four layers" else _with_addons()
+
+
+_NOT_A_DICT: dict[str, Callable[[Any], Any]] = {
+    "None": lambda held: None,
+    "an int": lambda held: 7,
+    "a string": lambda held: "HYBRID_SIG",
+    "a list": list,
+    "a mapping proxy": types.MappingProxyType,
+    "a UserDict": collections.UserDict,
+    "a claim to be a dict": lambda held: _ClaimsToBeADict(),
+}
+
+
+@pytest.mark.parametrize("field", ["metadata", "keypairs"])
+@pytest.mark.parametrize("shape", sorted(_NOT_A_DICT))
+def test_a_field_that_is_not_a_dict_fails_the_package_and_does_not_raise(
+    any_package: CryptoPackageResult, field: str, shape: str
+) -> None:
+    """Neither field is read unless it is a ``dict``, whatever layers are present.
+
+    ``keypairs`` of ``None`` and of an ``int`` raised ``TypeError`` here when
+    the package carried an add-on, from ``"SPHINCS_256F" not in keypairs``:
+    the earlier wrong-shape test built its package without one.
+    """
+    anchor = bytes(any_package.keypairs["HYBRID_SIG"].public_key)
+    setattr(any_package, field, _NOT_A_DICT[shape](getattr(any_package, field)))
+
+    result = verify_crypto_package(CONTENT, any_package, expected_public_key=anchor)
+
+    assert result["primary_signature"] is False
+    assert result["key_pinned"] is False
+    assert result["all_valid"] is False
+
+
+@pytest.mark.parametrize("field", ["metadata", "keypairs"])
+@pytest.mark.parametrize(
+    "kind", [collections.OrderedDict, _GetRaises, _ContainsRaises], ids=lambda k: k.__name__
+)
+def test_a_dict_subclass_is_read_from_its_storage_not_through_its_methods(
+    any_package: CryptoPackageResult, field: str, kind: Any
+) -> None:
+    """A ``dict`` subclass is a ``dict``: what it stores is what is verified.
+
+    Every layer still passes, so no overridden method was called on the way:
+    one that had been would have raised, and a raise either escapes or fails
+    the layer it is in.
+    """
+    anchor = bytes(any_package.keypairs["HYBRID_SIG"].public_key)
+    setattr(any_package, field, kind(getattr(any_package, field)))
+
+    result = verify_crypto_package(CONTENT, any_package, expected_public_key=anchor)
+
+    assert result["primary_signature"] is True
+    assert result["key_pinned"] is True
+    assert result["all_valid"] is True
+
+
+@pytest.mark.parametrize("name", ["HYBRID_SIG", "SPHINCS_256F", "KYBER_1024"])
+def test_a_key_that_refuses_comparison_is_passed_over(name: str) -> None:
+    """Only an exact ``str`` key is compared, so no key's ``__eq__`` runs.
+
+    ``dict.get`` would call it: a key with the name's hash is compared with
+    the name before the lookup can say it is absent.
+    """
+    assert _package_entry({_CollidesAndRaises(name): "theirs"}, name) is None
+    assert _package_entry({_CollidesAndRaises(name): "theirs"}, name, "ours") == "ours"
+    assert _package_entry({_EqualsEverything(name): "theirs"}, name) is None
+    assert _package_entry({_EqualsEverything("other"): "theirs", name: "stored"}, name) == "stored"
+
+
+def test_the_reader_returns_what_is_stored_or_the_default() -> None:
+    assert _package_entry({"a": 1}, "a") == 1
+    assert _package_entry({"a": None}, "a", "default") is None
+    assert _package_entry({"a": 1}, "b") is None
+    assert _package_entry({"a": 1}, "b", "default") == "default"
+    assert _package_entry(collections.OrderedDict(a=1), "a") == 1
+    for not_a_dict in (None, 7, "a", ["a"], types.MappingProxyType({"a": 1}), _ClaimsToBeADict()):
+        assert _package_entry(not_a_dict, "a", "default") == "default"
+
+
+def test_a_package_with_a_key_that_refuses_comparison_does_not_raise(
+    package: CryptoPackageResult,
+) -> None:
+    """End to end, on a package with no add-on, so the name is not yet a key.
+
+    The add-on pass looks ``SPHINCS_256F`` up in every package.  The hostile
+    key is also in the signed transcript's way, so Layer 3 fails.
+    """
+    anchor = bytes(package.keypairs["HYBRID_SIG"].public_key)
+    keypairs: Any = package.keypairs
+    keypairs[_CollidesAndRaises("SPHINCS_256F")] = None
+
+    result = verify_crypto_package(CONTENT, package, expected_public_key=anchor)
+
+    assert result["primary_signature"] is False
+    assert result["all_valid"] is False
