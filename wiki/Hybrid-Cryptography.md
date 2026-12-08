@@ -171,7 +171,7 @@ production default. It is exposed through the unified
 
 In **v2** — the shipped format — each half signs the message bound to
 `HYBRID_SIG_DOMAIN`
-(`b"AMA-Cryptography/hybrid-sig/v2/Ed25519+ML-DSA-65"`, `crypto_api.py:1608`).
+(`b"AMA-Cryptography/hybrid-sig/v2/Ed25519+ML-DSA-65"`, defined in `crypto_api.py`).
 ML-DSA-65 carries it as its FIPS 204 §5.2 context string; Ed25519 (RFC 8032
 pure, which has no context parameter) signs the identical
 `0x00 || len(label) || label || M` wrapper by hand, via
@@ -214,6 +214,122 @@ concatenations (32 + 1952 bytes public, 32 + 4032 bytes secret) and the
 drive the two layers independently, construct `Ed25519Provider` and
 `MLDSAProvider` directly — they share the same `CryptoProvider` contract
 as the hybrid.
+
+---
+
+## Suites Without a 256-bit Curve
+
+Two further suites exist for a deployment whose policy excludes 256-bit
+elliptic curves. Neither is a default, `secure_channel.py` uses neither, and
+neither has a C entry point: both are composed in `crypto_api.py` from the
+native primitives. The constructions, what each claims and where each claim
+stops are in `docs/DESIGN_NOTES.md`, sections 5.5 and 5.6; this is the
+summary.
+
+### Post-quantum composite signature (`HYBRID_SIG_PQ`)
+
+ML-DSA-87 (FIPS 204) and SLH-DSA-SHA2-256f (FIPS 205), exposed through
+`AmaCryptography` (`AlgorithmType.HYBRID_SIG_PQ`) and backed by
+`HybridPQSignatureProvider`. Both signatures must verify, and both
+verifications run before the verdicts are combined.
+
+| | ML-DSA-87 | SLH-DSA-SHA2-256f | Combined |
+|---|---|---|---|
+| Public key | 2,592 B | 64 B | 2,656 B |
+| Secret key | 4,896 B | 128 B | 5,024 B |
+| Signature | 4,627 B | 49,856 B | 54,483 B |
+
+- **Domain separation.** Each half signs the message under
+  `HYBRID_SIG_PQ_DOMAIN`
+  (`b"AMA-Cryptography/hybrid-sig-pq/v1/ML-DSA-87+SLH-DSA-SHA2-256f"`) as its
+  FIPS context string, so neither half verifies as a standalone signature
+  under any other context and a standalone signature cannot be spliced in.
+- **What is claimed.** A forgery has to forge both components. The two rest
+  on unrelated assumptions (module lattices; the hash function alone), both
+  are NIST category 5, and no elliptic curve is involved.
+- **Where the claim stops.** That is the standard AND-combiner argument
+  applied to this encoding, not a proof for it. Strong unforgeability is not
+  claimed. Both signers are hedged, so a signature is not reproducible from
+  its inputs; verification is deterministic. Neither signer runs in fixed
+  time (ML-DSA is INVARIANT-12's carve-out); the taint gates that hold them
+  are named in section 5.5.
+- **What it is for.** Long-lived signing keys, where a 54,483-byte signature
+  and SLH-DSA's signing cost are acceptable. It may be named as a package's
+  `signature_algorithm`; inside a package the SHA3-256 collision bound,
+  category 2, still sets the level.
+
+<!-- example: python-run -->
+```python
+from ama_cryptography.crypto_api import AmaCryptography, AlgorithmType
+
+crypto = AmaCryptography(algorithm=AlgorithmType.HYBRID_SIG_PQ)
+
+kp = crypto.generate_keypair()     # KeyPair.public_key = ML-DSA-87_pk || SLH-DSA_pk
+assert len(kp.public_key) == 2656 and len(kp.secret_key) == 5024
+
+message = b"release manifest"
+sig = crypto.sign(message, kp.secret_key)          # ML-DSA-87_sig || SLH-DSA_sig
+assert len(sig.signature) == 54483
+assert crypto.verify(message, sig, kp.public_key)  # True only if BOTH verify
+assert not crypto.verify(b"another manifest", sig, kp.public_key)
+
+# One half altered is a rejection, whichever half it is.
+for index in (0, len(sig.signature) - 1):
+    altered = bytearray(sig.signature)
+    altered[index] ^= 1
+    assert not crypto.verify(message, bytes(altered), kp.public_key)
+```
+
+### Hybrid KEM on P-384 (`HYBRID_KEM_P384`)
+
+ECDH on NIST P-384 (SP 800-56A rev. 3, ECC CDH) and ML-KEM-1024 (FIPS 203),
+through the same `HybridCombiner` as the default hybrid KEM above, under its
+own label (`b"ama-hybrid-kem-v2/P-384+ML-KEM-1024"`). Exposed through
+`AmaCryptography` (`AlgorithmType.HYBRID_KEM_P384`) and backed by
+`HybridKEMP384Provider`.
+
+| | P-384 | ML-KEM-1024 | Combined |
+|---|---|---|---|
+| Public key | 96 B (`X \|\| Y`) | 1,568 B | 1,664 B |
+| Secret key | 48 B scalar + 96 B public | 3,168 B + 1,568 B public | 4,880 B |
+| Ciphertext | 96 B (ephemeral public key) | 1,568 B | 1,664 B |
+| Shared secret | 48 B (x-coordinate) | 32 B | 32 B (HKDF-SHA3-256 output) |
+
+- **What is claimed.** What the default hybrid KEM claims, with the classical
+  component on P-384 in place of X25519: the combined secret holds while
+  either component does. The label differs, so a secret derived under one
+  suite is not a secret of the other.
+- **Where the claim stops.** It is not a second post-quantum assumption.
+  P-384 does not survive a cryptographically relevant quantum computer any
+  more than X25519 does; against that adversary the suite rests on
+  ML-KEM-1024 alone. What changes is the classical hedge.
+- **Input handling.** Every length is checked before a component is used; a
+  wrong-length key or ciphertext raises `ValueError`. An invalid or off-curve
+  peer point is refused with an error, which is observable: implicit
+  rejection is the ML-KEM half's alone.
+
+<!-- example: python-run -->
+```python
+from ama_cryptography.crypto_api import AmaCryptography, AlgorithmType
+
+kem = AmaCryptography(algorithm=AlgorithmType.HYBRID_KEM_P384)
+
+recipient = kem.generate_keypair()
+assert len(recipient.public_key) == 1664 and len(recipient.secret_key) == 4880
+
+enc = kem.encapsulate(recipient.public_key)        # EncapsulatedSecret
+assert len(enc.ciphertext) == 1664
+shared = kem.decapsulate(enc.ciphertext, recipient.secret_key)
+assert shared == enc.shared_secret and len(shared) == 32
+
+# A ciphertext of the wrong length is refused, not split at whatever offset.
+try:
+    kem.decapsulate(enc.ciphertext[:-1], recipient.secret_key)
+except ValueError:
+    pass
+else:
+    raise AssertionError("a short ciphertext was accepted")
+```
 
 ---
 
@@ -263,6 +379,12 @@ crypto = AmaCryptography(algorithm=AlgorithmType.ML_DSA_65)
 
 # Hybrid (Ed25519 + ML-DSA-65) — recommended for production
 crypto = AmaCryptography(algorithm=AlgorithmType.HYBRID_SIG)
+
+# Post-quantum composite (ML-DSA-87 + SLH-DSA-SHA2-256f), no elliptic curve
+crypto = AmaCryptography(algorithm=AlgorithmType.HYBRID_SIG_PQ)
+
+# Hybrid KEM with the classical half on P-384 (ECDH P-384 + ML-KEM-1024)
+kem = AmaCryptography(algorithm=AlgorithmType.HYBRID_KEM_P384)
 ```
 
 ---

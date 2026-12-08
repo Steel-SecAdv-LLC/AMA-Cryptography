@@ -496,6 +496,92 @@ class TestDocExamples:
         assert completed.returncode == 1
         assert "MASTER_OMNI_CODES" in completed.stderr
 
+    _WHOLE_ENUM = (
+        "<!-- example: python-names module=ama_cryptography.crypto_api -->\n"
+        "```python\n"
+        "class CryptoBackend(Enum):\n"
+        "    C_LIBRARY   = auto()  # native\n"
+        "    CYTHON      = auto()\n"
+        "    PURE_PYTHON = auto()\n"
+        "```\n"
+    )
+
+    def test_an_enum_listed_whole_passes(self, doc_fixture: Path) -> None:
+        doc_fixture.write_text(self._WHOLE_ENUM, encoding="utf-8")
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 0, completed.stderr
+
+    @pytest.mark.parametrize("dropped", ["C_LIBRARY", "CYTHON", "PURE_PYTHON"])
+    def test_an_enum_listed_short_of_a_member_fails(self, doc_fixture: Path, dropped: str) -> None:
+        """The literal wiki/API-Reference.md defect: ``AlgorithmType`` two short.
+
+        A listing written as the enum's ``class`` statement reads as the whole
+        enum.  Every name in it existed, which was all the gate asked, and the
+        page went on showing seven members after the code had nine.
+        """
+        lines = [line for line in self._WHOLE_ENUM.splitlines() if f" {dropped} " not in line]
+        assert len(lines) == len(self._WHOLE_ENUM.splitlines()) - 1
+        doc_fixture.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 1
+        assert f"omits {dropped}:" in completed.stderr
+        assert "ama_cryptography.crypto_api.CryptoBackend" in completed.stderr
+
+    def test_each_enum_of_a_block_is_held_on_its_own(self, doc_fixture: Path) -> None:
+        """A whole enum after a short one does not excuse the short one."""
+        algorithms = (
+            "ML_DSA_65 KYBER_1024 SPHINCS_256F ED25519 AES_256_GCM HYBRID_SIG "
+            "HYBRID_KEM HYBRID_SIG_PQ HYBRID_KEM_P384"
+        ).split()
+        whole = "class AlgorithmType(Enum):\n" + "".join(
+            f"    {name} = auto()\n" for name in algorithms
+        )
+        short = self._WHOLE_ENUM.replace("    CYTHON      = auto()\n", "")
+        closing = short.rindex("```\n")
+        doc_fixture.write_text(short[:closing] + "\n" + whole + short[closing:], encoding="utf-8")
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 1
+        assert "CryptoBackend is listed as its class statement and omits CYTHON:" in (
+            completed.stderr
+        )
+        assert "AlgorithmType is listed" not in completed.stderr
+
+    def test_a_name_listed_under_one_class_does_not_count_under_the_next(
+        self, doc_fixture: Path
+    ) -> None:
+        """The same enum twice, whole and then short: the second is short."""
+        closing = self._WHOLE_ENUM.rindex("```\n")
+        again = "\nclass CryptoBackend(Enum):\n    C_LIBRARY = auto()\n    PURE_PYTHON = auto()\n"
+        doc_fixture.write_text(
+            self._WHOLE_ENUM[:closing] + again + self._WHOLE_ENUM[closing:], encoding="utf-8"
+        )
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 1
+        assert completed.stderr.count("omits CYTHON:") == 1
+
+    def test_a_dataclass_may_be_listed_in_part(self, doc_fixture: Path) -> None:
+        """Only an enum is asked to be whole: a field listing may be abridged."""
+        doc_fixture.write_text(
+            "<!-- example: python-names module=ama_cryptography.crypto_api -->\n"
+            "```python\n"
+            "class KeyPair:\n"
+            "    public_key: bytes\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        completed = _run(DOC_EXAMPLES, "--file", str(doc_fixture))
+        assert completed.returncode == 0, completed.stderr
+
+    def test_the_api_reference_lists_every_algorithm(self) -> None:
+        """The page that was short names both suites this branch added."""
+        page = (REPO_ROOT / "wiki" / "API-Reference.md").read_text(encoding="utf-8")
+        listing = page[page.index("class AlgorithmType(Enum):") :]
+        listing = listing[: listing.index("```")]
+        from ama_cryptography.crypto_api import AlgorithmType
+
+        for member in AlgorithmType:
+            assert re.search(rf"^\s+{member.name}\s*=", listing, re.MULTILINE), member.name
+
     def test_every_tracked_page_is_covered_and_the_record_is_not(self, tmp_path: Path) -> None:
         """Coverage is derived from ``git ls-files``, not listed.
 

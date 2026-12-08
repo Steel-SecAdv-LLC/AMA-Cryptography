@@ -5,7 +5,7 @@
 | Property | Value |
 |----------|-------|
 | Applies to Release | 5.0.0 |
-| Last Updated | 2026-12-06 |
+| Last Updated | 2026-12-08 |
 | Classification | Public |
 | Maintainer | Steel Security Advisors LLC |
 
@@ -28,6 +28,50 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > them to 5.0.0 was a claim that does not resolve against the published
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
+
+### The two suites without a 256-bit curve documented where a reader looks; an enum listed as its class statement must be whole — 2026-12-08
+
+**Why.** `AlgorithmType.HYBRID_SIG_PQ` and `HYBRID_KEM_P384` (2026-12-03
+entry) were described in `docs/DESIGN_NOTES.md` sections 5.5 and 5.6 and
+nowhere a user of the API reads. `wiki/API-Reference.md` reproduced
+`class AlgorithmType` with seven members while the class has nine, and the
+doc-example gate passed it: `python-names` checked that every name a listing
+shows exists, not that the listing shows every name. A reader takes a
+listing written as the `class` statement for the whole enum (INVARIANT-53).
+
+- **`wiki/API-Reference.md`.** The `AlgorithmType` listing carries all nine
+  members; the provider table, the `sign` / `encapsulate` comments and the
+  introduction name the two suites and say neither is a default.
+- **`wiki/Hybrid-Cryptography.md`**, new section "Suites Without a 256-bit
+  Curve": what each suite is, its sizes, what it claims and where the claim
+  stops, and one executed example each (`python-run`). The examples assert
+  the sizes the page states (2,656 / 5,024 / 54,483 bytes; 1,664 / 4,880 /
+  1,664 / 32), that a signature with either half altered is refused, and that
+  a short ciphertext raises `ValueError`.
+- **`CSRC_STANDARDS.md`** sections 2.3 and 2.4: the standards each component
+  implements, and that the composition of each suite is this project's own,
+  self-attested, with no C entry point (INVARIANT-16).
+- **Line citations that had drifted.** Thirteen citations of the form
+  `crypto_api.py:203–212` in four wiki pages named lines the definitions had
+  left (`class AlgorithmType` is at line 292, cited as 203). Each now names
+  the class or constant; a name moves with the code and a line number does
+  not.
+- **`tools/check_doc_examples.py`.** In a `python-names` block, an `Enum`
+  reproduced under its `class` line must list every member; the gate names
+  the ones left out. A dataclass may still be listed in part, and a second
+  listing of the same enum in one block is judged on its own names. Run on
+  the tree before the wiki fix it fails on the two missing members; the five
+  other enum listings in the documentation were already whole.
+- **Tests** (`tests/test_documentation_integrity_gates.py`, six, one of them
+  over three members): all PIN by mutation, eight mutations, eight caught —
+  no member ever reported, no verdict at a class boundary, none at the end of
+  a block, names carried from one class to the next, every class held to the
+  rule, names never recorded, and each of the two members removed from the
+  wiki listing again.
+
+**Not changed.** No library code, no C, no test of the suites themselves.
+`IMPLEMENTATION_GUIDE.md` lists `CryptoPackage` in part; it is a dataclass,
+which the rule leaves alone, and that page is outside this change.
 
 ### The stack-clearing rule stated with its limit, wherever it is stated — 2026-12-06
 

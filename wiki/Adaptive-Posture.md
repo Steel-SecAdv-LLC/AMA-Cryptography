@@ -95,7 +95,7 @@ evaluation = controller.evaluate_and_respond()
 
 # PostureEvaluation exposes `.action` — the evaluator's **recommended**
 # action (there is no `.recommended_action` field; see
-# adaptive_posture.py:68-81). The controller may, in order:
+# class PostureEvaluation in adaptive_posture.py). The controller may, in order:
 #   * execute the action immediately,
 #   * queue it as a PendingAction if `confirmation_mode=True` is set on
 #     the controller (destructive actions only; requires explicit
@@ -189,7 +189,7 @@ from ama_cryptography.crypto_api import AmaCryptography, AlgorithmType
 # When a switch is recommended: drop Ed25519 and run ML-DSA-65 only.
 # The evaluator recommends ROTATE_AND_SWITCH at CRITICAL; SWITCH_ALGORITHM
 # on its own is never a level's recommendation, so test for both.
-# The field is `action` (see adaptive_posture.py:68-81), not
+# The field is `action` (see class PostureEvaluation in adaptive_posture.py), not
 # `recommended_action`. The controller may have queued the action under
 # confirmation_mode or skipped it under rotation_cooldown — the field
 # carries the *recommendation*, not a guarantee of immediate execution.

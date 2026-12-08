@@ -102,7 +102,10 @@ The modes
     a constant table, an import list.  Every name it declares must exist on
     ``module=`` (or, inside a ``class X:`` line, on ``module.X``).  A listing
     is a promise that the names are there; this is the cheapest way to hold it
-    to that and nothing more.
+    to that.  One listing promises more: an enum written out as its ``class``
+    statement reads as the whole enum, so it must name every member.  (Until
+    2026-12-08 it did not have to, and ``wiki/API-Reference.md`` showed
+    ``AlgorithmType`` two members short of the code.)
 
 ``c-run``
     Compiled against ``include/`` and linked against the built library with
@@ -146,6 +149,7 @@ import argparse
 import ast
 import builtins
 import doctest
+import enum
 import importlib
 import importlib.util
 import inspect
@@ -647,15 +651,41 @@ _NAME_NOISE: frozenset[str] = frozenset(
 )
 
 
+def _omitted_members(owner: object, listed: set[str]) -> list[str]:
+    """The members of the enum ``owner`` that ``listed`` leaves out.
+
+    Empty for anything that is not an enum: a dataclass or a constant table
+    may be shown in part.  An alias is not a member of its own, so it is
+    never asked for.
+    """
+    if not (isinstance(owner, type) and issubclass(owner, enum.Enum)):
+        return []
+    return [member.name for member in owner if member.name not in listed]
+
+
 def check_python_names(block: Block, report: Report) -> None:
-    """Every name a listing declares must exist on the module (or its class)."""
+    """Every name a listing declares must exist on the module (or its class).
+
+    An enum reproduced as its ``class`` statement must also be whole.
+    """
     module = _resolve_module(block, report)
     if module is None:
         return
     module_name = block.options["module"]
     owner: object = module
     owner_label = module_name
+    listed: set[str] = set()
     checked = 0
+
+    def close_listing() -> None:
+        omitted = _omitted_members(owner, listed)
+        if omitted:
+            report.fail(
+                block,
+                f"{owner_label} is listed as its class statement and omits "
+                f"{', '.join(omitted)}: a reader takes the listing for the whole enum",
+            )
+
     # Logical lines, so a parenthesised multi-line import list reads as one.
     for stripped in _logical_lines(block.code):
         if not stripped:
@@ -681,6 +711,8 @@ def check_python_names(block: Block, report: Report) -> None:
             continue
         class_match = _CLASS_DECL.match(stripped)
         if class_match:
+            close_listing()
+            listed = set()
             owner_label = f"{module_name}.{class_match.group('name')}"
             owner = getattr(module, class_match.group("name"), None)
             if owner is None:
@@ -698,8 +730,10 @@ def check_python_names(block: Block, report: Report) -> None:
         checked += 1
         if owner is None:
             continue
+        listed.add(name)
         if not _has_member(owner, name):
             report.fail(block, f"{owner_label} has no member {name!r} (line: {stripped})")
+    close_listing()
     if checked == 0:
         report.fail(block, "python-names block declares no name")
         return

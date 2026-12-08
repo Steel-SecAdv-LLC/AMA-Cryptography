@@ -32,7 +32,7 @@ subclass that can also be used directly.
 
 #### `AlgorithmType`
 
-Defined in `ama_cryptography/crypto_api.py:203–212`.
+Defined in `ama_cryptography/crypto_api.py` (`class AlgorithmType`).
 
 <!-- example: python-names module=ama_cryptography.crypto_api -->
 ```python
@@ -46,6 +46,8 @@ class AlgorithmType(Enum):
     AES_256_GCM  = auto()  # NIST SP 800-38D AEAD
     HYBRID_SIG   = auto()  # Ed25519 || ML-DSA-65  (recommended default)
     HYBRID_KEM   = auto()  # X25519 || ML-KEM-1024
+    HYBRID_SIG_PQ   = auto()  # ML-DSA-87 || SLH-DSA-SHA2-256f  (no elliptic curve)
+    HYBRID_KEM_P384 = auto()  # ECDH P-384 || ML-KEM-1024
 ```
 
 > The underlying integer assigned to each member by `auto()` is an
@@ -57,7 +59,7 @@ class AlgorithmType(Enum):
 
 #### `CryptoBackend`
 
-Defined in `ama_cryptography/crypto_api.py:215–220`.
+Defined in `ama_cryptography/crypto_api.py` (`class CryptoBackend`).
 
 <!-- example: python-names module=ama_cryptography.crypto_api -->
 ```python
@@ -70,7 +72,7 @@ class CryptoBackend(Enum):
 
 > **INVARIANT-7 (revised):** The library refuses to operate without the
 > native C constant-time backend. `ama_cryptography.crypto_api` raises
-> `RuntimeError` at import time (see `crypto_api.py:105–114`) if the
+> `RuntimeError` at import time (the module-level INVARIANT-7 guard in `crypto_api.py`) if the
 > native HMAC/HKDF accelerators are missing. `CryptoBackend.PURE_PYTHON`
 > is therefore a reserved enum slot only — passing it does **not** select
 > a pure-Python fallback; the library has none. `CryptoBackend.CYTHON`
@@ -80,7 +82,7 @@ class CryptoBackend(Enum):
 
 ### Dataclasses
 
-Defined in `ama_cryptography/crypto_api.py:223–274`. Not `frozen=True`;
+Defined in `ama_cryptography/crypto_api.py` (`class KeyPair`). Not `frozen=True`;
 sensitive fields use `field(repr=False)` so `repr()` never surfaces key
 material.
 
@@ -115,6 +117,9 @@ class EncapsulatedSecret:
 High-level, algorithm-agnostic orchestrator. Used as-is for single-algorithm
 workflows, or configured with `HYBRID_SIG` / `HYBRID_KEM` to transparently
 drive the Ed25519+ML-DSA-65 or X25519+ML-KEM-1024 hybrid providers.
+`HYBRID_SIG_PQ` and `HYBRID_KEM_P384` select the two suites that use no
+256-bit curve ([Hybrid Cryptography](Hybrid-Cryptography)); neither is a
+default.
 
 <!-- example: python-signature module=ama_cryptography.crypto_api bind=crypto:AmaCryptography -->
 ```python
@@ -125,12 +130,12 @@ crypto = AmaCryptography(
     backend: CryptoBackend = CryptoBackend.C_LIBRARY,
 )
 
-# Signature primitives (ED25519, ML_DSA_65, SPHINCS_256F, HYBRID_SIG)
+# Signature primitives (ED25519, ML_DSA_65, SPHINCS_256F, HYBRID_SIG, HYBRID_SIG_PQ)
 kp: KeyPair      = crypto.generate_keypair()
 sig: Signature   = crypto.sign(message: bytes, secret_key: bytes | bytearray)
 valid: bool      = crypto.verify(message: bytes, signature: bytes | Signature, public_key: bytes)
 
-# KEM primitives (KYBER_1024, HYBRID_KEM)
+# KEM primitives (KYBER_1024, HYBRID_KEM, HYBRID_KEM_P384)
 enc: EncapsulatedSecret = crypto.encapsulate(public_key: bytes)
 shared: bytes           = crypto.decapsulate(ciphertext: bytes, secret_key: bytes | bytearray)
 
@@ -145,15 +150,15 @@ Invariants:
   `decapsulate()` only for KEM schemes. Calling the wrong family raises
   **`TypeError`** (`"Current algorithm does not support signing"` /
   `"...verification"` / `"...KEM"` — see
-  `ama_cryptography/crypto_api.py:1607-1645`). `AESGCMProvider` also
+  `AmaCryptography.sign`, `verify`, `encapsulate` and `decapsulate`). `AESGCMProvider` also
   raises `TypeError` from `generate_keypair()` because AEAD does not
   produce asymmetric keypairs.
 - **INVARIANT-7 (no silent cryptographic fallback):** if the native C
   library is unavailable, the failure is raised **at module import
-  time** (`crypto_api.py:105-114` hard-fails the
+  time** (the module-level guard in `crypto_api.py` hard-fails the
   `import ama_cryptography.crypto_api` with a `RuntimeError`) — not
   later in `AmaCryptography.__init__`. A `_enforce_invariant7()` call
-  in each primitive (`crypto_api.py:149-168`) also re-checks at call
+  in each primitive (defined in `crypto_api.py`) also re-checks at call
   time, so a runtime patch that unsets the native lib fails fast.
 
 #### Direct providers
@@ -169,8 +174,10 @@ dispatcher.
 | `MLDSAProvider` | ML-DSA-65 (FIPS 204) | signature |
 | `SphincsProvider` | SPHINCS+-SHA2-256f (FIPS 205) | signature |
 | `HybridSignatureProvider` | Ed25519 ∥ ML-DSA-65 | signature |
+| `HybridPQSignatureProvider` | ML-DSA-87 ∥ SLH-DSA-SHA2-256f (FIPS 204, FIPS 205) | signature |
 | `KyberProvider` | ML-KEM-1024 (FIPS 203) | KEM |
 | `HybridKEMProvider` | X25519 ∥ ML-KEM-1024 | KEM |
+| `HybridKEMP384Provider` | ECDH P-384 ∥ ML-KEM-1024 (SP 800-56A rev. 3, FIPS 203) | KEM |
 | `AESGCMProvider` | AES-256-GCM (SP 800-38D) | AEAD (separate `encrypt` / `decrypt`) |
 
 Each provider shares the same constructor signature as `AmaCryptography`
@@ -682,7 +689,7 @@ evaluation: PostureEvaluation = evaluator.evaluate(monitor_report)
 print(sorted(k for k in evaluation.signals if k.endswith("_score")))
 # ['lyapunov_score', 'pattern_score', 'raw_score', 'resonance_score', 'timing_score']
 
-# PostureEvaluation fields (dataclass, see adaptive_posture.py:68):
+# PostureEvaluation fields (dataclass, see class PostureEvaluation in adaptive_posture.py):
 #   evaluation.threat_level : ThreatLevel
 #   evaluation.action       : PostureAction   # the recommended action
 #   evaluation.confidence   : float (0.0 – 1.0)
@@ -929,7 +936,7 @@ UserWarning (builtin)
 > **There is no `RFC3161Error` class.** The RFC 3161 timestamp module
 > raises `TimestampError` (request failure) and `TimestampUnavailableError`
 > (optional `rfc3161ng` dependency missing), both defined in
-> `ama_cryptography/rfc3161_timestamp.py:53–62`.
+> `ama_cryptography/rfc3161_timestamp.py`.
 
 ---
 

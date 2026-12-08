@@ -10,7 +10,7 @@
   },
   "test_coverage": {
     "counts": {
-      "Core Crypto\n& NIST KATs": 1165,
+      "Core Crypto\n& NIST KATs": 1171,
       "Key Management\n& Rotation": 282,
       "Memory Security\n& Fuzzing": 367,
       "Other": 4639,
@@ -18,7 +18,7 @@
       "Performance\n& Monitoring": 384
     },
     "n_files": 304,
-    "total_tests": 7665,
+    "total_tests": 7671,
     "uncategorised_files": [
       "test_3r_efficacy_calibration.py",
       "test_action_pin_checks.py",
