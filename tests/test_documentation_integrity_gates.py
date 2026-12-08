@@ -1184,6 +1184,22 @@ class TestCryptoConstructionDocs:
             ("**AMA does not implement HSS/LMS.** This corpus is the answer key.", "HSS/LMS"),
             ("pkg = sign_codes(MASTER_OMNI_CODES, MASTER_HELIX_PARAMS, kms)", "MASTER_OMNI_CODES"),
             ("| C Compiler | GCC 7 / Clang 6 | GCC 12 / Clang 16 |", "GCC below 12"),
+            # Three sentences main had corrected, carried back by a merge that
+            # kept the older side of a conflict (review of #441, 2026-12-08).
+            (
+                "ML-KEM forward/inverse NTT (`ama_kyber_sve2.c`; the `kyber_pointwise` "
+                "dispatch slot is NULL on every tier and no SVE2 basemul kernel exists)",
+                "not NULL on every tier",
+            ),
+            (
+                "- Keccak-f[1600]: scalar single-state permutation (BMI1/BMI2 build on "
+                "CPUID; NEON on AArch64); 4-way AVX2/AVX-512 kernels",
+                "sha3-neon",
+            ),
+            (
+                "`ubuntu-24.04-arm` label has been observed to hold two kinds of CPU: one",
+                "Neoverse-N2 and Neoverse-V3",
+            ),
             (
                 "`secure_memzero()` performs multiple overwrite passes to defeat the optimiser.",
                 "multi-pass",

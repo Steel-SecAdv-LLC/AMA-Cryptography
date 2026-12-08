@@ -574,22 +574,37 @@ on the other in five runs of each, and no test can pin that with this
 design.
 
 The AArch64 benchmark floors, carried forward and unassigned (CHANGELOG,
-2026-12-05, "What CI found in the carry change"). The hosted
-`ubuntu-24.04-arm` label has been observed to hold two kinds of CPU: one
-gcc 13.3 names (`neoverse-n2`), on which `benchmarks/arm-baseline.json` was
-measured, and one it does not. The one benchmark run found on the second
-(job 145495866875) passed with every row 9.9% to 104.2% above the floors,
-so there the regression gate fires that much later than its 15 to 25%.
-Floors for it need that CPU's own medians over several runs, and a way for
-the gate to tell which kind it drew; since that date the job prints `lscpu`
-and the driver's reading of `-march=native`, which is what such floors
-would be built from. Until then a pass of that lane on the second kind is
-to be read as a pass against the first kind's floors. What the lane
+2026-12-05, "What CI found in the carry change" and "The vector code a build
+option took away on AArch64"). The hosted `ubuntu-24.04-arm` label holds two
+kinds of CPU: a Neoverse-N2, which gcc 13.3 names and on which
+`benchmarks/arm-baseline.json` was measured, and a Neoverse-V3, which it
+does not name (corrected per section 6.6 on 2026-12-05: this said "one it
+does not" before the lane's `lscpu` step had drawn one, job 145792650611).
+The V3 passes with every row 9.6% to 104.2% above the floors (jobs
+145495866875 and 145792650611), so there the regression gate fires that
+much later than its 15 to 25%. The floors do not describe the N2 either: on
+`b2b5001` (job 128658559911) that CPU measured `kyber_keygen` 53.1% above
+its floor, `dilithium_keygen` 26.9%, `ed25519_sign_expanded` 18.3% and
+`hkdf_derive` 16.9%, which is how a build option that cost ML-KEM a tenth
+of its throughput there passed every floor from 2026-11-08 until it was
+measured against `main`. What holds that
+class since is the AArch64 leg of the instruction-count lane, which
+compares head and merge-base at 2% on the CPU it drew. The floors
+themselves still need re-basing, and that needs what this pass did not
+have: several runs of the tree as it is now on each kind (the ML-KEM and
+ML-DSA rows moved again when their loops became NEON kernels and their
+transforms were rewritten, and every tree before that is the wrong one to
+measure), which one push gives one of, and a way for the gate to tell which kind it drew; the
+job prints `lscpu` and the driver's reading of `-march=native`, which is
+what such floors would be built from. Until then a pass of that lane is a
+pass against floors measured on an older tree on the N2. What the lane
 measures on either is the library setup.py builds, and since the same date
 the runner refuses any other (`--require-build-option`).
 
-The instruction-count gate measures eighteen operations, none of them
-SLH-DSA, PBKDF2, Argon2id, FROST or a NIST curve. While the library's own
+The instruction-count gate measures eighteen operations, on x86-64 and,
+since 2026-12-05, on AArch64 (each leg native, each with its own
+acknowledgements file), none of them SLH-DSA, PBKDF2, Argon2id, FROST or a
+NIST curve. While the library's own
 hash calls still went through the stack-clearing entry points,
 SLH-DSA-SHAKE-128s key generation cost 24% more instructions (callgrind,
 gcc 14.2) and no gate moved. `tests/test_stack_scrub_surface.py` now fails

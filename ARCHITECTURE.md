@@ -674,7 +674,7 @@ To refresh: re-run the command above on the host you want published, then `pytho
 
 **Cryptographic Optimization**:
 - Pre-computed NTT tables for ML-KEM and ML-DSA
-- Keccak-f[1600]: scalar single-state permutation (BMI1/BMI2 build on CPUID; NEON on AArch64); 4-way AVX2/AVX-512 kernels for batched SHAKE sampling in ML-KEM and ML-DSA
+- Keccak-f[1600]: scalar single-state permutation on every host (BMI1/BMI2 build on CPUID; the AArch64 NEON kernel is installed by its `sha3-neon` pin only, having measured 2.4 to 3.2 times slower than the portable permutation on Neoverse-N2 and Neoverse-V3); 4-way AVX2/AVX-512 kernels for batched SHAKE sampling in ML-KEM and ML-DSA
 - `KeypairCache` (`crypto_api`) and the `signing_keypair` normalization memo avoid repeated key work
 
 **Memory Management**:

@@ -29,6 +29,57 @@ All notable changes to AMA Cryptography will be documented in this file. The for
 > artifact. `pyproject.toml` still declares 5.0.0; the next version number
 > is the maintainer's decision, not this entry's.
 
+### Five passages a merge had carried back to their older text, restored; the three that were false cannot return — 2026-12-08
+
+**Why.** Review of `b2f5f01` (Copilot) read this branch's `AGENTS.md`,
+`README.md` and `ARCHITECTURE.md` against `main` and found sentences `main`
+had corrected with #434 standing here in their earlier form. It was right.
+The merge that brought #434's `f2275a3` into this branch (`81191f6`) resolved
+its conflicts in those three files by keeping this branch's side and
+regenerating the derived figures, every later merge inherited the result,
+and the pull request said the conflicts were "in derived documents only".
+That was wrong (section 6.6): the files also hold hand-written paragraphs,
+and five of them went back. Merging the branch would have undone the
+corrections on `main`.
+
+- `README.md`: the SVE2 paragraph said the `kyber_pointwise` dispatch slot
+  "is NULL on every tier". It is not: the AArch64 NEON wiring installs
+  `ama_kyber_poly_pointwise_neon` and the default SVE2 wiring keeps it
+  (`src/c/dispatch/ama_dispatch.c`). The NEON paragraph had lost what each
+  kernel covers and that the single-state Keccak kernel is opt-in.
+- `ARCHITECTURE.md`: "NEON on AArch64" for single-state Keccak. Every AArch64
+  host runs the portable permutation; the NEON kernel is installed by
+  `AMA_DISPATCH_ONLY=sha3-neon` only.
+- `AGENTS.md` section 11: the AArch64 benchmark-floor paragraph had lost the
+  two CPUs' names, the Neoverse-N2 measurements that show the floors stale
+  there too (`kyber_keygen` 53.1% above its floor) and the instruction-count
+  lane that holds the class since; the next paragraph had lost that lane's
+  AArch64 leg.
+
+**Changed.** The three files carry `main`'s text again. Checked over the
+whole diff against `main`, file by file, every line of `main` this branch
+removes: outside these five passages each is a change this pull request
+makes on purpose. Against `main` the three files now differ in this pull
+request's posture-ladder sentence and in regenerated counts, and in nothing
+else.
+
+**Gate.** A regenerated figure cannot come back through a merge; a
+hand-written sentence can. The three that were false or superseded are in
+`tools/check_crypto_construction_docs.py`'s retired-claim registry, which
+exists for wording that was corrected and must not reappear: `kyber_pointwise`
+... "NULL on every tier", `Keccak-f[1600]` ... "NEON on AArch64", and "has
+been observed to hold two kinds of CPU". Run on the three files as they
+stood at `b2f5f01`, the gate fails on each (three findings); on the tree it
+passes over 798 documents. Each entry has a negative control in
+`tests/test_documentation_integrity_gates.py`, PIN by mutation: with an
+entry's pattern removed its control fails (three of three). The other two
+passages were shorter, not false, and no pattern holds them.
+
+**Not changed.** No code. `tests/test_sve2_impl_macro_is_msvc_guarded.py`
+carries a comment on `main` describing the same slot as "NULL on every
+tier"; it is not in this pull request's diff and is left for the change that
+next touches that file.
+
 ### A package's two dict fields read without running what the package supplies: seven shapes that raised out of the verifier — 2026-12-08
 
 **Why.** Review of `8b892cf` (Copilot) read the comment "a keypairs field
