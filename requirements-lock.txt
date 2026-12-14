@@ -38,7 +38,7 @@ coverage==7.16.2
 black==26.10.1
 mypy==2.4.1
 mypy_extensions==1.2.0
-ruff==0.17.6
+ruff==0.17.7
 
 # --- Security scanning ---
 bandit==1.9.4
@@ -77,6 +77,6 @@ pytokens==0.4.1
 rich==15.0.0
 sortedcontainers==2.4.0
 stevedore==5.8.0
-types-PyYAML==6.0.12.20261122
-types-setuptools==84.2.0.20261122
+types-PyYAML==6.0.12.20261206
+types-setuptools==84.2.0.20261204
 typing_extensions==4.16.0
