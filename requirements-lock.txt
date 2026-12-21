@@ -36,9 +36,9 @@ coverage==7.16.2
 
 # --- Linting & formatting ---
 black==26.10.1
-mypy==2.4.1
+mypy==2.5.0
 mypy_extensions==1.2.0
-ruff==0.17.6
+ruff==0.17.8
 
 # --- Security scanning ---
 bandit==1.9.4
@@ -63,7 +63,7 @@ ast_serialize==0.13.1
 click==8.5.1
 iniconfig==2.3.1
 librt==0.17.0
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
 mdurl==0.1.2
 packaging==26.4
 pathspec==1.1.1
@@ -72,11 +72,11 @@ pluggy==1.7.0
 # Pygments >= 2.20.0 includes the CVE-2026-4539 AdlLexer ReDoS fix.
 # Pygments remains a transitive dev dependency only; it is not used at runtime.
 Pygments==2.21.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 pytokens==0.4.1
 rich==15.0.0
 sortedcontainers==2.4.0
 stevedore==5.8.0
-types-PyYAML==6.0.12.20261122
-types-setuptools==84.2.0.20261122
+types-PyYAML==6.0.12.20261217
+types-setuptools==84.2.0.20261204
 typing_extensions==4.16.0
